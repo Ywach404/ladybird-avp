@@ -1,0 +1,110 @@
+diff --git a/Meta/CMake/vcpkg/overlay-ports/skia/015-visionos.patch b/Meta/CMake/vcpkg/overlay-ports/skia/015-visionos.patch
+new file mode 100644
+index 0000000..a09f41b
+--- /dev/null
++++ b/Meta/CMake/vcpkg/overlay-ports/skia/015-visionos.patch
+@@ -0,0 +1,37 @@
++--- a/gn/skia/BUILD.gn
+++++ b/gn/skia/BUILD.gn
++@@ -19,6 +19,11 @@
++   malloc = ""
++   werror = false
++   xcode_sysroot = ""
+++
+++  # A full clang target triple (for example arm64-apple-xros26.0-simulator).
+++  # When set on an ios build it replaces the -arch flags, so the iOS gn
+++  # configuration can build for other iOS-family platforms such as visionOS.
+++  ios_target_triple = ""
++ }
++ 
++ if (is_ios && xcode_sysroot == "") {
++@@ -180,7 +185,12 @@
++   }
++ 
++   if (is_ios) {
++-    if (current_cpu == "arm") {
+++    if (ios_target_triple != "") {
+++      _arch_flags = [
+++        "-target",
+++        ios_target_triple,
+++      ]
+++    } else if (current_cpu == "arm") {
++       _arch_flags = [
++         "-arch",
++         "armv7",
++@@ -227,7 +237,7 @@
++                  "-stdlib=libc++",
++                ] + _arch_flags
++     libs += [ "objc" ]
++-    if (ios_min_target != "") {
+++    if (ios_min_target != "" && ios_target_triple == "") {
++       if (ios_use_simulator) {
++         cflags += [ "-miphonesimulator-version-min=$ios_min_target" ]
++         asmflags += [ "-miphonesimulator-version-min=$ios_min_target" ]
+diff --git a/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake
+index c9c3266..f919463 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/skia/portfile.cmake
+@@ -22,6 +22,10 @@ vcpkg_from_github(
+ 
+         # Used in src/gpu/ganesh/d3d/GrD3DBackendSurface.cpp:118, next time we update skia port, check if this patch is still needed
+         014-fix-direct3d.patch
++
++        # visionOS: Skia's gn has no visionOS target, so it is built as
++        # target_os="ios" with the visionOS sysroot and target triple.
++        015-visionos.patch
+ )
+ 
+ # De-vendor
+@@ -116,7 +120,7 @@ vcpkg_list(SET SKIA_TARGETS :skia :modules)
+ 
+ if(VCPKG_TARGET_IS_ANDROID)
+     string(APPEND OPTIONS " target_os=\"android\"")
+-elseif(VCPKG_TARGET_IS_IOS)
++elseif(VCPKG_TARGET_IS_IOS OR VCPKG_TARGET_IS_VISIONOS)
+     string(APPEND OPTIONS " target_os=\"ios\"")
+ elseif(VCPKG_TARGET_IS_EMSCRIPTEN)
+     string(APPEND OPTIONS " target_os=\"wasm\"")
+@@ -284,6 +288,16 @@ vcpkg_replace_string("${SOURCE_PATH}/gn/toolchain/BUILD.gn" "python3 " "\\\"${PY
+ vcpkg_cmake_get_vars(cmake_vars_file)
+ include("${cmake_vars_file}")
+ 
++if(VCPKG_TARGET_IS_VISIONOS)
++    # Skia's gn would otherwise look up an iphoneos or iphonesimulator SDK and
++    # add -arch flags for iOS. The triplet names the real target with
++    # --target=<triple> in its flags; hand that triple to the patched gn.
++    if(NOT VCPKG_COMBINED_C_FLAGS_RELEASE MATCHES "--target=([^ \"]+)")
++        message(FATAL_ERROR "visionOS triplet must set --target=<triple> in VCPKG_C_FLAGS")
++    endif()
++    string(APPEND OPTIONS " xcode_sysroot=\"${VCPKG_DETECTED_CMAKE_OSX_SYSROOT}\" ios_target_triple=\"${CMAKE_MATCH_1}\"")
++endif()
++
+ if(VCPKG_TARGET_IS_WINDOWS)
+     string(REGEX REPLACE "[\\]\$" "" WIN_VC "$ENV{VCINSTALLDIR}")
+     string(REGEX REPLACE "[\\]\$" "" WIN_SDK "$ENV{WindowsSdkDir}")
+diff --git a/Meta/CMake/vcpkg/overlay-ports/skia/skia-functions.cmake b/Meta/CMake/vcpkg/overlay-ports/skia/skia-functions.cmake
+index 0a3c0e4..8b09c94 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/skia/skia-functions.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/skia/skia-functions.cmake
+@@ -301,7 +301,7 @@ function(get_link_libs out_var desc_json target)
+     list(TRANSFORM ldflags REPLACE "^-l" "")
+     list_from_json(libs "${desc_json}" "${target}" "libs")
+     vcpkg_list(SET frameworks)
+-    if(VCPKG_TARGET_IS_OSX OR VCPKG_TARGET_IS_IOS)
++    if(VCPKG_TARGET_IS_OSX OR VCPKG_TARGET_IS_IOS OR VCPKG_TARGET_IS_VISIONOS)
+         list_from_json(frameworks "${desc_json}" "${target}" "frameworks")
+         list(TRANSFORM frameworks REPLACE "^(.*)[.]framework\$" "-framework \\1")
+     endif()
+diff --git a/Meta/CMake/vcpkg/overlay-ports/skia/vcpkg.json b/Meta/CMake/vcpkg/overlay-ports/skia/vcpkg.json
+index 00aee87..29787a9 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/skia/vcpkg.json
++++ b/Meta/CMake/vcpkg/overlay-ports/skia/vcpkg.json
+@@ -188,7 +188,7 @@
+     },
+     "metal": {
+       "description": "Metal support for skia",
+-      "supports": "ios, osx"
++      "supports": "ios | osx | visionos"
+     },
+     "pdf": {
+       "description": "PDF backend"
