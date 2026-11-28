@@ -5,7 +5,8 @@
  * runs a dedicated worker, one builds a heavy page), waits until each has loaded and shown a frame, and writes each
  * view's frame to a PNG; then it destroys one view, waits for its WebContent thread to end, opens another, and writes
  * that one too, beside fresh frames of the two that stayed. Last, it creates and destroys a view a number of times and
- * logs the process's footprint after each, so that a leak per tab shows as growth.
+ * logs the process's footprint after each, so that a leak per tab shows as growth. Then it closes tabs in the states a
+ * user leaves them in: with a dedicated worker running, and while still loading, from disk and from the network.
  *
  * Each page fills its background with a color of its own, which the test reads back from the corner of each view's
  * frame: a frame that showed another view's page fails the run, whatever the PNGs look like.
@@ -21,6 +22,7 @@
 
 #include <AK/Format.h>
 #include <AK/StringView.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -416,6 +418,44 @@ struct Smoke {
         for (auto* view : open_views)
             close(view);
         wait_for_web_content_threads(0, 30);
+
+        // 6. Teardown in the states a user leaves a tab in: with a dedicated worker running (its thread has to end
+        //    with the tab's), and while still loading, at once, after 100 ms and after 500 ms, on the heavy page, on a
+        //    page with an image and on a page from the network. Every WebContent and worker thread has to end each time.
+        settle(1);
+        auto threads_before = memory_breakdown();
+        for (int cycle = 1; cycle <= 3; ++cycle) {
+            @autoreleasepool {
+                auto* view = open([NSString stringWithFormat:@"worker-%d", cycle], @"worker.html", @"multi A worker=", blue);
+                wait_for_load({ view }, 60);
+                close(view);
+                wait_for_web_content_threads(0, 30);
+            }
+            auto closed_at = launch_clock().elapsed_milliseconds();
+            bool workers_ended = wait_until([] { return Web::Bindings::worker_agent_count() == 0; }, 10);
+            warnln("[teardown] worker page {}: {} worker agents {} ms after its WebContent ended, {}", cycle, Web::Bindings::worker_agent_count(),
+                launch_clock().elapsed_milliseconds() - closed_at, memory_breakdown().c_str());
+            if (!workers_ended)
+                fail("a closed tab's worker agent lives on");
+        }
+        // NB: The render smoke page decodes an image, so its tab has an ImageDecoder thread too.
+        for (NSString* page in @[ @"heavy.html", @"../render-smoke/index.html", @"https://example.com/" ]) {
+            for (int delay_ms : { 0, 100, 500 }) {
+                @autoreleasepool {
+                    auto* view = [[SmokeView alloc] init];
+                    view.name = [NSString stringWithFormat:@"early-%d", delay_ms];
+                    view.titlePrefix = @"";
+                    auto url = [page hasPrefix:@"https:"] ? page : [NSString stringWithFormat:@"file://%s/%@", pages_dir.c_str(), page];
+                    view.view = [LBEngine.shared createViewWithURL:url width:view_width height:view_height scale:view_scale delegate:view];
+                    settle(delay_ms / 1000.0);
+                    close(view);
+                    wait_for_web_content_threads(0, 30);
+                    settle(0.5);
+                }
+                warnln("[teardown] {} closed after {} ms: {} WebContent threads, {}", page.UTF8String, delay_ms, web_content_threads(), memory_breakdown().c_str());
+            }
+        }
+        warnln("[teardown] threads before {}, after {}; footprint {:.1} MB", threads_before.c_str(), memory_breakdown().c_str(), footprint_megabytes());
 
         warnln("[smoke] done: {} failures", failures);
         return failures == 0 ? 0 : 1;

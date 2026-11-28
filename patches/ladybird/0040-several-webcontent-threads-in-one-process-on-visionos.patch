@@ -517,6 +517,19 @@
      }
  
      if (counter_styles != m_counter_styles) {
+--- a/Libraries/LibWeb/CSS/StyleValues/StyleValue.h
++++ b/Libraries/LibWeb/CSS/StyleValues/StyleValue.h
+@@ -252,7 +252,9 @@
+     template<typename T>
+     static T const* make_immortal(T const* value)
+     {
+-        value->m_ref_count = IMMORTAL_REF_COUNT;
++        // NB: A value that is immortal already may be shared with other threads, which read its count; it is left alone.
++        if (value->m_ref_count != IMMORTAL_REF_COUNT)
++            value->m_ref_count = IMMORTAL_REF_COUNT;
+         return value;
+     }
+ 
 --- a/Libraries/LibWeb/DOM/Document.cpp
 +++ b/Libraries/LibWeb/DOM/Document.cpp
 @@ -5346,7 +5346,7 @@
@@ -665,6 +678,18 @@
 +    // NB: Per WebContent thread on visionOS: each WebContent's connection feeds its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<GamepadRegistry> s_the;
      return *s_the;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/AutoplaySettings.cpp
++++ b/Libraries/LibWeb/HTML/AutoplaySettings.cpp
+@@ -17,7 +17,8 @@
+ 
+ AutoplaySettings& AutoplaySettings::the()
+ {
+-    static auto& settings = *new AutoplaySettings;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app and each is sent its own.
++    static AK_PER_SERVICE_THREAD auto& settings = *new AutoplaySettings;
+     return settings;
  }
  
 --- a/Libraries/LibWeb/HTML/BitmapDecodedImageData.cpp
@@ -1226,6 +1251,43 @@
      return *windows;
  }
  
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
+@@ -215,7 +215,19 @@
+     auto agent_id = m_agent_id;
+     forget_agent();
+     Bindings::principal_host_defined_page(m_outside_settings->realm()).client().close_worker_agent(agent_id, m_owner_token);
++}
++
++#if defined(AK_OS_VISIONOS)
++void WorkerAgentParent::terminate_all_of_this_thread()
++{
++    // NB: Terminating one takes it out of the map.
++    Vector<GC::Ref<WorkerAgentParent>> parents;
++    for (auto& parent : worker_agent_parents())
++        parents.append(parent.value);
++    for (auto& parent : parents)
++        parent->terminate();
+ }
++#endif
+ 
+ void WorkerAgentParent::forget_agent()
+ {
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.h
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.h
+@@ -37,6 +37,12 @@
+ 
+     void terminate();
+ 
++#if defined(AK_OS_VISIONOS)
++    // Ends every worker that the calling thread's agent started. A WebContent is a thread of the app on visionOS, and
++    // its workers do not end with a process when its tab closes.
++    static WEB_API void terminate_all_of_this_thread();
++#endif
++
+ protected:
+     virtual void visit_edges(Cell::Visitor&) override;
+     virtual void finalize() override;
 --- a/Libraries/LibWeb/Page/EventHandler.cpp
 +++ b/Libraries/LibWeb/Page/EventHandler.cpp
 @@ -1987,7 +1987,8 @@
@@ -1621,7 +1683,7 @@
  namespace WebContent {
  
  ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, bool enable_test_mode)
-@@ -148,9 +159,58 @@
+@@ -148,9 +159,60 @@
  
  void ConnectionFromClient::die()
  {
@@ -1658,6 +1720,8 @@
 +        (void)m_input_event_queue.dequeue();
 +    if (m_compositor_connection)
 +        m_compositor_connection->on_compositor_lost = nullptr;
++    // NB: The tab's workers are threads of the app too, which nothing else ends. Their parents reach the pages.
++    Web::HTML::WorkerAgentParent::terminate_all_of_this_thread();
 +    // NB: The pages' cells go with the heap. Their navigables destroy their compositor contexts as they are finalized,
 +    //     through the page host's compositor host, the render clock and the compositor connection, which go after.
 +    m_page_host->release_pages_for_shutdown();
@@ -1680,7 +1744,7 @@
  // What the main thread and each worker thread give up when the process is short of memory.
  static void release_memory_of_this_thread()
  {
-@@ -164,7 +224,8 @@
+@@ -164,7 +226,8 @@
  void ConnectionFromClient::release_memory()
  {
      // NB: The browser asks for more than one reason, and one release serves all requests that wait for it.
@@ -1690,7 +1754,7 @@
      if (is_pending)
          return;
      is_pending = true;
-@@ -182,6 +243,18 @@
+@@ -182,6 +245,18 @@
  
  void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
  {
@@ -1709,7 +1773,7 @@
      auto* font_provider = MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
      Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(m_enable_test_mode, font_provider));
  }
-@@ -1560,7 +1633,7 @@
+@@ -1560,7 +1635,7 @@
      auto response = send_sync_but_allow_failure<Messages::WebContentClient::ConnectToStorageArea>(page_id, storage_endpoint, environment_id);
      if (!response) {
          dbgln("WebContent client disconnected during ConnectToStorageArea. Exiting peacefully.");
@@ -1864,28 +1928,3 @@
      void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state);
      Optional<PageClient&> page(Web::PageId page_id);
      PageClient& create_page(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> pending_root_navigable_id = {});
---- a/Libraries/LibWeb/HTML/AutoplaySettings.cpp
-+++ b/Libraries/LibWeb/HTML/AutoplaySettings.cpp
-@@ -17,7 +17,8 @@
- 
- AutoplaySettings& AutoplaySettings::the()
- {
--    static auto& settings = *new AutoplaySettings;
-+    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app and each is sent its own.
-+    static AK_PER_SERVICE_THREAD auto& settings = *new AutoplaySettings;
-     return settings;
- }
- 
---- a/Libraries/LibWeb/CSS/StyleValues/StyleValue.h
-+++ b/Libraries/LibWeb/CSS/StyleValues/StyleValue.h
-@@ -252,7 +252,9 @@
-     template<typename T>
-     static T const* make_immortal(T const* value)
-     {
--        value->m_ref_count = IMMORTAL_REF_COUNT;
-+        // NB: A value that is immortal already may be shared with other threads, which read its count; it is left alone.
-+        if (value->m_ref_count != IMMORTAL_REF_COUNT)
-+            value->m_ref_count = IMMORTAL_REF_COUNT;
-         return value;
-     }
- 
