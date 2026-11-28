@@ -1,0 +1,39 @@
+--- a/AK/Rust/src/region.rs
++++ b/AK/Rust/src/region.rs
+@@ -208,6 +208,14 @@
+     committed: usize,
+     name: &'static CStr,
+ }
++
++/// The most address space one zone or column reserves on visionOS. An app there gets about 64 GiB of address space in
++/// all, even with the extended-virtual-addressing entitlement, and the GC's heap region takes half of it, so limits
++/// that reserve gigabytes each (16 GiB for the JS parser's work zone) run out after a few. Zones and columns lower
++/// their limit to this, so the checks against the limit stay the only bound, and a job that needs more stops at the
++/// limit as it would anywhere else.
++#[cfg(target_os = "visionos")]
++pub(crate) const VISIONOS_RESERVATION_LIMIT: usize = 512 * 1024 * 1024;
+ 
+ /// What a region without address space says it starts at: an address that is not null, with nothing there.
+ const NO_BASE: NonNull<u8> = NonNull::without_provenance(NonZeroUsize::new(4096).unwrap());
+--- a/AK/Rust/src/zone.rs
++++ b/AK/Rust/src/zone.rs
+@@ -62,6 +62,8 @@
+     /// The limit is not a budget: a zone that is asked for more panics. The owner of a zone makes the limit far
+     /// above what its jobs may use, and stops a job that uses too much (see `used()`).
+     pub fn new(limit: usize, name: &'static CStr) -> Self {
++        #[cfg(target_os = "visionos")]
++        let limit = limit.min(crate::region::VISIONOS_RESERVATION_LIMIT);
+         let region = Region::new(limit, name);
+         Self {
+             base: Cell::new(region.base()),
+--- a/AK/Rust/src/column.rs
++++ b/AK/Rust/src/column.rs
+@@ -49,6 +49,8 @@
+     /// `name` shows up for its memory in /proc/<pid>/smaps on Linux.
+     pub fn new(limit: usize, name: &'static CStr) -> Self {
+         let () = Self::LAYOUT_IS_SUPPORTED;
++        #[cfg(target_os = "visionos")]
++        let limit = limit.min(crate::region::VISIONOS_RESERVATION_LIMIT / size_of::<T>());
+         let size = limit
+             .checked_mul(size_of::<T>())
+             .expect("the limit of a column fits in the address space");

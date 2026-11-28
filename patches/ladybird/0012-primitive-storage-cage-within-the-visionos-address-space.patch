@@ -1,0 +1,28 @@
+--- a/Libraries/LibGC/PrimitiveStorage.cpp
++++ b/Libraries/LibGC/PrimitiveStorage.cpp
+@@ -72,9 +72,25 @@
+     if constexpr (sizeof(FlatPtr) < sizeof(u64))
+         return Error::from_errno(ENOMEM);
+ 
++#if defined(AK_OS_VISIONOS)
++    // A visionOS app gets at most 64 GiB of address space in one reservation, even with the
++    // extended-virtual-addressing entitlement, and the GC's heap region takes 32 GiB of it, so the 4 TiB cage and its
++    // 32 GiB guard cannot be reserved. The cage is reserved at 8 GiB instead. Every offset the allocator hands out is
++    // checked against m_cage_size (allocate_cage_range), so storage stays inside the reservation. The offset mask
++    // stays 4 TiB - 1, as the interpreter's layout expects; it now bounds a corrupted offset to 4 TiB rather than to
++    // the reservation, which only the JIT relies on, and the JIT is not built for visionOS. The guard only has to
++    // cover a fixed-width access at the top edge.
++    static constexpr size_t visionos_cage_size = 8ull * GiB;
++    static constexpr size_t visionos_cage_guard_size = 2ull * MiB;
++    static_assert(visionos_cage_size <= PrimitiveStorage::default_cage_size);
++    m_cage_size = visionos_cage_size;
++    Checked<size_t> reservation_size = m_cage_size;
++    reservation_size += visionos_cage_guard_size;
++#else
+     m_cage_size = PrimitiveStorage::default_cage_size;
+     Checked<size_t> reservation_size = m_cage_size;
+     reservation_size += PrimitiveStorage::cage_guard_size;
++#endif
+     if (reservation_size.has_overflow())
+         return Error::from_errno(ENOMEM);
+ 

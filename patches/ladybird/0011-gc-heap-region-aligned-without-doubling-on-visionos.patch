@@ -1,0 +1,84 @@
+--- a/Libraries/LibGC/BlockAllocator.cpp
++++ b/Libraries/LibGC/BlockAllocator.cpp
+@@ -18,6 +18,10 @@
+ #include <LibGC/HeapBlock.h>
+ #include <LibGC/HeapRegion.h>
+ 
++#if defined(AK_OS_VISIONOS)
++#    include <sys/mman.h>
++#endif
++
+ extern "C" {
+ GC_API FlatPtr js_heap_region_base = 0;
+ }
+@@ -38,6 +42,12 @@
+     HeapRegion()
+     {
+         static_assert(sizeof(FlatPtr) >= sizeof(u64));
++#if defined(AK_OS_VISIONOS)
++        if (auto base = reserve_exactly_aligned(); base != 0) {
++            initialize_at(base);
++            return;
++        }
++#endif
+         Checked<size_t> reservation_size = size;
+         reservation_size += size;
+         VERIFY(!reservation_size.has_overflow());
+@@ -61,11 +71,7 @@
+         (void)tail_size;
+ #endif
+ 
+-        m_base = aligned_start;
+-        VERIFY(m_base % size == 0);
+-        // NB: The guards at either end of the region are never committed.
+-        FFI::rust_gc_heap_region_init(reinterpret_cast<u8*>(m_base), HEAP_REGION_LOW_GUARD_SIZE, size - HEAP_REGION_HIGH_GUARD_SIZE - FFI::CHUNK_SIZE);
+-        publish_base(m_base);
++        initialize_at(aligned_start);
+     }
+ 
+     static void register_base_copy(HeapRegionBaseCopyRegistration& registration)
+@@ -80,6 +86,44 @@
+     FlatPtr end() const { return start() + size; }
+ 
+ private:
++    void initialize_at(FlatPtr base)
++    {
++        m_base = base;
++        VERIFY(m_base % size == 0);
++        // NB: The guards at either end of the region are never committed.
++        FFI::rust_gc_heap_region_init(reinterpret_cast<u8*>(m_base), HEAP_REGION_LOW_GUARD_SIZE, size - HEAP_REGION_HIGH_GUARD_SIZE - FFI::CHUNK_SIZE);
++        publish_base(m_base);
++    }
++
++#if defined(AK_OS_VISIONOS)
++    // A visionOS app gets at most 64 GiB of address space in one reservation, and only with the
++    // extended-virtual-addressing entitlement (about 14 GiB without it). Reserving twice the region to align it then
++    // fails as soon as anything else in the process holds part of that space. So the region is asked for alone, at
++    // addresses aligned to its size: first wherever the kernel puts it (on the device a large reservation lands at
++    // 0x7000000000, a multiple of 32 GiB), then at the aligned addresses above each miss, as hints the kernel may
++    // decline. The region's size, and so the compressed pointer and NaN-boxing layout, is unchanged; only how its
++    // aligned address is found differs. Returns 0 if no aligned placement was had, and the caller falls back.
++    static FlatPtr reserve_exactly_aligned()
++    {
++        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
++#    ifdef MAP_NORESERVE
++        flags |= MAP_NORESERVE;
++#    endif
++        FlatPtr hint = 0;
++        for (int attempt = 0; attempt < 16; ++attempt) {
++            auto* reservation = ::mmap(reinterpret_cast<void*>(hint), size, PROT_NONE, flags, -1, 0);
++            if (reservation == MAP_FAILED)
++                return 0;
++            auto start = reinterpret_cast<FlatPtr>(reservation);
++            if (start % size == 0)
++                return start;
++            ::munmap(reservation, size);
++            hint = max(align_up_to(start, size), hint + size);
++        }
++        return 0;
++    }
++#endif
++
+     static void publish_base(FlatPtr base)
+     {
+         MutexLocker locker(base_copies_mutex());
