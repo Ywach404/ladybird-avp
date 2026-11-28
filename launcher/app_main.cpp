@@ -1,5 +1,9 @@
 /*
- * ladybird-avp render smoke app: the device entry point.
+ * ladybird-avp app: the entry point of the visionOS app, in two modes.
+ *
+ * Launched with no arguments (a tap in the Home View), it is the browser: the SwiftUI shell in ui/, with Ladybird's
+ * Hub and services on threads behind it. Launched with a page to render, it is the render smoke test described below,
+ * unchanged from L1.
  *
  * On the headset the launcher runs as an app, not as a program spawned with a command line, so it cannot be given a
  * Mac path to write to or read its local page from. This entry point turns an app launch into a launcher run: the
@@ -14,6 +18,8 @@
  * writes Documents/<name>.png and Documents/<name>.log. "local" is the smoke page copied into the bundle.
  */
 
+#include "ServiceThreads.h"
+
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
@@ -26,12 +32,31 @@
 // The launcher's main(), renamed at compile time for this target (launcher/CMakeLists.txt).
 int ladybird_avp_render_main(int argc, char** argv);
 
+// The browser, in Swift (ui/App.swift).
+extern "C" int ladybird_avp_ui_main(int argc, char** argv);
+
+// The browser's log goes to Documents/ui.log, for the same reason the render's does: a detached launch has no console.
+static int run_browser(int argc, char** argv)
+{
+    LadybirdAVP::launch_clock().start();
+    if (char const* home = getenv("HOME")) {
+        std::string log_path = std::string(home) + "/Documents/ui.log";
+        if (freopen(log_path.c_str(), "w", stderr)) {
+            dup2(fileno(stderr), fileno(stdout));
+            setvbuf(stderr, nullptr, _IONBF, 0);
+        }
+    }
+    char const* run = getenv("LADYBIRD_AVP_RUN");
+    fprintf(stderr, "[app] run %s\n[app] browser mode\n", run ? run : "unnamed");
+    return ladybird_avp_ui_main(argc, argv);
+}
+
 int main(int argc, char** argv)
 {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <name> <url | local> [launcher options]\n", argv[0]);
-        return 2;
-    }
+    // A render names a page; anything else (no arguments from the Home View, or options a debugger adds) is the
+    // browser.
+    if (argc < 3 || argv[1][0] == '-')
+        return run_browser(argc, argv);
 
     // HOME is the app's data container on visionOS; Documents is the part devicectl copies from.
     char const* home = getenv("HOME");
