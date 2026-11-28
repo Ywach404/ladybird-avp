@@ -48,3 +48,14 @@ region, at most 1 GiB per memory and 4 GiB for all memories of the
 process, so memories fit in the cage and leave half of it to
 JavaScript. 0021 opens fonts that only CoreText can draw by name on
 visionOS, as on macOS (PingFang, the fallback for Han). Reasoning in `docs/decisions.md`.
+
+0030 to 0031 and rust 0030 to 0032 stop a page that fills the 8 GiB cage
+from ending the app. Ladybird 0030 holds the top 256 MiB of the cage back
+for the engine's own storage on visionOS, so a page's ArrayBuffers and
+Wasm memories stop at a ceiling below it; rust 0030 takes interpreter
+feedback from that reserve and runs an executable without feedback when
+even that is full. Rust 0031 and ladybird 0031 make an ArrayBuffer made
+from bytes (fetch, Blob, XHR, FileReader, WebSocket, Web Crypto,
+`Uint8Array.fromBase64`) throw a RangeError instead of abort, and rust
+0032 does the same for Web Audio and IndexedDB binary keys. Reasoning,
+and what each API reports, in `docs/decisions.md`.
