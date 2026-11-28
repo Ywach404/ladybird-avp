@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>multi A waiting</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1e6bd6; color: white; font: bold 48px sans-serif; }
+  main { position: absolute; left: 0; right: 0; top: 120px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <div>VIEW A</div>
+  <div id="result">worker running</div>
+</main>
+<script>
+// A dedicated worker on a thread of this WebContent: counts the primes below 300000 and answers with the count.
+const source = `
+  onmessage = (event) => {
+    const limit = event.data;
+    const sieve = new Uint8Array(limit);
+    let count = 0;
+    for (let i = 2; i < limit; ++i) {
+      if (sieve[i]) continue;
+      ++count;
+      for (let j = i * i; j < limit; j += i) sieve[j] = 1;
+    }
+    postMessage(count);
+  };`;
+const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+worker.onmessage = (event) => {
+  document.getElementById("result").textContent = "primes " + event.data;
+  document.title = "multi A worker=" + event.data;
+};
+worker.onerror = () => { document.title = "multi A worker failed"; };
+worker.postMessage(300000);
+</script>
+</body>
+</html>

@@ -56,14 +56,14 @@ target_compile_options(ladybird-avp-render PRIVATE -Wno-exit-time-destructors)
 # render (scripts/render-smoke-xros.sh). An app is launched, not run with a command line, so app_main.cpp maps a launch
 # onto one mode or the other, and calls the launcher's main() renamed for this target (render_main_for_app.cpp) for a
 # render. Every setting of the launcher target is copied, so the two cannot drift.
-add_executable(ladybird-avp-app app_main.cpp render_main_for_app.cpp probe.cpp ServiceThreads.cpp ui/LadybirdEngine.mm ${service_mains} ${service_sandboxes})
+add_executable(ladybird-avp-app app_main.cpp render_main_for_app.cpp probe.cpp ServiceThreads.cpp ui/LadybirdEngine.mm multi_view_smoke.mm ${service_mains} ${service_sandboxes})
 foreach (property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
     get_target_property(values ladybird-avp-render ${property})
     if (values)
         set_property(TARGET ladybird-avp-app PROPERTY ${property} ${values})
     endif()
 endforeach()
-set_source_files_properties(ui/LadybirdEngine.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(ui/LadybirdEngine.mm multi_view_smoke.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 # The SwiftUI shell, compiled by swiftc into a static library that the app links. CMake's own Swift support is not
 # enabled for the whole Ladybird tree just for these files; the library is a plain input of the link instead. Swift

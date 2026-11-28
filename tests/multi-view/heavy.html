@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>multi C waiting</title>
+<style>
+  html, body { margin: 0; background: #1ea34a; color: white; font: bold 48px sans-serif; }
+  header { padding-top: 120px; text-align: center; }
+  #grid { display: grid; grid-template-columns: repeat(40, 1fr); gap: 1px; margin: 20px; }
+  #grid div { height: 6px; }
+  table { margin: 20px; font: 10px monospace; color: #dfffe8; border-collapse: collapse; }
+  td { border: 1px solid #148a3a; padding: 1px 3px; }
+</style>
+</head>
+<body>
+<header>VIEW C<div id="status">building</div></header>
+<div id="grid"></div>
+<table id="table"></table>
+<script>
+// Heavy for its size: 24000 grid cells with their own colors, a 1500 row table, and a style flush after each batch.
+const started = performance.now();
+const grid = document.getElementById("grid");
+for (let batch = 0; batch < 24; ++batch) {
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < 1000; ++i) {
+    const cell = document.createElement("div");
+    const n = batch * 1000 + i;
+    cell.style.background = `hsl(${(n * 7) % 360} 70% 50%)`;
+    fragment.appendChild(cell);
+  }
+  grid.appendChild(fragment);
+  grid.offsetHeight;
+}
+const table = document.getElementById("table");
+for (let row = 0; row < 1500; ++row) {
+  const tr = table.insertRow();
+  for (let column = 0; column < 8; ++column)
+    tr.insertCell().textContent = (row * 8 + column).toString(36);
+}
+const nodes = document.getElementsByTagName("*").length;
+const elapsed = Math.round(performance.now() - started);
+document.getElementById("status").textContent = nodes + " elements in " + elapsed + " ms";
+requestAnimationFrame(() => { document.title = "multi C heavy nodes=" + nodes; });
+</script>
+</body>
+</html>

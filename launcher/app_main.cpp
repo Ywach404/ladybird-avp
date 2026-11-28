@@ -64,6 +64,9 @@ int ladybird_avp_render_main(int argc, char** argv);
 // The browser, in Swift (ui/App.swift).
 extern "C" int ladybird_avp_ui_main(int argc, char** argv);
 
+// The multi-view smoke test, through the engine bridge (multi_view_smoke.mm).
+extern "C" int ladybird_avp_multi_view_smoke(int argc, char** argv);
+
 // The browser's log goes to Documents/ui.log, for the same reason the render's does: a detached launch has no console.
 static int run_browser(int argc, char** argv)
 {
@@ -82,6 +85,12 @@ static int run_browser(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    // Spawned by scripts/multi-view-smoke-xrsimulator.sh with a command line, never launched from the Home View.
+    if (argc >= 2 && strcmp(argv[1], "--multi-view-smoke") == 0) {
+        LadybirdAVP::launch_clock().start();
+        return ladybird_avp_multi_view_smoke(argc, argv);
+    }
+
     // A render names a page; anything else (no arguments from the Home View, or options a debugger adds) is the
     // browser.
     if (argc < 3 || argv[1][0] == '-')

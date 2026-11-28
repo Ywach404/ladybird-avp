@@ -10,6 +10,10 @@
 #   CONFIGURE_ONLY=1 stops after CMake.
 #   VERIFY_ONLY=1 skips configure and build and only checks the archives.
 #   JOBS=n limits ninja's parallelism (default: ninja's own).
+#   TSAN=1 builds with ThreadSanitizer (upstream's ENABLE_THREAD_SANITIZER,
+#   which also turns on the Rust crates' thread-sanitizer annotations) into
+#   build/ladybird-xrsimulator-tsan, from the same source copy. Simulator
+#   only. The dependency tree stays uninstrumented.
 #   PLATFORM=xrsimulator (the default) or xros (the device). The device
 #   build has its own dependency tree, source copy and build tree
 #   (build/vcpkg_installed-xros, build/ladybird-src-xros,
@@ -56,6 +60,12 @@ case $PLATFORM in
     *) echo "error: PLATFORM must be xrsimulator or xros, not $PLATFORM" >&2; exit 1 ;;
 esac
 OUT=$ROOT/build/ladybird-$PLATFORM
+SANITIZER_FLAGS=
+if [ "${TSAN:-0}" = 1 ]; then
+    [ "$PLATFORM" = xrsimulator ] || { echo "error: TSAN=1 is for the simulator" >&2; exit 1; }
+    OUT=$ROOT/build/ladybird-$PLATFORM-tsan
+    SANITIZER_FLAGS=-DENABLE_THREAD_SANITIZER=ON
+fi
 VCPKG_DIR=$ROOT/build/vcpkg
 INSTALLED=$ROOT/build/vcpkg_installed-$PLATFORM
 TRIPLET=arm64-$PLATFORM
@@ -129,8 +139,9 @@ if [ ! -f "$SRC/.patch-stamp" ] || [ "$(cat "$SRC/.patch-stamp")" != "$PIN $stam
     echo "$PIN" > "$SRC/REVISION"
     echo "$PIN $stamp" > "$SRC/.patch-stamp"
     # git archive stamps every file with the commit time; a new tree gets a
-    # clean build so no object outlives the source it came from.
-    rm -rf "$OUT"
+    # clean build so no object outlives the source it came from, in every
+    # tree built from this copy.
+    rm -rf "$ROOT/build/ladybird-$PLATFORM" "$ROOT/build/ladybird-$PLATFORM-tsan"
 fi
 
 # 4. Configure. vcpkg's toolchain in classic mode over the existing install
@@ -182,6 +193,7 @@ if [ ! -f "$OUT/build.ninja" ]; then
         -DPKG_CONFIG_EXECUTABLE="$PKGCONF" \
         -DPython3_EXECUTABLE="$PYTHON" \
         -DLADYBIRD_AVP_LAUNCHER_DIR="$ROOT/launcher" \
+        $SANITIZER_FLAGS \
         > "$LOGS/configure.log" 2>&1 || { tail -40 "$LOGS/configure.log"; exit 1; }
     echo "configured in $(( $(date +%s) - start )) s"
 fi
