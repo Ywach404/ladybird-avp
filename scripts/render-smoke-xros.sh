@@ -183,8 +183,8 @@ render() {
     log=$STAGE/$name.log
     png=$RENDERS/device-$name.png
     rm -f "$log" "$png"
-    # The launch call itself waits while the headset is asleep or off a head,
-    # so the render's wait starts once it returns.
+    # The launch call itself has once blocked for minutes before the process
+    # ran (cause not known), so the render's wait starts once it returns.
     launch_start=$(date +%s)
     run=$name-$(date +%s)-$$
     xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
