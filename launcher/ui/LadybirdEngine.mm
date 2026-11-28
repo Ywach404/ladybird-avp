@@ -32,6 +32,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/PageBackingStores.h>
+#include <LibWebView/SearchEngine.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 
@@ -272,7 +273,16 @@ public:
 
     void open_input(std::string const& text)
     {
-        auto url = WebView::sanitize_url(StringView { text.data(), text.size() }, WebView::Application::settings().search_engine_settings().engine, WebView::AppendTLD::No);
+        // A new profile has no search engine chosen, and the address bar is the only place to search from, so words
+        // go to DuckDuckGo, one of upstream's built-in engines, until a settings page exists.
+        auto engine = WebView::Application::settings().search_engine_settings().engine;
+        if (!engine.has_value()) {
+            for (auto const& builtin : WebView::builtin_search_engines()) {
+                if (builtin.name == "DuckDuckGo"sv)
+                    engine = builtin;
+            }
+        }
+        auto url = WebView::sanitize_url(StringView { text.data(), text.size() }, engine, WebView::AppendTLD::No);
         if (!url.has_value()) {
             warnln("[ui] not a URL: {}", StringView { text.data(), text.size() });
             return;
@@ -408,6 +418,21 @@ private:
             on_main_thread(^(id<LBEngineDelegate> delegate) {
                 [delegate engineRequestsPrompt:string defaultText:default_string];
             });
+        };
+        // A link with target=_blank, or window.open(), makes a top-level traversable in the page's process, which
+        // needs a view. With one tab, that view is kept out of sight and the first page it navigates to loads in this
+        // view instead; the hidden one then closes. What the opener could do with the window it opened is lost.
+        on_new_web_view = [this](Web::HTML::ActivateTab, Web::HTML::WebViewHints, WebView::CanonicalTraversable& traversable) {
+            auto child = HeadlessWebView::create_child(*this, traversable);
+            auto* child_view = child.ptr();
+            child->on_url_change = [weak_this = make_weak_ptr<VisionWebView>(), child_view](URL::URL const& url) {
+                if (url.scheme() == "about"sv || !weak_this)
+                    return;
+                warnln("[ui] a new window asked for {}; loading it in the tab", url);
+                weak_this->load_from_browser_ui(url);
+                child_view->request_close();
+            };
+            return adopt_child_web_view(move(child)).handle();
         };
         // A page leaving with unsaved work is let go: there is no prompt for it yet.
         on_request_before_unload = [](String const&, Function<void(bool)> on_complete) { on_complete(true); };
