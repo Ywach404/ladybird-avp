@@ -59,8 +59,12 @@ copy_from() {
 }
 
 run=$NAME-$(date +%s)-$$
+# The app starts every line of the scripted session with this secret, and only
+# those lines are believed: a page can write to the same log and could
+# otherwise forge "[check] PASS", "done" or a snapshot line.
+nonce=$(openssl rand -hex 16)
 env_json=$(python3 -c 'import json, sys; print(json.dumps({k: v for k, v in zip(sys.argv[1::2], sys.argv[2::2]) if v}))' \
-    LADYBIRD_AVP_RUN "$run" LADYBIRD_AVP_START_URL "${START_URL:-}" LADYBIRD_AVP_UI_SCRIPT "${UI_SCRIPT:-}" \
+    LADYBIRD_AVP_RUN "$run" LADYBIRD_AVP_LOG_NONCE "$nonce" LADYBIRD_AVP_START_URL "${START_URL:-}" LADYBIRD_AVP_UI_SCRIPT "${UI_SCRIPT:-}" \
     LADYBIRD_AVP_SCALE "${LADYBIRD_AVP_SCALE:-}" LADYBIRD_AVP_SHOW_TARGETS "${SHOW_TARGETS:-}")
 xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
     --environment-variables "$env_json" "$BUNDLE_ID" > "$STAGE/$NAME-launch.log" 2>&1 \
@@ -74,7 +78,7 @@ while [ $(( $(date +%s) - started )) -lt "$WAIT_S" ]; do
     sleep 3
     copy_from ui.log "$log" || continue
     grep -qx "\[app\] run $run" "$log" || continue
-    if [ -n "${UI_SCRIPT:-}" ] && grep -q '^\[script\] done' "$log"; then
+    if [ -n "${UI_SCRIPT:-}" ] && grep -q "^$nonce \[script\] done\$" "$log"; then
         break
     fi
     if grep -qE 'VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR|panicked at' "$log"; then
@@ -85,11 +89,23 @@ done
 
 mkdir -p "$RENDERS"
 if [ -f "$log" ]; then
-    for snapshot in $(sed -n 's|^\[script\] snapshot [0-9x]* to .*/Documents/\(.*\.png\)$|\1|p' "$log"); do
+    trusted=$STAGE/$NAME.session.log
+    sed -n "s/^$nonce //p" "$log" > "$trusted"
+    sed -n 's|^\[script\] snapshot [0-9x]* to .*/Documents/\([^/]*\.png\)$|\1|p' "$trusted" | while IFS= read -r snapshot; do
+        case $snapshot in
+            *[!A-Za-z0-9_.-]* | *..*) echo "$NAME: skipped a snapshot named $snapshot"; continue ;;
+        esac
         copy_from "$snapshot" "$RENDERS/ui-device-$NAME-$snapshot" && echo "$NAME: snapshot $RENDERS/ui-device-$NAME-$snapshot"
     done
-    grep -E '^\[script\]|^\[check\]|^\[targets\]|^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$log" | sed "s/^/$NAME: /"
+    grep -E '^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$log" | sed "s/^/$NAME: (engine) /"
+    sed "s/^/$NAME: /" "$trusted"
     echo "$NAME: log $log"
+    passed=$(grep -c '^\[check\] PASS' "$trusted" || true)
+    failed=$(grep -c '^\[check\] FAIL' "$trusted" || true)
+    if [ $(( passed + failed )) -gt 0 ]; then
+        echo "$NAME: checks: $passed passed, $failed failed"
+    fi
+    [ "$failed" -eq 0 ] || exit 1
 else
     echo "$NAME: FAILED, no log from this launch after $WAIT_S s"
     exit 1

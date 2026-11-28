@@ -49,7 +49,12 @@ DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)
 rm -f "$DATA/Documents/"*.png "$DATA/Documents/ui.log"
 
 run=$NAME-$(date +%s)-$$
+# The app starts every line of the scripted session with this secret, and only
+# those lines are believed: a page can write to the same log (its console, an
+# error it throws), and could otherwise forge "[check] PASS" or "done".
+nonce=$(openssl rand -hex 16)
 SIMCTL_CHILD_LADYBIRD_AVP_RUN=$run \
+SIMCTL_CHILD_LADYBIRD_AVP_LOG_NONCE=$nonce \
 SIMCTL_CHILD_LADYBIRD_AVP_START_URL=${START_URL:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_UI_SCRIPT=${UI_SCRIPT:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
@@ -58,7 +63,7 @@ SIMCTL_CHILD_LADYBIRD_AVP_SHOW_TARGETS=${SHOW_TARGETS:-} \
 start=$(date +%s)
 log=$DATA/Documents/ui.log
 while [ $(( $(date +%s) - start )) -lt "$WAIT_S" ]; do
-    if [ -n "${UI_SCRIPT:-}" ] && grep -q '^\[script\] done' "$log" 2>/dev/null; then
+    if [ -n "${UI_SCRIPT:-}" ] && grep -q "^$nonce \[script\] done\$" "$log" 2>/dev/null; then
         break
     fi
     if grep -qE 'VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR|panicked at' "$log" 2>/dev/null; then
@@ -71,15 +76,24 @@ done
 
 mkdir -p "$RENDERS"
 cp "$log" "$STAGE/$NAME.log"
+# The session's own lines, without the secret; the engine's lines ([ui] and
+# [frames], from C++) are shown as they are but never counted.
+trusted=$STAGE/$NAME.session.log
+sed -n "s/^$nonce //p" "$STAGE/$NAME.log" > "$trusted"
 xcrun simctl io "$UDID" screenshot "$RENDERS/ui-sim-$NAME.png" > /dev/null 2>&1
 for png in "$DATA/Documents/"*.png; do
     [ -f "$png" ] || continue
-    cp "$png" "$RENDERS/ui-sim-$NAME-$(basename "$png")"
+    base=$(basename "$png")
+    case $base in
+        *[!A-Za-z0-9_.-]* | *..*) echo "$NAME: skipped a snapshot named $base"; continue ;;
+    esac
+    cp "$png" "$RENDERS/ui-sim-$NAME-$base"
 done
-grep -E '^\[script\]|^\[check\]|^\[targets\]|^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$STAGE/$NAME.log" | sed "s/^/$NAME: /"
+grep -E '^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$STAGE/$NAME.log" | sed "s/^/$NAME: (engine) /"
+sed "s/^/$NAME: /" "$trusted"
 echo "$NAME: screenshot $RENDERS/ui-sim-$NAME.png, log $STAGE/$NAME.log"
-passed=$(grep -c '^\[check\] PASS' "$STAGE/$NAME.log" || true)
-failed=$(grep -c '^\[check\] FAIL' "$STAGE/$NAME.log" || true)
+passed=$(grep -c '^\[check\] PASS' "$trusted" || true)
+failed=$(grep -c '^\[check\] FAIL' "$trusted" || true)
 if [ $(( passed + failed )) -gt 0 ]; then
     echo "$NAME: checks: $passed passed, $failed failed"
 fi

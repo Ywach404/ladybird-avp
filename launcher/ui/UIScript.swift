@@ -290,6 +290,10 @@ enum UIScript {
     }
 
     private static func snapshot(browser: Browser, name: String) {
+        // The name becomes a file name here and in the run scripts, which copy the file off by it.
+        guard !name.isEmpty, name.count <= 64, name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
+            return log("[script] refused the snapshot name \(name)")
+        }
         guard let frame = browser.pageView?.shownFrame else { return log("[script] no frame shown yet") }
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let url = documents.appendingPathComponent("\(name).png")
