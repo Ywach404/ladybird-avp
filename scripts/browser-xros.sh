@@ -72,20 +72,42 @@ xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
 started=$(date +%s)
 echo "$NAME: launched"
 
+# A crash marker counts only at the start of a line, where AK's verification
+# and assertion failures, unexpected errors and Rust panics print it. A page's
+# console output and exceptions start with a timestamp and cannot start a
+# line of their own (patches/ladybird/0052), so a page cannot fake an abort.
+esc=$(printf '\033')
+abort_pattern="^($esc\\[[0-9;]*m)?(VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR)|^thread '.*panicked at"
 log=$STAGE/$NAME.log
 rm -f "$log"
+aborted=0
+done_seen=0
 while [ $(( $(date +%s) - started )) -lt "$WAIT_S" ]; do
     sleep 3
     copy_from ui.log "$log" || continue
     grep -qx "\[app\] run $run" "$log" || continue
     if [ -n "${UI_SCRIPT:-}" ] && grep -q "^$nonce \[script\] done\$" "$log"; then
+        done_seen=1
         break
     fi
-    if grep -qE 'VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR|panicked at' "$log"; then
+    if grep -qE "$abort_pattern" "$log"; then
         echo "$NAME: FAILED, the app aborted"
+        aborted=1
         break
     fi
 done
+
+# Whether the app still runs on the headset: a crash with no marker in the log
+# ends a session as surely as one with. A failed query is reported, not taken
+# as a crash.
+running=unknown
+if processes=$(xcrun devicectl device info processes --device "$DEVICE" 2>/dev/null); then
+    if printf '%s\n' "$processes" | grep -q "ladybird-avp.app/ladybird-avp"; then
+        running=yes
+    else
+        running=no
+    fi
+fi
 
 mkdir -p "$RENDERS"
 if [ -f "$log" ]; then
@@ -97,7 +119,7 @@ if [ -f "$log" ]; then
         esac
         copy_from "$snapshot" "$RENDERS/ui-device-$NAME-$snapshot" && echo "$NAME: snapshot $RENDERS/ui-device-$NAME-$snapshot"
     done
-    grep -E '^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$log" | sed "s/^/$NAME: (engine) /"
+    grep -E "^\[frames\]|^\[ui\]|$abort_pattern" "$log" | sed "s/^/$NAME: (engine) /"
     sed "s/^/$NAME: /" "$trusted"
     echo "$NAME: log $log"
     passed=$(grep -c '^\[check\] PASS' "$trusted" || true)
@@ -105,7 +127,18 @@ if [ -f "$log" ]; then
     if [ $(( passed + failed )) -gt 0 ]; then
         echo "$NAME: checks: $passed passed, $failed failed"
     fi
-    [ "$failed" -eq 0 ] || exit 1
+    status=0
+    if [ -n "${UI_SCRIPT:-}" ] && [ "$done_seen" -eq 0 ] && [ "$aborted" -eq 0 ]; then
+        echo "$NAME: FAILED, the script did not finish in $WAIT_S s (timed out, or the log stops short)"
+        status=1
+    fi
+    [ "$aborted" -eq 0 ] || status=1
+    case $running in
+        no) echo "$NAME: FAILED, the app is no longer running"; status=1 ;;
+        unknown) echo "$NAME: could not ask the headset whether the app still runs" ;;
+    esac
+    [ "$failed" -eq 0 ] || status=1
+    exit $status
 else
     echo "$NAME: FAILED, no log from this launch after $WAIT_S s"
     exit 1
