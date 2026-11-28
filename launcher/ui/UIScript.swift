@@ -8,6 +8,7 @@
 //   wait <ms>              sleep
 //   click <x> <y>          a tap at a point of the page view
 //   scroll <dy> [steps]    a pinch drag that moves the page by dy points, then its end
+//   fling <dy> <velocity>  a pinch drag of dy points released at velocity points per second, as a flick
 //   type <text>            text from the keyboard
 //   key <name>             return, backspace, tab, escape, left, right, up, down
 //   load <text>            the address bar
@@ -61,6 +62,16 @@ enum UIScript {
                 try? await Task.sleep(for: .milliseconds(16))
             }
             browser.pageView?.scroll(by: .zero, at: point, phase: .ended)
+        case "fling":
+            guard numbers.count == 2 else { return log("[script] fling needs dy velocity") }
+            let point = CGPoint(x: 200, y: 200)
+            for _ in 0..<10 {
+                browser.pageView?.scroll(by: CGPoint(x: 0, y: numbers[0] / 10), at: point, phase: .changed)
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            if browser.pageView?.startMomentum(velocity: CGPoint(x: 0, y: numbers[1]), at: point) != true {
+                browser.pageView?.scroll(by: .zero, at: point, phase: .ended)
+            }
         case "type":
             browser.pageView?.insertText(rest)
         case "key":

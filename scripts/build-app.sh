@@ -56,7 +56,8 @@ vtool -show-build "$BIN" | grep -q "platform $VTOOL_PLATFORM\$" || { echo "error
 # 1. The bundle: a flat app with the executable at the top, Ladybird's
 # resources in share/Lagom (patches/ladybird/0008 looks there when the
 # executable sits in an .app), the start page, and the smoke pages.
-rm -rf "$STAGE"
+# Only the bundle is replaced: the run scripts keep their logs beside it.
+rm -rf "$APP"
 mkdir -p "$APP/share/Lagom" "$APP/start" "$APP/render-smoke" "$APP/ui-smoke"
 cp "$BIN" "$APP/$EXE"
 cp -R "$SRC/Base/res/" "$APP/share/Lagom/"

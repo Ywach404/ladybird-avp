@@ -83,9 +83,17 @@ final class PageUIView: UIView, UIKeyInput {
 
     // MARK: Pointer
 
+    // Set from the engine: whether a field in the page has focus.
+    var isTextInputActive = false
+
     @objc private func didTap(_ recognizer: UITapGestureRecognizer) {
         stopMomentum()
         click(at: recognizer.location(in: self))
+        // A tap on the field that already has focus changes nothing the engine reports, so the keyboard, dismissed
+        // by the user or taken by the address bar meanwhile, is asked for again here.
+        if isTextInputActive && !isFirstResponder {
+            setKeyboardShown(true)
+        }
     }
 
     func click(at point: CGPoint) {
@@ -105,10 +113,11 @@ final class PageUIView: UIView, UIKeyInput {
             // The page moves with the hand, as a touch scroll does: a hand moving up scrolls the page down.
             scroll(by: CGPoint(x: -delta.x, y: -delta.y), at: location, phase: .changed)
         case .ended, .cancelled:
-            scroll(by: .zero, at: location, phase: .ended)
-            if recognizer.state == .ended {
-                let velocity = recognizer.velocity(in: self)
-                startMomentum(velocity: CGPoint(x: -velocity.x, y: -velocity.y), at: location)
+            // As the Qt view sends a touchpad's: when a flick hands the scroll over to momentum, the end of the
+            // gesture waits until the momentum runs out.
+            let velocity = recognizer.velocity(in: self)
+            if recognizer.state != .ended || !startMomentum(velocity: CGPoint(x: -velocity.x, y: -velocity.y), at: location) {
+                scroll(by: .zero, at: location, phase: .ended)
             }
         default:
             break
@@ -132,13 +141,17 @@ final class PageUIView: UIView, UIKeyInput {
         }
     }
 
-    private func startMomentum(velocity: CGPoint, at location: CGPoint) {
-        guard hypot(velocity.x, velocity.y) > 200 else { return }
+    // Whether the flick was fast enough to keep the page moving; the momentum ends the gesture when it stops.
+    @discardableResult
+    func startMomentum(velocity: CGPoint, at location: CGPoint) -> Bool {
+        stopMomentum()
+        guard hypot(velocity.x, velocity.y) > 200 else { return false }
         let momentum = Momentum(velocity: velocity, location: location)
         let link = CADisplayLink(target: self, selector: #selector(stepMomentum(_:)))
         momentum.link = link
         self.momentum = momentum
         link.add(to: .main, forMode: .common)
+        return true
     }
 
     @objc private func stepMomentum(_ link: CADisplayLink) {
@@ -159,8 +172,10 @@ final class PageUIView: UIView, UIKeyInput {
     }
 
     private func stopMomentum() {
-        momentum?.link?.invalidate()
-        momentum = nil
+        guard let momentum else { return }
+        momentum.link?.invalidate()
+        self.momentum = nil
+        scroll(by: .zero, at: momentum.location, phase: .ended)
     }
 
     // MARK: Keyboard
@@ -168,10 +183,13 @@ final class PageUIView: UIView, UIKeyInput {
     // The system keyboard comes up when this view becomes first responder, which it does while a field in the page
     // has focus.
     func setKeyboardShown(_ shown: Bool) {
+        isTextInputActive = shown
         if shown {
-            becomeFirstResponder()
+            let became = becomeFirstResponder()
+            UIScript.log("[ui] keyboard: page view became first responder: \(became)")
         } else if isFirstResponder {
             resignFirstResponder()
+            UIScript.log("[ui] keyboard: page view resigned first responder")
         }
     }
 
