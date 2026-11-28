@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ladybird-avp render smoke</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #f4f1ea; color: #222; }
+  header { background: #1d3557; color: #f1faee; padding: 18px 28px; }
+  header h1 { margin: 0; font-size: 30px; }
+  main { display: flex; gap: 24px; padding: 24px 28px; }
+  .card { flex: 1; background: white; border: 3px solid #e63946; border-radius: 12px; padding: 16px; }
+  .card:nth-child(2) { border-color: #2a9d8f; }
+  .card:nth-child(3) { border-color: #e9c46a; }
+  #js-status { font-size: 26px; font-weight: bold; color: #b00020; }
+  #js-status.ran { color: #2a7d2e; }
+  img { width: 192px; height: 192px; image-rendering: pixelated; border: 2px solid #333; }
+  ul { margin: 8px 0 0 0; }
+  footer { margin: 0 28px; padding: 12px; background: repeating-linear-gradient(45deg, #a8dadc, #a8dadc 12px, #457b9d 12px, #457b9d 24px); color: white; font-weight: bold; text-align: center; border-radius: 8px; }
+</style>
+</head>
+<body>
+<header><h1>Ladybird on visionOS: one process, every service a thread</h1></header>
+<main>
+  <section class="card">
+    <h2>JavaScript</h2>
+    <p id="js-status">JS DID NOT RUN</p>
+    <ul id="list"></ul>
+  </section>
+  <section class="card">
+    <h2>Image</h2>
+    <img src="checker.png" alt="checker">
+  </section>
+  <section class="card">
+    <h2>Layout</h2>
+    <p>Three flex cards with borders, rounded corners, a gradient footer and system text.</p>
+    <p style="font-family: Courier"><b>Courier bold</b> and <i>Courier italic</i></p>
+    <p style="font-family: Avenir"><b>Avenir bold</b> and <i>Avenir italic</i></p>
+    <p lang="zh-Hans">简体中文：该域名用于文档示例。</p>
+    <p lang="ja">日本語：ひらがなとカタカナ</p>
+  </section>
+</main>
+<footer id="footer">CSS footer</footer>
+<script>
+  const status = document.getElementById("js-status");
+  status.textContent = "JS RAN: interpreter " + (6 * 7);
+  status.className = "ran";
+  const list = document.getElementById("list");
+  for (const word of ["created", "by", "script"]) {
+    const item = document.createElement("li");
+    item.textContent = word;
+    list.appendChild(item);
+  }
+  document.getElementById("footer").textContent = "footer rewritten by script at " + new Date(0).toISOString();
+</script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+--- a/Libraries/LibGfx/Font/FontDatabase.cpp
++++ b/Libraries/LibGfx/Font/FontDatabase.cpp
+@@ -11,6 +11,7 @@
+ #include <LibGfx/Font/FontDatabase.h>
+ #include <LibGfx/Font/SystemFallbackFonts.h>
+ #include <LibGfx/Font/SystemFontMatcher.h>
++#include <stdlib.h>
+ 
+ #if defined(AK_OS_HAIKU)
+ #    include <FindDirectory.h>
+@@ -140,6 +141,14 @@
+         "/System/Library/Fonts"_string,
+         "/Library/Fonts"_string,
+         TRY(String::formatted("{}/Library/Fonts"sv, Core::StandardPaths::home_directory())),
++    } };
++
++#    elif defined(AK_OS_VISIONOS)
++    // The system's fonts are in subdirectories of /System/Library/Fonts. The simulator runs on the Mac's file system,
++    // with the root of the simulated system named by SIMULATOR_ROOT, which a device does not set.
++    auto const* simulator_root = getenv("SIMULATOR_ROOT");
++    return Vector<String> { {
++        TRY(String::formatted("{}/System/Library/Fonts"sv, simulator_root ? simulator_root : "")),
+     } };
+ 
+ #    elif defined(AK_OS_ANDROID)
+--- a/Libraries/LibWebView/FontService.cpp
++++ b/Libraries/LibWebView/FontService.cpp
+@@ -13,7 +13,7 @@
+ #include <LibGfx/Font/PathFontProvider.h>
+ #include <LibWebView/FontService.h>
+ 
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ #    include <LibGfx/Font/TypefaceCoreText.h>
+ #endif
+ 
+@@ -106,7 +106,7 @@
+             // A face without a family name cannot be matched.
+             if (typeface->family().is_empty())
+                 return;
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+             // The compositor draws the faces of installed fonts with CoreText, which does not load every face that
+             // HarfBuzz reads, such as one with hvgl outlines.
+             if (!Gfx::core_text_accepts_font_data(*typeface->font_data_backing(), ttc_index))
+--- a/Services/Compositor/FontSkia.cpp
++++ b/Services/Compositor/FontSkia.cpp
+@@ -37,6 +37,12 @@
+ #    include <src/ports/SkTypeface_win_dw.h>
+ #endif
+ 
++#ifdef AK_OS_VISIONOS
++#    include <LibGfx/Font/TypefaceCoreText.h>
++#    include <ports/SkTypeface_mac.h>
++#    include <src/ports/SkTypeface_mac_ct.h>
++#endif
++
+ using Compositor::FontRasterizer;
+ 
+ static FontRasterizer s_font_rasterizer { FontRasterizer::Platform };
+@@ -121,6 +127,17 @@
+         return SkMakeTypefaceFromCTFont(font);
+     }
+     return SkTypeface_Mac::MakeFromStream(std::make_unique<SkMemoryStream>(data), SkFontArguments {});
++#elif defined(AK_OS_VISIONOS)
++    // CoreText is the font manager of the platform, as on macOS, and Skia is built without FreeType for visionOS. The
++    // CoreText typeface loader of Skia loads only the first face of font data here too.
++    if (typeface.collection_index() != 0) {
++        auto font = Gfx::create_core_text_font_from_data(typeface.font_data_backing().release_nonnull(), typeface.font_data(), typeface.collection_index());
++        if (!font)
++            return nullptr;
++        ScopeGuard release_font = [&] { CFRelease(font); };
++        return SkMakeTypefaceFromCTFont(font);
++    }
++    return SkTypeface_Mac::MakeFromStream(std::make_unique<SkMemoryStream>(data), SkFontArguments {});
+ #elif defined(AK_OS_WINDOWS)
+     return DWriteFontTypeface::MakeFromStream(std::make_unique<SkMemoryStream>(data), SkFontArguments {}.setCollectionIndex(static_cast<int>(typeface.collection_index())));
+ #else
+@@ -145,10 +162,12 @@
+     if (auto skia_typeface = make_platform_skia_typeface(data, typeface))
+         return skia_typeface;
+ 
++#if !defined(AK_OS_VISIONOS)
+     // FreeType also loads some data that the font manager of the platform does not.
+     static NeverDestroyed<sk_sp<SkFontMgr>> font_manager { SkFontMgr_New_Custom_Empty() };
+     if (auto skia_typeface = (*font_manager)->makeFromStream(std::make_unique<SkMemoryStream>(data), SkFontArguments {}.setCollectionIndex(static_cast<int>(typeface.collection_index()))))
+         return skia_typeface;
++#endif
+ 
+     dbgln("Compositor: Skia does not load the typeface of family '{}'", typeface.family());
+     return nullptr;

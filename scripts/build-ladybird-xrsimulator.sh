@@ -20,6 +20,10 @@
 # through Meta/CMake/rust_crate.cmake, so scripts/build-rust-xrsimulator.sh
 # is not needed here; it stays the quick way to build the crates alone.
 #
+# The single-process launcher in launcher/ is configured into the same tree
+# (patches/ladybird/0006 adds it when LADYBIRD_AVP_LAUNCHER_DIR is set) but
+# not built here: scripts/render-smoke-xrsimulator.sh links and runs it.
+#
 # No Qt: upstream has no switch for the UI alone, so patches/ladybird/0001
 # leaves UI/ and the Qt package search out when building for visionOS.
 #
@@ -158,6 +162,7 @@ if [ ! -f "$OUT/build.ninja" ]; then
         -DLADYBIRD_CACHE_DIR="$ROOT/build/ladybird-caches" \
         -DPKG_CONFIG_EXECUTABLE="$PKGCONF" \
         -DPython3_EXECUTABLE="$PYTHON" \
+        -DLADYBIRD_AVP_LAUNCHER_DIR="$ROOT/launcher" \
         > "$LOGS/configure.log" 2>&1 || { tail -40 "$LOGS/configure.log"; exit 1; }
     echo "configured in $(( $(date +%s) - start )) s"
 fi

@@ -1,0 +1,250 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,6 +141,10 @@
+     if (NOT VISIONOS)
+         add_subdirectory(UI)
+     endif()
++    # The visionOS launcher, which runs every service on a thread of one process, lives outside this tree.
++    if (VISIONOS AND LADYBIRD_AVP_LAUNCHER_DIR)
++        add_subdirectory(${LADYBIRD_AVP_LAUNCHER_DIR} ${CMAKE_BINARY_DIR}/ladybird-avp-launcher)
++    endif()
+ 
+     include(check_skia_confinement)
+     set(processes_without_skia ${ladybird_helper_processes} WebDriver)
+--- a/Libraries/LibCore/Process.h
++++ b/Libraries/LibCore/Process.h
+@@ -86,6 +86,12 @@
+ 
+     pid_t pid() const;
+ 
++#if defined(AK_OS_VISIONOS)
++    // A visionOS service is a thread of the app, not a process. It is tracked by an id that no process has, so that
++    // nothing which ends or waits for a process by its id can reach the app itself.
++    static Process for_in_process_service(pid_t id) { return Process { id }; }
++#endif
++
+     ErrorOr<int> wait_for_termination() const;
+ 
+ private:
+--- a/Libraries/LibCore/ResourceImplementation.cpp
++++ b/Libraries/LibCore/ResourceImplementation.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <AK/NeverDestroyed.h>
++#include <AK/Platform.h>
+ #include <LibCore/DirIterator.h>
+ #include <LibCore/File.h>
+ #include <LibCore/ResourceImplementation.h>
+@@ -20,6 +21,12 @@
+ 
+ void ResourceImplementation::install(OwnPtr<ResourceImplementation> the)
+ {
++#if defined(AK_OS_VISIONOS)
++    // Every service runs in the app's one process and installs the same resource root as it starts, while the threads
++    // that started earlier may be reading through the one that is installed. The first one stays.
++    if (installed_resource_implementation())
++        return;
++#endif
+     installed_resource_implementation() = move(the);
+ }
+ 
+--- a/Libraries/LibGfx/Font/FontDatabase.cpp
++++ b/Libraries/LibGfx/Font/FontDatabase.cpp
+@@ -64,6 +64,12 @@
+ 
+ SystemFontProvider& FontDatabase::install_system_font_provider(NonnullOwnPtr<SystemFontProvider> provider)
+ {
++#if defined(AK_OS_VISIONOS)
++    // The Compositor and WebContent are threads of one process on visionOS, and each connects to the same font service
++    // as it starts. The provider the first one installed answers for both.
++    if (m_system_font_provider)
++        return *m_system_font_provider;
++#endif
+     VERIFY(!m_system_font_provider);
+     clear_system_fallback_font_cache();
+     m_system_font_provider = move(provider);
+--- a/Libraries/LibIPC/StartupTransport.cpp
++++ b/Libraries/LibIPC/StartupTransport.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/OwnPtr.h>
+ #include <LibIPC/StartupTransport.h>
+ #include <LibIPC/Transport.h>
+ 
+@@ -30,10 +31,22 @@
+ #elif defined(AK_OS_VISIONOS)
+ 
+ // A visionOS app cannot spawn its helpers, so no process starts with a connection to take over. The services run in
+-// the app's own process and are handed one end of Transport::create_paired() instead.
++// the app's own process, each on a thread of its own, and are handed one end of Transport::create_paired() instead.
++// NB: A pointer, so that a thread that never takes its handle over has nothing to destroy at exit.
++static thread_local TransportHandle* s_startup_transport { nullptr };
++
++void set_startup_transport_for_current_thread(TransportHandle handle)
++{
++    delete s_startup_transport;
++    s_startup_transport = new TransportHandle(move(handle));
++}
++
+ ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
+ {
+-    return Error::from_string_literal("visionOS has no startup transport");
++    if (!s_startup_transport)
++        return Error::from_string_literal("visionOS: this thread was given no startup transport");
++    auto handle = adopt_own(*exchange(s_startup_transport, nullptr));
++    return handle->create_transport();
+ }
+ 
+ #else
+--- a/Libraries/LibIPC/StartupTransport.h
++++ b/Libraries/LibIPC/StartupTransport.h
+@@ -11,10 +11,20 @@
+ #include <AK/StringView.h>
+ #include <LibIPC/Forward.h>
+ 
++#if defined(AK_OS_VISIONOS)
++#    include <LibIPC/TransportHandle.h>
++#endif
++
+ namespace IPC {
+ 
+ // Takes over the connection to the Browser that this process was spawned with. On Windows, this also takes over the
+ // line to the Browser's handle broker, which becomes this process's HandleBroker.
+ ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView mach_server_name);
++
++#if defined(AK_OS_VISIONOS)
++// A visionOS service runs on a thread of the app. Whoever starts that thread gives it its end of the connection here,
++// before the service's main takes it over with take_over_startup_transport().
++void set_startup_transport_for_current_thread(TransportHandle);
++#endif
+ 
+ }
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -1726,6 +1726,12 @@
+ 
+ TabProcesses Application::tab_processes() const
+ {
++#if defined(AK_OS_VISIONOS)
++    // Every WebContent is a thread of the app's one process on visionOS, which isolates no site from another. LibWeb's
++    // main thread VM is also one per process, so a second WebContent could not start: each tab keeps the one it starts
++    // with, as with site isolation turned off for debugging.
++    return TabProcesses::PerTabWithoutSiteIsolation;
++#endif
+     // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.
+     if (browser_options().debug_helper_processes.contains_slow(ProcessType::WebContent))
+         return TabProcesses::PerTabWithoutSiteIsolation;
+@@ -1775,6 +1781,11 @@
+ 
+ void Application::launch_spare_web_content_process()
+ {
++#if defined(AK_OS_VISIONOS)
++    // A spare WebContent would be a second one in the app's one process, which LibWeb's process-wide main thread VM
++    // does not allow (see tab_processes()).
++    return;
++#endif
+     // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
+     // session and can race browser shutdown while bootstrapping.
+     if (browser_options().webdriver_browser_endpoint.has_value())
+--- a/Libraries/LibWebView/Process.cpp
++++ b/Libraries/LibWebView/Process.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <AK/AnyOf.h>
+ #include <AK/Array.h>
++#include <AK/NeverDestroyed.h>
+ #include <AK/ScopeGuard.h>
+ #include <LibCore/Environment.h>
+ #include <LibCore/File.h>
+@@ -238,15 +239,31 @@
+     return process;
+ }
+ 
++#if defined(AK_OS_VISIONOS)
++static Process::InProcessServiceLauncher& in_process_service_launcher()
++{
++    static NeverDestroyed<Process::InProcessServiceLauncher> s_launcher;
++    return *s_launcher;
++}
++
++void Process::set_in_process_service_launcher(InProcessServiceLauncher launcher)
++{
++    in_process_service_launcher() = move(launcher);
++}
++#endif
++
+ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
+ {
+ #if defined(AK_OS_VISIONOS)
+     // A visionOS app cannot start other programs. Its services run as threads of the app, connected with
+-    // IPC::Transport::create_paired(), and nothing reaches this.
+-    (void)type;
+-    (void)options;
++    // IPC::Transport::create_paired(). Their output is the app's own, so there is none to capture.
+     (void)capture_output;
+-    return Error::from_string_literal("visionOS cannot spawn helper processes");
++    auto& launcher = in_process_service_launcher();
++    if (!launcher)
++        return Error::from_string_literal("visionOS cannot spawn helper processes, and no in-process launcher is set");
++    auto paired = TRY(IPC::Transport::create_paired());
++    auto id = TRY(launcher(type, options.arguments, move(paired.remote_handle)));
++    return ProcessAndIPCTransport { Core::Process::for_in_process_service(id), move(paired.local), {} };
+ #else
+     // Set up pipes for stdout/stderr capture if requested
+     ProcessOutputCapture output_capture;
+--- a/Libraries/LibWebView/Process.h
++++ b/Libraries/LibWebView/Process.h
+@@ -51,6 +51,13 @@
+     // For a helper that is not connected to over IPC, such as one that reports through its output and exits.
+     static ErrorOr<Core::Process> spawn_without_transport(ProcessType, Core::ProcessSpawnOptions const&);
+ 
++#if defined(AK_OS_VISIONOS)
++    // visionOS cannot spawn helpers, so the app runs each one on a thread of its own. The launcher starts the service of
++    // the given type with the given arguments on the other end of the transport, and returns the id to track it by.
++    using InProcessServiceLauncher = Function<ErrorOr<pid_t>(ProcessType, ReadonlySpan<ByteString> arguments, IPC::TransportHandle)>;
++    static void set_in_process_service_launcher(InProcessServiceLauncher);
++#endif
++
+     ProcessType type() const { return m_type; }
+ 
+     IsPrivate is_private() const { return m_is_private; }
+--- a/Services/RequestServer/main.cpp
++++ b/Services/RequestServer/main.cpp
+@@ -34,7 +34,7 @@
+ 
+ }
+ 
+-#ifndef AK_OS_WINDOWS
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_VISIONOS)
+ static void handle_signal(int signal)
+ {
+     VERIFY(signal == SIGINT || signal == SIGTERM);
+@@ -106,7 +106,8 @@
+ 
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+     // FIXME: Have another way to signal the event loop to gracefully quit on windows.
+-#ifndef AK_OS_WINDOWS
++    // NB: On visionOS this runs on a thread of the app, whose signals are the app's to handle.
++#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_VISIONOS)
+     Core::EventLoop::register_signal(SIGINT, handle_signal);
+     Core::EventLoop::register_signal(SIGTERM, handle_signal);
+ #endif
+--- a/Services/WebContent/main.cpp
++++ b/Services/WebContent/main.cpp
+@@ -348,7 +348,13 @@
+ {
+     AK::set_rich_debug_enabled(true);
+ 
++#if !defined(AK_OS_VISIONOS)
++    // NB: On visionOS this runs on a thread of the app, and these handlers would end the whole app as if it were this
++    //     process.
+     install_crash_signal_handlers();
++#else
++    (void)install_crash_signal_handlers;
++#endif
+ 
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+     auto process_state = TRY(initialize_process(arguments));
