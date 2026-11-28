@@ -1,0 +1,53 @@
+Compositor: keep each scroll's CSS position when the device pixels per
+CSS pixel change, as they do on a page zoom.
+
+The compositor keeps every scroller's offset in device pixels and, when
+a display list arrives, writes the offsets it already knows over the
+snapshot WebContent sent with it, so that its own scrolls the main
+thread has not heard of yet survive. After a zoom the snapshot is at the
+new scale but the known offsets are at the old one, so every scroller
+is put at the same device offset, which is a different CSS position.
+Nothing tells the main thread, which still reads the old position, until
+the next wheel event: the page then jumps by the ratio of the two
+scales. Measured in the visionOS app: scrollY 1500 at 100%, zoom to
+110%, a wheel of 10 CSS pixels gives 1373.64 (1500 * 2 / 2.2 + 10); with
+this change it gives 1510. The same happens on any build with the async
+compositor, and for any change of the device pixel ratio.
+
+The known offsets are rescaled by the ratio of the new scale to the old
+before they are kept. Smooth scrolls and flings in flight keep their own
+device pixel targets; those are left as they are.
+
+--- a/Services/Compositor/Rust/src/context_state/mod.rs
++++ b/Services/Compositor/Rust/src/context_state/mod.rs
+@@ -855,11 +855,29 @@
+             .did_install_scrolling_state(&self.async_scroll_tree);
+         self.scroll_snap_controller
+             .did_install_scrolling_state(&self.async_scroll_tree);
+-        if self.async_scroll_tree.device_pixels_per_css_pixel() != device_pixels_per_css_pixel_before {
++        let device_pixels_per_css_pixel_after = self.async_scroll_tree.device_pixels_per_css_pixel();
++        let mut rescaled_scroll_offsets_of_known_nodes = None;
++        if device_pixels_per_css_pixel_after != device_pixels_per_css_pixel_before {
+             for &stable_node_id in scroll_offsets_of_known_nodes.keys() {
+                 self.scroll_snap_controller.did_move_scroller(stable_node_id);
+             }
++            // The known offsets are device pixels at the scale they were scrolled at. Kept as they are, a zoom would
++            // move every scroller to the same device offset at the new scale, which the main thread learns of only at
++            // the next scroll: the page jumps then, by the ratio of the two scales. The CSS position each stands for
++            // is kept instead.
++            let factor = (device_pixels_per_css_pixel_after / device_pixels_per_css_pixel_before) as f32;
++            rescaled_scroll_offsets_of_known_nodes = Some(
++                scroll_offsets_of_known_nodes
++                    .iter()
++                    .map(|(&stable_node_id, offset)| {
++                        (stable_node_id, FloatPoint { x: offset.x * factor, y: offset.y * factor })
++                    })
++                    .collect::<HashMap<_, _>>(),
++            );
+         }
++        let scroll_offsets_of_known_nodes = rescaled_scroll_offsets_of_known_nodes
++            .as_ref()
++            .unwrap_or(scroll_offsets_of_known_nodes);
+         if let Some(offset) = self.keep_scroll_offsets_of_known_nodes(scroll_offsets_of_known_nodes) {
+             async_scrolling_viewport_rect.x = offset.x as i32;
+             async_scrolling_viewport_rect.y = offset.y as i32;

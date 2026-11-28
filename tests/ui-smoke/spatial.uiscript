@@ -1,0 +1,146 @@
+# The L3 checks: the ornament's controls, the gaze targets, and page zoom.
+#
+#   START_URL=bundle:ui-smoke/targets.html UI_SCRIPT_FILE=tests/ui-smoke/spatial.uiscript SHOW_TARGETS=1 \
+#       WAIT_S=120 scripts/browser-xrsimulator.sh spatial
+#
+# One command per line (launcher/ui/UIScript.swift lists them). "check" lines log PASS or FAIL. A zoom kept for the
+# page's host from an earlier run is reset first, since the positions below are at 100%.
+wait 2000
+wait-load
+zoom reset
+wait 1000
+log
+js return 'ratio ' + (window.ratio0 = devicePixelRatio) + ', width ' + (window.width0 = innerWidth)
+
+# Gaze targets: one view per box of each interactive element on screen, compared with the page's own list.
+targets
+check-targets expectedTargets()
+snapshot top
+tap-target 0
+wait 800
+check tap-target-follows-link location.hash === '#link-1'
+# Targets 6 and 7 are the two lines of the wrapped link; the second line must follow it too.
+tap-target 7
+wait 800
+check tap-wrapped-second-line location.hash === '#wrapped'
+
+# The page's own text field: typing and return, then the keyboard again after the ornament's address field took it
+# (the page view stays first responder of its own window meanwhile; the tap must take the keyboard back).
+tap 220 190
+wait 500
+type hello
+key return
+wait 400
+check typed-into-page document.title === 'targets: enter in hello'
+focus-address
+tap 220 190
+wait 500
+keyboard
+type !
+key return
+wait 400
+check keyboard-back-in-page document.title === 'targets: enter in hello!'
+
+# The ornament, through its controls' own actions (the buttons are drawn from the same list).
+controls
+press Back
+wait 800
+check ornament-back location.hash === '#link-1'
+press Forward
+wait 800
+check ornament-forward location.hash === '#wrapped'
+address #typed
+wait 1000
+check ornament-address location.hash === '#typed'
+press Reload
+wait 1500
+wait-load
+wait 500
+check ornament-reload document.getElementById('status').textContent === 'status: loaded'
+controls
+js return 'ratio ' + (window.ratio0 = devicePixelRatio) + ', width ' + (window.width0 = innerWidth)
+press Zoom In
+wait 1000
+check zoom-in-ratio Math.abs(devicePixelRatio / ratio0 - 1.1) < 0.001
+check zoom-in-width Math.abs(innerWidth * 1.1 - width0) <= 2
+press Zoom Out
+wait 1000
+check zoom-out-ratio Math.abs(devicePixelRatio / ratio0 - 1) < 0.001
+press Zoom Out
+wait 1000
+check zoom-out-below-100 Math.abs(devicePixelRatio / ratio0 - 0.9) < 0.001
+press Actual Size
+wait 1000
+check zoom-reset devicePixelRatio === ratio0
+
+# A scroll after a zoom starts from where the page was (patches/rust/0050); before, it jumped by the ratio of the zooms.
+scroll 1000
+wait 800
+js return 'scrollY ' + (window.y1 = scrollY)
+zoom in
+wait 1000
+scroll 11
+wait 800
+check scroll-after-zoom Math.abs(scrollY - (y1 + 10)) <= 1
+zoom reset
+wait 1000
+scroll -1010
+wait 800
+check scrolled-back scrollY === 0
+
+# Pinch: about the top left, so that nothing scrolls, then the targets again at 150%.
+pinch 1.46 0 0
+wait 1500
+log
+check pinch-snaps-to-150 Math.abs(devicePixelRatio / ratio0 - 1.5) < 0.001
+check pinch-width Math.abs(innerWidth * 1.5 - width0) <= 2
+targets
+check-targets expectedTargets()
+snapshot zoomed
+tap-target 1
+wait 800
+check tap-target-zoomed location.hash === '#link-2'
+zoom reset
+wait 1000
+
+# Pinch about a point 400 points down keeps that point still: the page scrolls by 200 CSS pixels at 200%.
+scroll 1500
+wait 800
+js return 'scrollY ' + (window.y0 = scrollY)
+pinch 2 0 400
+wait 1500
+js return 'scrollY ' + scrollY + ' at zoom ' + devicePixelRatio / ratio0
+check pinch-keeps-focus Math.abs(scrollY - (y0 + 200)) <= 2
+zoom reset
+wait 1000
+
+# After a scroll, the links further down are the targets.
+scroll 200
+wait 1000
+targets
+check-targets expectedTargets()
+snapshot scrolled
+scroll -1800
+wait 1200
+targets
+
+# Momentum: a flick keeps the page going past the drag and then stops, at 100% and at 150%.
+js return 'scrollY ' + (window.y2 = scrollY)
+fling 300 2000
+wait 2500
+js return 'scrollY ' + (window.y3 = scrollY)
+check fling-momentum y3 - y2 > 800
+wait 500
+check fling-settles scrollY === y3
+pinch 1.5 0 0
+wait 1500
+js return 'scrollY ' + (window.y4 = scrollY) + ' at ' + devicePixelRatio / ratio0
+fling 300 2000
+wait 2500
+js return 'scrollY ' + (window.y5 = scrollY)
+check fling-momentum-zoomed y5 - y4 > 500
+zoom reset
+wait 1000
+scroll -3000
+wait 1000
+log

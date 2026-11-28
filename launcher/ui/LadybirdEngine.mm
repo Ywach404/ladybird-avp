@@ -18,6 +18,7 @@
 
 #include <AK/Format.h>
 #include <AK/LexicalPath.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
 #include <Hub/Application.h>
 #include <LibCore/EventLoop.h>
@@ -29,6 +30,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/Page/InputEvent.h>
+#include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/PageBackingStores.h>
@@ -39,6 +41,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 
 #include <functional>
 #include <mutex>
@@ -48,6 +51,10 @@
 
 @interface LBSelectOption ()
 - (instancetype)initWithIdentifier:(NSInteger)identifier label:(NSString*)label selected:(BOOL)selected enabled:(BOOL)enabled;
+@end
+
+@interface LBEngine ()
+- (void)finishScript:(u64)tag result:(nullable NSString*)result;
 @end
 
 @implementation LBSelectOption
@@ -250,6 +257,33 @@ void deliver_newest_frame_on_main_thread()
     CGImageRelease(frame.image);
 }
 
+// What a page throws is the page's text: cut short, with anything that could start a line of its own escaped, and at
+// most one line a second, so that a page cannot fill the log or write lines that look like the app's.
+void log_script_throw(u64 tag, StringView text)
+{
+    static double s_last_logged_ms = -1e9;
+    static int s_suppressed = 0;
+    auto now = static_cast<double>(launch_clock().elapsed_milliseconds());
+    if (now - s_last_logged_ms < 1000) {
+        ++s_suppressed;
+        return;
+    }
+    s_last_logged_ms = now;
+    StringBuilder builder;
+    size_t count = 0;
+    for (auto byte : text.bytes()) {
+        if (count++ >= 200) {
+            builder.append("... (cut)"sv);
+            break;
+        }
+        if (byte < 0x20 || byte == 0x7f)
+            builder.appendff("\\x{:02x}", byte);
+        else
+            builder.append(static_cast<char>(byte));
+    }
+    warnln("[ui] script {} threw ({} more not logged): {}", tag, exchange(s_suppressed, 0), builder.string_view());
+}
+
 class VisionWebView final : public WebView::HeadlessWebView {
 public:
     static NonnullOwnPtr<VisionWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
@@ -361,6 +395,27 @@ public:
 
     void answer_select(Optional<u32> identifier) { select_dropdown_closed(identifier); }
 
+    // A pinch ends at a level of its own, which set_zoom() does not keep for the host the way zoom_in() and zoom_out()
+    // do; without it the next page of the same host would lay out at the old level again.
+    void set_zoom_for_host(double zoom_level)
+    {
+        set_zoom(zoom_level);
+        if (is_private() == WebView::IsPrivate::No)
+            WebView::Application::settings().set_zoom_for_host(current_host_for_settings(), this->zoom_level());
+    }
+
+    // The console's evaluation answers with whatever the script's completion value is and with nothing when it throws,
+    // and one answer looks like any other. So the body runs inside a function whose result is tagged, and a throw is
+    // caught and tagged too, which lets every answer find its question and none go missing. A function body rather
+    // than eval(), so that a page whose Content Security Policy forbids eval still answers.
+    void evaluate(u64 tag, std::string const& body)
+    {
+        auto source = ByteString::formatted(
+            "(() => {{ try {{ return \"{}\\x1fok\\x1f\" + String((() => {{\n{}\n}})()); }} catch (e) {{ return \"{}\\x1fthrew\\x1f\" + e; }} }})()",
+            tag, StringView { body.data(), body.size() }, tag);
+        js_console_input(MUST(String::from_utf8(source.view())));
+    }
+
     using HeadlessWebView::alert_closed;
     using HeadlessWebView::commit_text_from_input_method;
     using HeadlessWebView::confirm_closed;
@@ -434,6 +489,25 @@ private:
             };
             return adopt_child_web_view(move(child)).handle();
         };
+        on_received_js_console_result = [](WebView::DebuggerValue result) {
+            if (result.type != WebView::DebuggerValueType::String)
+                return;
+            auto text = result.text.to_utf8();
+            auto parts = text.bytes_as_string_view().split_view('\x1f', SplitBehavior::KeepEmpty);
+            if (parts.size() < 3)
+                return;
+            auto tag = parts[0].to_number<u64>();
+            if (!tag.has_value())
+                return;
+            auto prefix_length = parts[0].length() + parts[1].length() + 2;
+            NSString* payload = parts[1] == "ok"sv ? to_ns_string(text.bytes_as_string_view().substring_view(prefix_length)) : nil;
+            if (!payload)
+                log_script_throw(*tag, text.bytes_as_string_view().substring_view(prefix_length));
+            u64 script_tag = *tag;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [LBEngine.shared finishScript:script_tag result:payload];
+            });
+        };
         // A page leaving with unsaved work is let go: there is no prompt for it yet.
         on_request_before_unload = [](String const&, Function<void(bool)> on_complete) { on_complete(true); };
         // No file picker yet; an empty choice, rather than a page that waits for one forever.
@@ -499,6 +573,15 @@ private:
             });
     }
 
+    virtual void update_zoom() override
+    {
+        ViewImplementation::update_zoom();
+        double level = zoom_level();
+        on_main_thread(^(id<LBEngineDelegate> delegate) {
+            [delegate engineDidChangeZoomLevel:level];
+        });
+    }
+
     void report_navigation_state()
     {
         BOOL is_loading = this->is_loading();
@@ -528,6 +611,13 @@ private:
 
     BOOL m_text_input_active { NO };
 };
+
+// Every entry point of LBEngine is the main thread's (LadybirdEngine.h); a call from another thread would race the
+// state that only the main thread touches, so it stops here rather than corrupting it.
+void verify_main_thread()
+{
+    VERIFY(pthread_main_np());
+}
 
 void run_queued_work()
 {
@@ -595,6 +685,9 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 @implementation LBEngine {
     BOOL _started;
+    // Scripts sent to the page and not answered yet, by tag. Only the main thread touches these.
+    u64 _nextScriptTag;
+    NSMutableDictionary<NSNumber*, void (^)(NSString* _Nullable)>* _pendingScripts;
 }
 
 + (LBEngine*)shared
@@ -605,6 +698,7 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
 {
+    verify_main_thread();
     if (_started)
         return;
     _started = YES;
@@ -625,69 +719,82 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)loadInput:(NSString*)text
 {
+    verify_main_thread();
     std::string input = text.UTF8String;
     post_to_hub([input](VisionWebView& view) { view.open_input(input); });
 }
 
 - (void)goBack
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.traverse_the_history_by_delta(-1); });
 }
 
 - (void)goForward
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.traverse_the_history_by_delta(1); });
 }
 
 - (void)reload
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.reload(); });
 }
 
 - (void)stopLoading
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.stop_loading(); });
 }
 
 - (void)resizeToWidth:(double)width height:(double)height scale:(double)scale
 {
+    verify_main_thread();
     post_to_hub([=](VisionWebView& view) { view.resize(width, height, scale); });
 }
 
 - (void)clickAtX:(double)x y:(double)y
 {
+    verify_main_thread();
     post_to_hub([=](VisionWebView& view) { view.click(x, y); });
 }
 
 - (void)scrollByX:(double)deltaX y:(double)deltaY atX:(double)x y:(double)y phase:(LBScrollPhase)phase
 {
+    verify_main_thread();
     post_to_hub([=](VisionWebView& view) { view.scroll(deltaX, deltaY, x, y, phase); });
 }
 
 - (void)insertText:(NSString*)text
 {
+    verify_main_thread();
     std::string string = text.UTF8String;
     post_to_hub([string](VisionWebView& view) { view.commit_text_from_input_method(to_utf16(string)); });
 }
 
 - (void)pressKey:(LBKey)key
 {
+    verify_main_thread();
     post_to_hub([key](VisionWebView& view) { view.press_key(key); });
 }
 
 - (void)answerAlert
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.alert_closed(); });
 }
 
 - (void)answerConfirm:(BOOL)accepted
 {
+    verify_main_thread();
     bool answer = accepted;
     post_to_hub([answer](VisionWebView& view) { view.confirm_closed(answer); });
 }
 
 - (void)answerPrompt:(NSString*)text
 {
+    verify_main_thread();
     bool has_text = text != nil;
     std::string string = has_text ? text.UTF8String : "";
     post_to_hub([has_text, string](VisionWebView& view) {
@@ -700,13 +807,71 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)answerSelect:(NSInteger)identifier
 {
+    verify_main_thread();
     auto id = static_cast<u32>(identifier);
     post_to_hub([id](VisionWebView& view) { view.answer_select(id); });
 }
 
 - (void)dismissSelect
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.answer_select({}); });
+}
+
+- (void)zoomIn
+{
+    verify_main_thread();
+    post_to_hub([](VisionWebView& view) { view.zoom_in(); });
+}
+
+- (void)zoomOut
+{
+    verify_main_thread();
+    post_to_hub([](VisionWebView& view) { view.zoom_out(); });
+}
+
+- (void)resetZoom
+{
+    verify_main_thread();
+    post_to_hub([](VisionWebView& view) { view.reset_zoom(); });
+}
+
+- (void)setZoomLevel:(double)zoomLevel
+{
+    verify_main_thread();
+    post_to_hub([zoomLevel](VisionWebView& view) { view.set_zoom_for_host(zoomLevel); });
+}
+
+- (void)scrollViewportByX:(double)deltaX y:(double)deltaY
+{
+    verify_main_thread();
+    post_to_hub([deltaX, deltaY](VisionWebView& view) { view.page().async_scroll_viewport_by(deltaX, deltaY); });
+}
+
+- (void)evaluateFunctionBody:(NSString*)body completion:(void (^)(NSString* _Nullable))completion
+{
+    verify_main_thread();
+    if (!_pendingScripts)
+        _pendingScripts = [NSMutableDictionary dictionary];
+    u64 tag = ++_nextScriptTag;
+    _pendingScripts[@(tag)] = [completion copy];
+    std::string source = body.UTF8String;
+    post_to_hub([tag, source](VisionWebView& view) { view.evaluate(tag, source); });
+    // An answer that never comes (the document was replaced before the script ran, or the page is stuck) still
+    // completes, so that a caller waiting for one is not stuck too.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [self finishScript:tag result:nil];
+    });
+}
+
+- (void)finishScript:(u64)tag result:(NSString*)result
+{
+    verify_main_thread();
+    auto completion = _pendingScripts[@(tag)];
+    if (!completion)
+        return;
+    [_pendingScripts removeObjectForKey:@(tag)];
+    completion(result);
 }
 
 @end

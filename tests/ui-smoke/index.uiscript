@@ -1,0 +1,42 @@
+# The L2 checks on tests/ui-smoke/index.html: typing, the page's dialogs, a select, a worker, a target=_blank link
+# and a scroll, as DEVLOG's L2 sessions ran them.
+#
+#   START_URL=bundle:ui-smoke/index.html UI_SCRIPT_FILE=tests/ui-smoke/index.uiscript WAIT_S=90 \
+#       scripts/browser-xrsimulator.sh index
+wait 2500
+wait-load
+zoom reset
+wait 800
+tap 220 40
+wait 500
+type hello
+key return
+wait 400
+check typed document.title === 'ui smoke: enter in hello'
+click 520 40
+wait 800
+log
+answer ok
+wait 500
+check alert-answered document.title === 'ui smoke: alert answered'
+click 700 40
+wait 800
+answer ok
+wait 500
+check confirm-answered document.title === 'ui smoke: confirm=true'
+click 220 100
+wait 800
+log
+choose 1
+wait 500
+check select-chosen document.title === 'ui smoke: select=two'
+click 220 160
+wait 1500
+check worker-answered document.title === 'ui smoke: worker answered 42'
+click 600 100
+wait 1500
+check blank-link-in-tab location.hash === '#blank-opened'
+scroll 1200
+wait 800
+check scrolled Math.round(scrollY) === 1200
+snapshot scrolled

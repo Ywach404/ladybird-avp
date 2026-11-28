@@ -49,6 +49,16 @@ process, so memories fit in the cage and leave half of it to
 JavaScript. 0021 opens fonts that only CoreText can draw by name on
 visionOS, as on macOS (PingFang, the fallback for Han). Reasoning in `docs/decisions.md`.
 
+Rust 0050 rescales the Compositor's known scroll offsets when the device
+pixels per CSS pixel change, so a page zoom keeps each scroll's CSS
+position instead of jumping at the next scroll. Upstream code, not
+visionOS specific. Reasoning in `docs/decisions.md` (L3).
+
+0051 adds `scroll_viewport_by` to WebContent's IPC, so the visionOS app can
+keep a pinch's focus still by scrolling the top-level viewport, with no
+wheel event for the page's listeners or a nested scroller to take.
+Reasoning in `docs/decisions.md` (L3).
+
 0030 to 0031 and rust 0030 to 0032 stop a page that fills the 8 GiB cage
 from ending the app. Ladybird 0030 holds the top 256 MiB of the cage back
 for the engine's own storage on visionOS, so a page's ArrayBuffers and

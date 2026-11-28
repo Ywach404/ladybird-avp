@@ -38,6 +38,7 @@ typedef NS_ENUM(NSInteger, LBKey) {
 @property (nonatomic, readonly) BOOL isEnabled;
 @end
 
+NS_SWIFT_UI_ACTOR
 @protocol LBEngineDelegate <NSObject>
 // The page's newest frame, already copied out of the backing store the Compositor paints into. Its pixels are
 // `scale` per point.
@@ -53,8 +54,11 @@ typedef NS_ENUM(NSInteger, LBKey) {
 - (void)engineRequestsPrompt:(NSString*)message defaultText:(NSString*)defaultText;
 // A <select> was opened. The page waits until answerSelect: is called.
 - (void)engineRequestsSelect:(NSArray<LBSelectOption*>*)options;
+// The page's zoom, 1 for 100%: after the zoom controls, a pinch, or a navigation to a host with a zoom of its own.
+- (void)engineDidChangeZoomLevel:(double)zoomLevel;
 @end
 
+NS_SWIFT_UI_ACTOR
 @interface LBEngine : NSObject
 
 @property (class, nonatomic, readonly) LBEngine* shared;
@@ -82,6 +86,22 @@ typedef NS_ENUM(NSInteger, LBKey) {
 - (void)answerPrompt:(nullable NSString*)text;
 - (void)answerSelect:(NSInteger)identifier;
 - (void)dismissSelect;
+
+// Ladybird's own page zoom, as Cmd+ and Cmd- are on the desktop: the page lays out again at the new size, so text
+// stays sharp. Each change is kept for the page's host, as the desktop keeps it.
+- (void)zoomIn;
+- (void)zoomOut;
+- (void)resetZoom;
+- (void)setZoomLevel:(double)zoomLevel NS_SWIFT_NAME(setZoom(_:));
+// Scrolls the page's own viewport by a distance in CSS pixels, with no wheel event: what the page's wheel listeners
+// and nested scrollers must not see, such as keeping a pinch's focus still across a zoom (patches/ladybird/0051).
+- (void)scrollViewportByX:(double)deltaX y:(double)deltaY NS_SWIFT_NAME(scrollViewport(byX:y:));
+
+// Runs a function body in the top-level document, through the path DevTools' console uses, and hands back what it
+// returns, as a string. nil if it threw, or if no answer came within a few seconds (a page that navigated away, or
+// one busy for that long). The completion runs on the main thread.
+- (void)evaluateFunctionBody:(NSString*)body completion:(void (^)(NSString* _Nullable result))completion
+    NS_SWIFT_NAME(evaluate(functionBody:completion:));
 
 @end
 
