@@ -1,0 +1,60 @@
+LibWasm: on visionOS, check every memory access and reserve no guard
+region, at most 1 GiB per memory.
+
+A memory32 reserves 8 GiB plus a page of guard so that unchecked
+accesses to memory 0 fault instead of being checked. The memories live
+in the primitive storage cage, which is 8 GiB on visionOS (ladybird
+0012), so not one fits and instantiation fails with a LinkError.
+
+--- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+@@ -30,6 +30,14 @@
+ /// the access.
+ pub const GUARDED_RESERVATION_SIZE: u64 = 2 * (MEMORY32_MAX_PAGES * PAGE_SIZE) + PAGE_SIZE;
+ 
++/// The most pages a memory reserves on visionOS, either address type: 1 GiB. A visionOS app has about 64 GiB of address
++/// space, and the primitive storage cage that holds a page's memories is 8 GiB there, so a memory32 cannot have the
++/// 8 GiB of guard pages above. The validator quickens every access into a bounds-checked one on visionOS instead, so
++/// no memory needs a guard region, and each reserves only what it may grow to, up to this. A memory that asks for more
++/// grows as far as this and then fails to grow, which a page sees as memory.grow returning -1.
++#[cfg(target_os = "visionos")]
++const VISIONOS_MAX_RESERVED_PAGES: u64 = 1 << 14;
++
+ /// The address ranges all memories reserve, for the fault handler to recognize accesses that ran off a memory.
+ static RESERVATIONS: RangeSet = RangeSet::new();
+ 
+@@ -63,6 +71,17 @@
+ impl Reservation {
+     /// A reservation for a memory of the type, with nothing committed.
+     fn new(ty: MemoryType, heap: &super::heap::Heap) -> Option<Self> {
++        #[cfg(target_os = "visionos")]
++        let (maximum_pages, capacity, guard_size) = {
++            let declared_maximum = match ty.limits.address_type {
++                AddressType::I32 => ty.limits.max.unwrap_or(MEMORY32_MAX_PAGES).min(MEMORY32_MAX_PAGES),
++                AddressType::I64 => ty.limits.max.unwrap_or(MEMORY64_MAX_PAGES).min(MEMORY64_MAX_PAGES),
++            };
++            let maximum_pages = declared_maximum.min(VISIONOS_MAX_RESERVED_PAGES);
++            // A memory that cannot grow still reserves a page, so that its base is a valid address.
++            (maximum_pages, maximum_pages.max(1) * PAGE_SIZE, 0)
++        };
++        #[cfg(not(target_os = "visionos"))]
+         let (maximum_pages, capacity, guard_size) = match ty.limits.address_type {
+             AddressType::I32 => {
+                 let maximum_pages = ty.limits.max.unwrap_or(MEMORY32_MAX_PAGES).min(MEMORY32_MAX_PAGES);
+--- a/Libraries/LibWasm/Module/src/validator.rs
++++ b/Libraries/LibWasm/Module/src/validator.rs
+@@ -721,8 +721,12 @@
+         self.checked_access = None;
+         // The plain handlers only decode `align offset` with a one-byte alignment, for memory 0 as a memory32 (see
+         // rule 1 in quickening.rs). Every other encoding, even of the same access, becomes a checked access.
+-        let is_plain =
+-            memory_bytes.is_none() && alignment_end - alignment_start == 1 && address_type == AddressType::I32;
++        // On visionOS a memory has no guard pages (see VISIONOS_MAX_RESERVED_PAGES in the engine's memory.rs), so no
++        // access may rely on them: every one is checked.
++        let is_plain = !cfg!(target_os = "visionos")
++            && memory_bytes.is_none()
++            && alignment_end - alignment_start == 1
++            && address_type == AddressType::I32;
+         if !is_plain {
+             if is_core_access {
+                 self.rewrites.push(crate::quickening::checked_access(
