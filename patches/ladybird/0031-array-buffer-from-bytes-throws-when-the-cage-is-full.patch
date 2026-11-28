@@ -1,0 +1,364 @@
+LibJS, LibWeb: ArrayBuffer::create(Realm&, ByteBuffer) returns a
+completion that throws a RangeError when there is no room for the bytes
+in the primitive storage cage (rust 0031), and every caller reports it
+rather than abort:
+
+- Response and Request arrayBuffer() and bytes(), and Blob arrayBuffer(),
+  bytes() and text(), reject their promise with it;
+- Blob stream() and a body extracted from bytes error the stream with it,
+  which a read rejects with, and the body's stream is then not closed;
+- a binary WebSocket message fails the WebSocket connection at once: the
+  ready state becomes CLOSED, error and then close (code 1006, wasClean
+  false) fire once each, and no later message reaches the page. The
+  specification has no failure there, and a lost message would corrupt
+  whatever protocol the page speaks;
+- a binary RTCDataChannel message is dropped, with a debug line;
+- RTCEncodedAudioFrame::create_from_packet(), which nothing calls at this
+  commit, gives the frame no data.
+
+A document whose body cannot be read, for a full cage or a network
+error, says so in a short message and still finishes loading, with its
+load event, where it stayed blank and an XML, text or media document
+never fired load. An HTML document that got part of its body keeps it.
+
+Upstream's tests that make an ArrayBuffer from bytes take the completion
+with MUST().
+
+--- a/Libraries/LibJS/Runtime/ArrayBuffer.cpp
++++ b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
+@@ -21,9 +21,9 @@ ThrowCompletionOr<GC::Ref<ArrayBuffer>> ArrayBuffer::create(Realm& realm, size_t
+     return completion_from_abi<GC::Ref<ArrayBuffer>>(js_array_buffer_create(vm_to_abi(realm.vm()), cell_to_abi<JSRealm>(realm), byte_length, is_shared == DataBlock::Shared::Yes));
+ }
+ 
+-GC::Ref<ArrayBuffer> ArrayBuffer::create(Realm& realm, ByteBuffer buffer, DataBlock::Shared is_shared)
++ThrowCompletionOr<GC::Ref<ArrayBuffer>> ArrayBuffer::create(Realm& realm, ByteBuffer buffer, DataBlock::Shared is_shared)
+ {
+-    return array_buffer_from_abi(js_array_buffer_create_from_bytes(vm_to_abi(realm.vm()), cell_to_abi<JSRealm>(realm), buffer.data(), buffer.size(), is_shared == DataBlock::Shared::Yes));
++    return completion_from_abi<GC::Ref<ArrayBuffer>>(js_array_buffer_create_from_bytes(vm_to_abi(realm.vm()), cell_to_abi<JSRealm>(realm), buffer.data(), buffer.size(), is_shared == DataBlock::Shared::Yes));
+ }
+ 
+ GC::Ref<ArrayBuffer> ArrayBuffer::create_taking_over_storage(Realm& realm, GC::PrimitiveStorageHandle handle, DataBlock::Shared is_shared)
+--- a/Libraries/LibJS/Runtime/ArrayBuffer.h
++++ b/Libraries/LibJS/Runtime/ArrayBuffer.h
+@@ -271,7 +271,9 @@ public:
+     static bool is_engine_class_of(Object const& object) { return object.engine_class_id() == JS_LAYOUT_CLASS_ID_ARRAY_BUFFER; }
+ 
+     static ThrowCompletionOr<GC::Ref<ArrayBuffer>> create(Realm&, size_t, DataBlock::Shared = DataBlock::Shared::No);
+-    static GC::Ref<ArrayBuffer> create(Realm&, ByteBuffer, DataBlock::Shared = DataBlock::Shared::No);
++    // A copy of the bytes. Throws a RangeError when there is no room for them: the primitive storage cage that holds
++    // them is shared by the whole process, and a page can fill it.
++    static ThrowCompletionOr<GC::Ref<ArrayBuffer>> create(Realm&, ByteBuffer, DataBlock::Shared = DataBlock::Shared::No);
+     static GC::Ref<ArrayBuffer> create(Realm&, DataBlock);
+ 
+     size_t byte_length() const;
+--- a/Libraries/LibWeb/DOM/DocumentLoading.cpp
++++ b/Libraries/LibWeb/DOM/DocumentLoading.cpp
+@@ -259,8 +259,11 @@ static WebIDL::ExceptionOr<GC::Ref<DOM::Document>> load_xml_document(HTML::Navig
+         }
+     });
+ 
+-    auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+-        dbgln("FIXME: Load html page with an error if read of body failed.");
++    // NB: A body read fails for a network error, or when the primitive storage cage, which the whole process shares
++    //     and a page can fill, has no room for a chunk of it. The document then says so and finishes loading, rather
++    //     than stay blank with no load event.
++    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(document), [](auto& document, JS::Value) {
++        convert_to_xml_error_document(document, "This page could not be loaded: its content could not be read."_utf16);
+     });
+ 
+     auto& realm = document->relevant_settings_object().realm();
+@@ -355,8 +358,11 @@ static WebIDL::ExceptionOr<GC::Ref<DOM::Document>> load_text_document(HTML::Navi
+         }
+     });
+ 
+-    auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+-        dbgln("FIXME: Load html page with an error if read of body failed.");
++    // NB: A body read fails for a network error, or when the primitive storage cage, which the whole process shares
++    //     and a page can fill, has no room for a chunk of it. The document then says so and finishes loading, rather
++    //     than stay blank with no load event.
++    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(document), [](auto& document, JS::Value) {
++        convert_to_xml_error_document(document, "This page could not be loaded: its content could not be read."_utf16);
+     });
+ 
+     auto& realm = document->relevant_settings_object().realm();
+@@ -456,7 +462,10 @@ static WebIDL::ExceptionOr<GC::Ref<DOM::Document>> load_media_document(HTML::Nav
+         navigation_params.response->body()->fully_read(
+             realm,
+             GC::create_function(GC::Heap::the(), GC::captures(stop_parsing), [](auto& stop_parsing, ByteBuffer) { stop_parsing->function()(); }),
+-            GC::create_function(GC::Heap::the(), [](JS::Value) { }),
++            // NB: As for the other documents, a body that cannot be read leaves an error message, and the load ends.
++            GC::create_function(GC::Heap::the(), GC::captures(document), [](auto& document, JS::Value) {
++                convert_to_xml_error_document(document, "This page could not be loaded: its content could not be read."_utf16);
++            }),
+             GC::Ref { realm.global_object() });
+     }
+ 
+--- a/Libraries/LibWeb/Fetch/Body.cpp
++++ b/Libraries/LibWeb/Fetch/Body.cpp
+@@ -124,7 +124,7 @@ void BodyMixin::array_buffer(GC::Ref<WebIDL::Promise> promise) const
+     consume_body(*this, promise, GC::create_function(GC::Heap::the(), GC::captures(realm), [](auto& realm, ByteBuffer bytes) -> WebIDL::ExceptionOr<JS::Value> {
+         // return the result of creating an ArrayBuffer from bytes in this’s relevant realm.
+         // NOTE: The above method can reject with a RangeError.
+-        return JS::ArrayBuffer::create(realm, move(bytes));
++        return TRY(JS::ArrayBuffer::create(realm, move(bytes)));
+     }));
+ }
+ 
+@@ -154,7 +154,7 @@ void BodyMixin::bytes(GC::Ref<WebIDL::Promise> promise) const
+         // return the result of creating a Uint8Array from bytes in this’s relevant realm.
+         // NOTE: The above method can reject with a RangeError.
+         auto bytes_length = bytes.size();
+-        auto array_buffer = JS::ArrayBuffer::create(realm, move(bytes));
++        auto array_buffer = TRY(JS::ArrayBuffer::create(realm, move(bytes)));
+         return JS::Uint8Array::create(realm, bytes_length, *array_buffer);
+     }));
+ }
+--- a/Libraries/LibWeb/Fetch/BodyInit.cpp
++++ b/Libraries/LibWeb/Fetch/BodyInit.cpp
+@@ -179,15 +179,24 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
+ 
+         // Whenever one or more bytes are available and stream is not errored, enqueue the result of creating a
+         // Uint8Array from the available bytes into stream.
++        // NB: The bytes go into the primitive storage cage, which the whole process shares and a page can fill. The
++        //     specification has no failure here, so a stream without room for its chunk errors with the RangeError,
++        //     which a read of it rejects with, and is not closed.
++        bool chunk_failed = false;
+         if (!bytes.is_empty() && !stream->is_errored()) {
+             auto array_buffer = JS::ArrayBuffer::create(realm, move(bytes));
+-            auto chunk = JS::Uint8Array::create(realm, array_buffer->byte_length(), *array_buffer);
+-
+-            stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
++            if (array_buffer.is_error()) {
++                stream->error(array_buffer.error_value());
++                chunk_failed = true;
++            } else {
++                auto chunk = JS::Uint8Array::create(realm, array_buffer.value()->byte_length(), *array_buffer.value());
++                stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
++            }
+         }
+ 
+         // When running action is done, close stream.
+-        stream->close();
++        if (!chunk_failed)
++            stream->close();
+     }
+ 
+     // 13. Let body be a body whose stream is stream, source is source, and length is length.
+--- a/Libraries/LibWeb/FileAPI/Blob.cpp
++++ b/Libraries/LibWeb/FileAPI/Blob.cpp
+@@ -154,7 +154,11 @@ static GC::Ref<Streams::ReadableStream> get_stream(JS::Realm& realm, ReadonlyByt
+                 // 1. If bytes is failure, then error stream with a failure reason and abort these steps.
+                 // 2. Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
+                 auto array_buffer = JS::ArrayBuffer::create(realm, bytes);
+-                auto chunk = JS::Uint8Array::create(realm, bytes.size(), *array_buffer);
++                if (array_buffer.is_error()) {
++                    stream->error(array_buffer.error_value());
++                    return;
++                }
++                auto chunk = JS::Uint8Array::create(realm, bytes.size(), array_buffer.release_value());
+ 
+                 // 3. Enqueue chunk in stream.
+                 auto maybe_error = WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&]() {
+@@ -228,7 +232,7 @@ WebIDL::Promise* web_blob_array_buffer(void* realm, ReadonlyBytes blob_bytes)
+         VERIFY(is<JS::ArrayBuffer>(object));
+         auto const& array_buffer = static_cast<JS::ArrayBuffer const&>(object);
+ 
+-        return JS::ArrayBuffer::create(js_realm, MUST(ByteBuffer::copy(ReadonlyBytes { array_buffer.data_at(0), array_buffer.byte_length() })));
++        return TRY(JS::ArrayBuffer::create(js_realm, MUST(ByteBuffer::copy(ReadonlyBytes { array_buffer.data_at(0), array_buffer.byte_length() }))));
+     }));
+     return promise.ptr();
+ }
+--- a/Libraries/LibWeb/HTML/Parser/IncrementalDocumentParser.cpp
++++ b/Libraries/LibWeb/HTML/Parser/IncrementalDocumentParser.cpp
+@@ -12,6 +12,10 @@
+ #include <LibJS/Runtime/Value.h>
+ #include <LibTextCodec/Decoder.h>
+ #include <LibWeb/DOM/Document.h>
++#include <LibWeb/DOM/ElementFactory.h>
++#include <LibWeb/DOM/Text.h>
++#include <LibWeb/HTML/TagNames.h>
++#include <LibWeb/Namespace.h>
+ #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
+ #include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
+ #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+@@ -458,7 +462,17 @@ void IncrementalDocumentParser::process_body_error(JS::Value)
+         decode_and_process(undecoded_input_bytes().size());
+ 
+     discard_input_bytes();
+-    dbgln("FIXME: Load html page with an error if incremental read of body failed.");
++
++    // NB: A body read fails for a network error, or when the primitive storage cage, which the whole process shares
++    //     and a page can fill, has no room for a chunk of it. A document that got nothing at all says so, rather than
++    //     load blank; one that got part of its body keeps it.
++    if (!m_document->document_element()) {
++        auto html_element = MUST(DOM::create_element(*m_document, HTML::TagNames::html, Namespace::HTML));
++        auto body_element = MUST(DOM::create_element(*m_document, HTML::TagNames::body, Namespace::HTML));
++        MUST(html_element->append_child(body_element));
++        MUST(body_element->append_child(DOM::Text::create(*m_document, "This page could not be loaded: its content could not be read."_utf16)));
++        MUST(m_document->append_child(html_element));
++    }
+     HTMLParser::the_end(m_document, m_parser);
+ }
+ 
+--- a/Libraries/LibWeb/Streams/ReadableStream.cpp
++++ b/Libraries/LibWeb/Streams/ReadableStream.cpp
+@@ -211,7 +211,11 @@ GC::Ref<WebIDL::Promise> ReadableStreamDefaultReader::read_all_bytes_deprecated(
+ 
+     auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(promise, realm), [](auto& promise, auto& realm, ByteBuffer bytes) {
+         auto buffer = JS::ArrayBuffer::create(realm, move(bytes));
+-        WebIDL::resolve_promise(promise, buffer);
++        if (buffer.is_error()) {
++            WebIDL::reject_promise(promise, buffer.error_value());
++            return;
++        }
++        WebIDL::resolve_promise(promise, buffer.release_value());
+     });
+ 
+     auto failure_steps = GC::create_function(GC::Heap::the(), GC::captures(promise), [](auto& promise, JS::Value error) {
+--- a/Libraries/LibWeb/WebRTC/RTCEncodedAudioFrame.cpp
++++ b/Libraries/LibWeb/WebRTC/RTCEncodedAudioFrame.cpp
+@@ -67,7 +67,10 @@ GC::Ref<RTCEncodedAudioFrame> RTCEncodedAudioFrame::create_from_packet(JS::Realm
+     u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number)
+ {
+     auto frame = create();
+-    frame->m_data = JS::ArrayBuffer::create(realm, move(payload));
++    // NB: The payload goes into the primitive storage cage, which the whole process shares and a page can fill. Without
++    //     room for it the frame has no data rather than abort.
++    auto data = JS::ArrayBuffer::create(realm, move(payload));
++    frame->m_data = data.is_error() ? MUST(JS::ArrayBuffer::create(realm, 0)) : data.release_value();
+     frame->m_metadata.synchronization_source = ssrc;
+     frame->m_metadata.payload_type = payload_type;
+     frame->m_metadata.rtp_timestamp = rtp_timestamp;
+--- a/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
++++ b/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
+@@ -208,8 +208,16 @@ void WebRTCAgent::wire_event_handlers()
+             HTML::MessageEventInit init;
+             if ((*channel)->binary_type() == Bindings::BinaryType::Blob)
+                 init.data = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, FileAPI::Blob::create(move(bytes), String {}));
+-            else
+-                init.data = JS::ArrayBuffer::create(realm, bytes);
++            else {
++                // NB: The bytes go into the primitive storage cage, which the whole process shares and a page can
++                //     fill. The specification has no failure here, so a message there is no room for is dropped.
++                auto array_buffer = JS::ArrayBuffer::create(realm, bytes);
++                if (array_buffer.is_error()) {
++                    dbgln("RTCDataChannel: no memory for a binary message of {} bytes, dropped", bytes.size());
++                    return;
++                }
++                init.data = array_buffer.release_value();
++            }
+             (*channel)->dispatch_event(HTML::create_message_event(realm, HTML::EventNames::message, init));
+         }
+     };
+--- a/Libraries/LibWeb/WebSockets/WebSocket.cpp
++++ b/Libraries/LibWeb/WebSockets/WebSocket.cpp
+@@ -482,7 +482,7 @@ void WebSocket::on_message(ByteBuffer message, bool is_text)
+         auto& realm = HTML::relevant_realm(self.relevant_global_object());
+ 
+         // 2. Let dataForEvent be determined by switching on type and binary type:
+-        auto data_for_event = [&]() -> JS::Value {
++        auto data_for_event = [&]() -> JS::ThrowCompletionOr<JS::Value> {
+             // -> type indicates that the data is Text
+             if (is_text) {
+                 // a new DOMString containing data
+@@ -496,17 +496,25 @@ void WebSocket::on_message(ByteBuffer message, bool is_text)
+             // -> type indicates that the data is Binary and binary type is "arraybuffer"
+             if (self.m_binary_type == Bindings::BinaryType::Arraybuffer) {
+                 // a new ArrayBuffer object, created in the relevant Realm of the WebSocket object, whose contents are data
+-                return JS::ArrayBuffer::create(realm, move(message));
++                return TRY(JS::ArrayBuffer::create(realm, move(message)));
+             }
+ 
+             VERIFY_NOT_REACHED();
+         }();
+ 
++        // NB: An ArrayBuffer's bytes go into the primitive storage cage, which the whole process shares and a page can
++        //     fill. The specification has no failure here, so a message there is no room for fails the WebSocket
++        //     connection rather than lose the message.
++        if (data_for_event.is_error()) {
++            self.fail_the_websocket_connection_for_a_lost_message();
++            return;
++        }
++
+         // 3. Fire an event named message at the WebSocket object, using MessageEvent, with the origin attribute
+         //    initialized to the serialization of the WebSocket object’s url’s origin, and the data attribute
+         //    initialized to dataForEvent.
+         HTML::MessageEventInit event_init;
+-        event_init.data = data_for_event;
++        event_init.data = data_for_event.release_value();
+ 
+         self.dispatch_event(HTML::create_message_event(realm, HTML::EventNames::message, event_init, self.m_url.origin()));
+     }));
+@@ -526,6 +534,31 @@ void WebSocket::on_closing_handshake_started()
+     }));
+ }
+ 
++// A message that could not be given to the page fails the WebSocket connection [WSP]. The connection is closed, and
++// at once, so that no message queued after it reaches the page: the ready state becomes CLOSED (3), which the tasks of
++// later messages check, and error and close fire once each, the close with code 1006 and wasClean false, as for any
++// connection that was closed abnormally. The protocol's own reports of the closing are dropped, so neither fires twice.
++void WebSocket::fail_the_websocket_connection_for_a_lost_message()
++{
++    if (auto websocket = m_websocket) {
++        websocket->on_open = nullptr;
++        websocket->on_message = nullptr;
++        websocket->on_message_bytes_transmitted = nullptr;
++        websocket->on_error = nullptr;
++        websocket->on_close = nullptr;
++        websocket->on_ready_state_change = nullptr;
++        websocket->close(to_underlying(::WebSocket::CloseStatusCode::MessageTooBig), "the message could not be received"sv);
++    }
++
++    set_ready_state(Requests::WebSocket::ReadyState::Closed);
++    dispatch_event(DOM::Event::create(HTML::EventNames::error, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
++
++    HTML::CloseEventInit event_init {};
++    event_init.was_clean = false;
++    event_init.code = to_underlying(::WebSocket::CloseStatusCode::AbnormalClosure);
++    dispatch_event(HTML::CloseEvent::create(HTML::EventNames::close, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
++}
++
+ // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+ void WebSocket::on_error()
+ {
+--- a/Libraries/LibWeb/WebSockets/WebSocket.h
++++ b/Libraries/LibWeb/WebSockets/WebSocket.h
+@@ -72,6 +72,7 @@ private:
+     void on_close(u16 code, Utf16String reason, bool was_clean);
+ 
+     void set_ready_state(Requests::WebSocket::ReadyState);
++    void fail_the_websocket_connection_for_a_lost_message();
+ 
+     JS::Object& relevant_global_object() const;
+ 
+--- a/Tests/LibWeb/TestStructuredSerializeFormat.cpp
++++ b/Tests/LibWeb/TestStructuredSerializeFormat.cpp
+@@ -310,7 +310,7 @@ TEST_CASE(webassembly_module_encodes_to_frozen_ipc_bytes)
+     auto depth = vm.execution_context_stack().size();
+     vm.push_execution_context(settings.realm_execution_context());
+ 
+-    auto bytes = JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(module_bytes.span())));
++    auto bytes = MUST(JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(module_bytes.span()))));
+     auto& module_constructor = Web::Bindings::ensure_web_constructor<Web::Bindings::ModulePrototype>(realm, "WebAssembly.Module"_utf16_fly_string);
+     auto module = MUST(JS::construct(vm, module_constructor, bytes.ptr()));
+     auto record = MUST(Web::HTML::structured_serialize(vm, JS::Value(module.ptr())));
+@@ -957,7 +957,7 @@ TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_metadata_and_buffer_id
+     auto& realm = test_realm();
+     auto& vm = realm.vm();
+     Array<u8, 4> payload { 0x12, 0x34, 0x56, 0x78 };
+-    auto data = JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(payload)));
++    auto data = MUST(JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(payload))));
+     Web::Bindings::RTCEncodedAudioFrameMetadata metadata;
+     metadata.synchronization_source = 0xfedcba98;
+     metadata.payload_type = 111;
+--- a/Tests/LibWeb/TestWrapperWorld.cpp
++++ b/Tests/LibWeb/TestWrapperWorld.cpp
+@@ -1085,7 +1085,7 @@ TEST_CASE(wasm_instance_exports_belong_to_the_realm_of_the_instance)
+     {
+         Web::HTML::TemporaryExecutionContext execution_context { window_realm };
+         static constexpr u8 empty_module_bytes[] = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+-        auto bytes = JS::ArrayBuffer::create(window_realm, MUST(ByteBuffer::copy(empty_module_bytes, sizeof(empty_module_bytes))));
++        auto bytes = MUST(JS::ArrayBuffer::create(window_realm, MUST(ByteBuffer::copy(empty_module_bytes, sizeof(empty_module_bytes)))));
+         auto& web_assembly = MUST(window_realm.global_object().get("WebAssembly"_utf16_fly_string)).as_object();
+         auto module = MUST(JS::construct(vm, MUST(web_assembly.get("Module"_utf16_fly_string)).as_function(), bytes.ptr()));
+         instance_wrapper = MUST(JS::construct(vm, MUST(web_assembly.get("Instance"_utf16_fly_string)).as_function(), module.ptr()));

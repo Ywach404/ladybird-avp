@@ -14,7 +14,8 @@
 # local page whose clock reads a year before 2026 fails the run. The local
 # page's launch also passes --probe (launcher/probe.cpp), and a third page,
 # tests/render-smoke/wasm.html, fails the run unless its title says its
-# WebAssembly checks passed.
+# WebAssembly checks passed, and so does a fourth,
+# tests/render-smoke/cage-full.html, for its full cage checks.
 #
 # Usage: scripts/render-smoke-xros.sh [device]
 #   device: a devicectl device identifier or name; default the first
@@ -130,6 +131,10 @@ render() {
         grep '^\[page\] title: wasm smoke' "$log" | tail -1 | sed "s/^/$name: /"
         grep -q '^\[page\] title: wasm smoke ok' "$log" || state=wasm-checks-failed
     fi
+    if [ "$state" = done ] && [ "$name" = cage-full ]; then
+        grep '^\[page\] title: cage smoke' "$log" | tail -1 | sed "s/^/$name: /"
+        grep -q '^\[page\] title: cage smoke ok' "$log" || state=cage-checks-failed
+    fi
     if [ "$state" = done ] && copy_from "$name.png" "$png" && [ -s "$png" ]; then
         grep -E '^\[timing\]|^\[page\] title: render smoke clock' "$log" | tail -2 | sed "s/^/$name: /"
         echo "$name: rendered on the device in $(( $(date +%s) - started )) s wall; PNG $png"
@@ -140,9 +145,11 @@ render() {
     return 1
 }
 
-pages="local-file wasm"
+pages="local-file wasm cage-full"
 render local-file local --probe || true
 render wasm local:wasm.html || true
+# Its checks run after the load (promises), so the screenshot waits for them.
+render cage-full local:cage-full.html --settle-ms 5000 || true
 if [ -n "$NETWORK_URL" ]; then
     host=$(printf '%s\n' "$NETWORK_URL" | sed -e 's|^[a-z]*://||' -e 's|[/:?#].*||' -e 's|\.|-|g')
     pages="$pages $host"

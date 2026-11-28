@@ -1,0 +1,389 @@
+LibJS, LibWeb: ArrayBuffer::create_from_bytes() throws a RangeError when
+there is no room for the bytes, rather than abort.
+
+The bytes go into the primitive storage cage, which every page and
+service of the process shares on visionOS, so a page that fills it with
+ArrayBuffers made the next fetch or Blob arrayBuffer(), XHR, FileReader,
+Web Crypto result or Uint8Array.fromBase64() end the app. create_from_bytes()
+now goes through try_create_written_by(), which collects once and retries
+before it throws, as CreateByteDataBlock does, and so does the embedding
+ABI's js_array_buffer_create_from_bytes(), which now returns a
+completion. The RangeError is made in the realm the buffer was for:
+embedders make these buffers in tasks that run no script, where there is
+no current realm to throw in. Each caller reports it as its specification
+allows:
+
+- Uint8Array.fromBase64(), FileReaderSync, WebAssembly.Module
+  customSections(), SubtleCrypto exportKey() and the encapsulation
+  dictionaries throw it;
+- the other SubtleCrypto results reject their promise with it;
+- a native byte stream chunk errors the stream with it;
+- XMLHttpRequest response sets the response object to failure and
+  returns null, as the specification says for a throw there;
+- FileReader result throws it from the getter, where the bytes are
+  packaged on first access;
+- WebGL queries that return a typed array return null.
+
+--- a/Libraries/LibJS/Rust/src/embedding/array_buffer.rs
++++ b/Libraries/LibJS/Rust/src/embedding/array_buffer.rs
+@@ -203,7 +203,8 @@ pub unsafe extern "C" fn js_array_buffer_create(
+ }
+ 
+ /// ArrayBuffer::create(Realm&, ByteBuffer, DataBlock::Shared): a fixed-length buffer that the buffer owns, with a copy
+-/// of `length` bytes. Aborts when there is not enough memory. Main thread only.
++/// of `length` bytes. The buffer is the payload of the normal completion. Throws a RangeError when there is not enough
++/// memory. Main thread only.
+ ///
+ /// # Safety
+ ///
+@@ -215,7 +216,7 @@ pub unsafe extern "C" fn js_array_buffer_create_from_bytes(
+     bytes: *const u8,
+     length: usize,
+     shared: bool,
+-) -> *mut JSObject {
++) -> JSCompletion {
+     // SAFETY: The caller passes a live VM and realm.
+     let (vm, realm) = unsafe { (vm_from_abi(vm), cell_from_abi(realm)) };
+     let bytes = if length == 0 {
+@@ -224,7 +225,7 @@ pub unsafe extern "C" fn js_array_buffer_create_from_bytes(
+         // SAFETY: The caller passes `length` readable bytes.
+         unsafe { ak::slice_from_raw_parts(bytes, length) }
+     };
+-    object_into_abi(ArrayBuffer::create_from_bytes(
++    completion_into_abi(ArrayBuffer::create_from_bytes(
+         vm,
+         realm,
+         bytes,
+--- a/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
++++ b/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
+@@ -31,7 +31,7 @@ use crate::layout::object::Object;
+ use crate::layout::value::Value;
+ use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
+ use crate::runtime::big_int::BigInt;
+-use crate::runtime::completion::{Must, ThrowCompletionOr};
++use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
+ use crate::runtime::error::ErrorKind;
+ use crate::runtime::error_types::ErrorType;
+ use crate::runtime::function_object::FunctionObject;
+@@ -809,24 +809,27 @@ impl ArrayBuffer {
+         Ok(array_buffer)
+     }
+ 
+-    /// ArrayBuffer::create(Realm&, ByteBuffer, DataBlock::Shared)
+-    pub fn create_from_bytes(vm: &Vm, realm: Gc<Realm>, bytes: &[u8], is_shared: Shared) -> Gc<ArrayBuffer> {
+-        let owned_buffer =
+-            OwnedBackingStore::create_uninitialized(bytes.len()).expect("allocating the data block succeeds");
+-        let prototype = prototype_for_shared_state(vm, realm, is_shared);
+-        let array_buffer = realm.create_object(vm, |_| {
+-            ArrayBuffer::new_with_buffer(vm, realm, owned_buffer, is_shared, prototype)
+-        });
+-        array_buffer.overwrite(0, bytes);
+-        vm.heap()
+-            .did_allocate_external_memory(array_buffer.external_memory_size());
+-        array_buffer
++    /// ArrayBuffer::create(Realm&, ByteBuffer, DataBlock::Shared): a buffer with a copy of `bytes`. Throws a RangeError
++    /// when the bytes cannot be allocated, after a collection, as CreateByteDataBlock does: the cage that holds them
++    /// is shared by the whole process, and a page can fill it.
++    pub fn create_from_bytes(
++        vm: &Vm,
++        realm: Gc<Realm>,
++        bytes: &[u8],
++        is_shared: Shared,
++    ) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
++        Self::try_create_written_by(vm, realm, bytes.len(), is_shared, |output| {
++            for (byte, value) in output.iter_mut().zip(bytes) {
++                byte.write(*value);
++            }
++            bytes.len()
++        })
+     }
+ 
+     /// A buffer of `byte_length` bytes that `write` fills in place, as an encoder fills the buffer it returns, so that
+     /// the bytes are not zeroed only to be overwritten. `write` returns the number of bytes it initialized, which has
+     /// to be every byte it is given, as nothing else initializes them before the buffer is returned. Throws a
+-    /// RangeError when the bytes cannot be allocated, where create_from_bytes() aborts.
++    /// RangeError when the bytes cannot be allocated.
+     pub fn try_create_written_by(
+         vm: &Vm,
+         realm: Gc<Realm>,
+@@ -839,11 +842,11 @@ impl ArrayBuffer {
+         }
+         let Ok(buffer) = allocate_or_retry_after_gc(vm.heap(), || OwnedBackingStore::create_uninitialized(byte_length))
+         else {
+-            return vm.throw_completion(
+-                ErrorKind::RangeError,
+-                ErrorType::NotEnoughMemoryToAllocate,
+-                &[&byte_length],
+-            );
++            // NB: Embedders make buffers from bytes in tasks that run no script, with no execution context and so no
++            //     current realm, which vm.throw_completion() needs. The error is made in `realm`, where the buffer
++            //     would have been.
++            let message = ErrorType::NotEnoughMemoryToAllocate.message(&[&byte_length]);
++            return Err(Throw::new(Value::from_object(ErrorKind::RangeError.create(vm, realm, message))));
+         };
+         let prototype = prototype_for_shared_state(vm, realm, is_shared);
+         let array_buffer = realm.create_object(vm, |_| {
+--- a/Libraries/LibJS/Rust/src/runtime/uint8_array.rs
++++ b/Libraries/LibJS/Rust/src/runtime/uint8_array.rs
+@@ -124,7 +124,7 @@ impl Uint8ArrayConstructorHelpers {
+         // 12. Let ta be ? AllocateTypedArray("Uint8Array", %Uint8Array%, "%Uint8Array.prototype%", resultLength).
+         // 14. Set the value at each index of ta.[[ViewedArrayBuffer]].[[ArrayBufferData]] to the value at the corresponding
+         //     index of result.[[Bytes]].
+-        let array_buffer = ArrayBuffer::create_from_bytes(vm, realm, &result.bytes, Shared::No);
++        let array_buffer = ArrayBuffer::create_from_bytes(vm, realm, &result.bytes, Shared::No)?;
+         let typed_array = Uint8Array::create_on_buffer(vm, realm, result_length, array_buffer);
+ 
+         // 13. Assert: ta.[[ViewedArrayBuffer]].[[ArrayBufferByteLength]] is the number of elements in result.[[Bytes]].
+--- a/Libraries/LibWeb/Bindings/Rust/src/crypto/crypto_bindings.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/crypto/crypto_bindings.rs
+@@ -114,14 +114,14 @@ pub(crate) fn encapsulated_bits(
+     object.create_data_property(
+         vm,
+         &PropertyKey::from_utf8("sharedKey"),
+-        array_buffer(vm, realm, &encapsulated_bits.shared_key),
++        array_buffer(vm, realm, &encapsulated_bits.shared_key)?,
+         None,
+         None,
+     )?;
+     object.create_data_property(
+         vm,
+         &PropertyKey::from_utf8("ciphertext"),
+-        array_buffer(vm, realm, &encapsulated_bits.ciphertext),
++        array_buffer(vm, realm, &encapsulated_bits.ciphertext)?,
+         None,
+         None,
+     )?;
+@@ -148,7 +148,7 @@ pub(crate) fn encapsulated_key(
+     object.create_data_property(
+         vm,
+         &PropertyKey::from_utf8("ciphertext"),
+-        array_buffer(vm, realm, &encapsulated_key.ciphertext),
++        array_buffer(vm, realm, &encapsulated_key.ciphertext)?,
+         None,
+         None,
+     )?;
+@@ -177,13 +177,14 @@ pub(crate) fn crypto_key_pair(
+     Ok(Value::from_object(object))
+ }
+ 
+-pub(crate) fn array_buffer(vm: &Vm, realm: Gc<Realm>, bytes: &Bytes) -> Value {
+-    Value::from_object(ArrayBuffer::create_from_bytes(
++/// A new ArrayBuffer with a copy of `bytes`, or the RangeError of a cage with no room for them.
++pub(crate) fn array_buffer(vm: &Vm, realm: Gc<Realm>, bytes: &Bytes) -> ThrowCompletionOr<Value> {
++    Ok(Value::from_object(ArrayBuffer::create_from_bytes(
+         vm,
+         realm,
+         bytes.as_slice(),
+         ArrayBufferShared::No,
+-    ))
++    )?))
+ }
+ 
+ pub(super) fn crypto_key_from_value(vm: &Vm, value: Value) -> ThrowCompletionOr<Ref<CryptoKey>> {
+--- a/Libraries/LibWeb/Bindings/Rust/src/crypto/subtle_crypto.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/crypto/subtle_crypto.rs
+@@ -239,6 +239,15 @@ pub(crate) struct SubtleCrypto;
+ 
+ impl Wrappable for SubtleCrypto {}
+ 
++/// Resolves `promise` with a new ArrayBuffer with a copy of `bytes`, or rejects it with the RangeError of a cage with no
++/// room for them.
++fn resolve_promise_with_array_buffer(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, bytes: &Bytes) {
++    match array_buffer(vm, realm, bytes) {
++        Ok(buffer) => resolve_promise(vm, promise, buffer),
++        Err(error) => reject_promise(vm, promise, error.value()),
++    }
++}
++
+ fn export_key_result_to_js_value(vm: &Vm, realm: Gc<Realm>, result: ExportKeyResult) -> WebIdlResult<Value> {
+     let result = match result {
+         ExportKeyResult::Bytes(bytes) => ArrayBufferOrJsonWebKey::ArrayBuffer(ArrayBuffer::create_from_bytes(
+@@ -246,7 +255,7 @@ fn export_key_result_to_js_value(vm: &Vm, realm: Gc<Realm>, result: ExportKeyRes
+             realm,
+             bytes.as_slice(),
+             ArrayBufferShared::No,
+-        )),
++        )?),
+         ExportKeyResult::JsonWebKey(key) => ArrayBufferOrJsonWebKey::JsonWebKey(key),
+     };
+     #[cfg(web_idl_bindings)]
+@@ -584,7 +593,7 @@ impl SubtleCrypto {
+                             with_temporary_execution_context_and_callbacks(realm, || {
+                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing ciphertext.
+                                 // 14. Resolve promise with result.
+-                                resolve_promise(vm, promise, array_buffer(vm, realm, &cipher_text_bytes));
++                                resolve_promise_with_array_buffer(vm, realm, promise, &cipher_text_bytes);
+                             });
+                         },
+                     );
+@@ -677,7 +686,7 @@ impl SubtleCrypto {
+                             with_temporary_execution_context_and_callbacks(realm, || {
+                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing plaintext.
+                                 // 14. Resolve promise with result.
+-                                resolve_promise(vm, promise, array_buffer(vm, realm, &plain_text_bytes));
++                                resolve_promise_with_array_buffer(vm, realm, promise, &plain_text_bytes);
+                             });
+                         },
+                     );
+@@ -749,7 +758,7 @@ impl SubtleCrypto {
+                             with_temporary_execution_context_and_callbacks(realm, || {
+                                 // 11. Let result be the result of creating an ArrayBuffer in realm, containing digest.
+                                 // 12. Resolve promise with result.
+-                                resolve_promise(vm, promise, array_buffer(vm, realm, &digest_bytes));
++                                resolve_promise_with_array_buffer(vm, realm, promise, &digest_bytes);
+                             });
+                         },
+                     );
+@@ -1187,7 +1196,7 @@ impl SubtleCrypto {
+                             with_temporary_execution_context_and_callbacks(realm, || {
+                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing signature.
+                                 // 14. Resolve promise with result.
+-                                resolve_promise(vm, promise, array_buffer(vm, realm, &signature_bytes));
++                                resolve_promise_with_array_buffer(vm, realm, promise, &signature_bytes);
+                             });
+                         },
+                     );
+@@ -1381,7 +1390,7 @@ impl SubtleCrypto {
+                     //    the remaining steps.
+                     // 12. Let result be the result of creating an ArrayBuffer in realm, containing bits.
+                     // 13. Resolve promise with result.
+-                    resolve_promise(vm, promise, array_buffer(vm, realm, &result.must()));
++                    resolve_promise_with_array_buffer(vm, realm, promise, &result.must());
+                 });
+             },
+         );
+@@ -1753,7 +1762,7 @@ impl SubtleCrypto {
+                     // FIXME: 16. Queue a global task on the crypto task source, given realm's global object, to perform the remaining steps.
+                     // FIXME: 17. Let result be the result of creating an ArrayBuffer in realm, containing result.
+                     // 18. Resolve promise with result.
+-                    resolve_promise(vm, promise, array_buffer(vm, realm, &result));
++                    resolve_promise_with_array_buffer(vm, realm, promise, &result);
+                 });
+             },
+         );
+@@ -2516,7 +2525,7 @@ impl SubtleCrypto {
+                             with_temporary_execution_context_and_callbacks(realm, || {
+                                 // 13. Let result be the result of creating an ArrayBuffer in realm, containing decapsulatedBits.
+                                 // 14. Resolve promise with result.
+-                                resolve_promise(vm, promise, array_buffer(vm, realm, &decapsulated_bits));
++                                resolve_promise_with_array_buffer(vm, realm, promise, &decapsulated_bits);
+                             });
+                         },
+                     );
+--- a/Libraries/LibWeb/Bindings/Rust/src/file_api/file_reader.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/file_api/file_reader.rs
+@@ -269,7 +269,10 @@ impl FileReader {
+                 if let Some(cached) = cached {
+                     return Ok(Some(DOMStringOrArrayBuffer::ArrayBuffer(cached)));
+                 }
+-                let array_buffer = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), bytes, ArrayBufferShared::No);
++                // NB: The specification packages the bytes when the read finishes, where a failure fires error. They
++                //     are packaged here, on first access, so a cage with no room for them throws its RangeError from
++                //     the getter instead, and a later access tries again.
++                let array_buffer = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), bytes, ArrayBufferShared::No)?;
+                 let mut result_array_buffers = self.result_array_buffers.borrow_mut();
+                 result_array_buffers.retain(|(world, _)| *world != wrapper_world);
+                 result_array_buffers.push((wrapper_world, GcWeak::new(cx.vm().heap(), array_buffer)));
+--- a/Libraries/LibWeb/Bindings/Rust/src/file_api/file_reader_sync.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/file_api/file_reader_sync.rs
+@@ -34,7 +34,7 @@ impl FileReaderSync {
+             cx.realm(),
+             &blob.raw_bytes(),
+             ArrayBufferShared::No,
+-        ))
++        )?)
+     }
+ 
+     // https://w3c.github.io/FileAPI/#dfn-readAsBinaryStringSync
+--- a/Libraries/LibWeb/Bindings/Rust/src/streams/readable_byte_stream_controller.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/streams/readable_byte_stream_controller.rs
+@@ -793,7 +793,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue_native_bytes(
+ 
+     // OPTIMIZATION: Native byte producers have no observable chunk object to detach, so enter the enqueue algorithm
+     //               after the TransferArrayBuffer step with an already-owned ArrayBuffer.
+-    let transferred_buffer = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), bytes, ArrayBufferShared::No);
++    let transferred_buffer = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), bytes, ArrayBufferShared::No)?;
+     readable_byte_stream_controller_enqueue_transferred_buffer(cx, controller, transferred_buffer, 0, byte_length)
+ }
+ 
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_assembly/module.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_assembly/module.rs
+@@ -287,7 +287,7 @@ impl Module {
+                 cx.realm(),
+                 contents,
+                 ArrayBufferShared::No,
+-            ));
++            )?);
+         }
+ 
+         // 4. Return customSections.
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_gl/values.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_gl/values.rs
+@@ -16,8 +16,12 @@ use crate::bindings::CallContext;
+ use crate::bindings::interface::{Interface, Ref, wrap};
+ 
+ impl ContextState {
++    /// A typed array with a copy of the bytes, or null when the primitive storage cage, which the whole process shares,
++    /// has no room for them: the queries that return these return null for errors too.
+     fn typed_array(&self, cx: &CallContext, kind: TypedArrayKind, bytes: &[u8], length: usize) -> Value {
+-        let array_buffer = ArrayBuffer::create_from_bytes(cx.vm(), self.realm(), bytes, ArrayBufferShared::No);
++        let Ok(array_buffer) = ArrayBuffer::create_from_bytes(cx.vm(), self.realm(), bytes, ArrayBufferShared::No) else {
++            return Value::NULL;
++        };
+         Value::from_object(create_typed_array_on_buffer(
+             cx.vm(),
+             self.realm(),
+--- a/Libraries/LibWeb/Bindings/Rust/src/xhr/xml_http_request.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/xhr/xml_http_request.rs
+@@ -240,6 +240,7 @@ impl Response {
+ /// https://xhr.spec.whatwg.org/#response-object
+ enum ResponseObject {
+     Null,
++    Failure,
+     Document(CppCell),
+     Blob(Ref<Blob>),
+ }
+@@ -248,7 +249,7 @@ enum ResponseObject {
+ unsafe impl Trace for ResponseObject {
+     fn trace(&self, visitor: &mut Visitor) {
+         match self {
+-            Self::Null => {}
++            Self::Null | Self::Failure => {}
+             Self::Document(document) => document.trace(visitor),
+             Self::Blob(blob) => blob.trace(visitor),
+         }
+@@ -804,7 +805,9 @@ impl XMLHttpRequest {
+         }
+ 
+         // 3. If this’s response object is failure, then return null.
+-        // NB: Nothing sets the response object to failure, see step 5.
++        if matches!(*self.response_object.borrow(), ResponseObject::Failure) {
++            return Ok(Value::NULL);
++        }
+ 
+         // 4. If this’s response object is non-null, then return it.
+         if let Some(document) = self.response_document() {
+@@ -822,8 +825,12 @@ impl XMLHttpRequest {
+ 
+             // then set this’s response object to a new ArrayBuffer object representing this’s received bytes. If this throws
+             // an exception, then set this’s response object to failure and return null.
+-            let buffer =
+-                ArrayBuffer::create_from_bytes(vm, realm, &self.received_bytes.borrow(), ArrayBufferShared::No);
++            let Ok(buffer) =
++                ArrayBuffer::create_from_bytes(vm, realm, &self.received_bytes.borrow(), ArrayBufferShared::No)
++            else {
++                self.set_response_object(ResponseObject::Failure);
++                return Ok(Value::NULL);
++            };
+             let buffer = Value::from_object(buffer);
+             cache_response_object(buffer);
+             return Ok(buffer);
+@@ -922,7 +929,7 @@ impl XMLHttpRequest {
+     fn response_document(&self) -> Option<CppCell> {
+         match &*self.response_object.borrow() {
+             ResponseObject::Document(document) => Some(document.clone()),
+-            ResponseObject::Null | ResponseObject::Blob(_) => None,
++            ResponseObject::Null | ResponseObject::Failure | ResponseObject::Blob(_) => None,
+         }
+     }
+ 

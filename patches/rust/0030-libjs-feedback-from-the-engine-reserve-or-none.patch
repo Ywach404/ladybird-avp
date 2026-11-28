@@ -1,0 +1,444 @@
+LibJS: allocate interpreter feedback from the engine's reserve of the
+primitive storage cage (ladybird 0030), and run an executable without
+feedback when there is no room for it, rather than abort.
+
+Feedback arrays live in the cage, which the whole process shares and a
+page can fill. Their allocation was an expect, so a full cage ended the
+app at the next executable that moved to a feedback tier. Now
+ExecutableFeedback::new() and ensure_value_buckets() report the failure,
+and set_interpreter_tier() keeps such an executable in the plain tier,
+which records no feedback, and asks the VM to try the tier again once
+the next garbage collection is over, which may have freed room. Until
+then the JIT does not compile it: compile() puts an executable whose
+feedback cannot be made back in the plain tier, and the snapshot does
+not inline a callee without feedback.
+
+Only builds with the jit feature give executables feedback, so on
+visionOS, where the JIT is not built (rust 0020), none of this runs yet;
+it was type checked with the jit feature for the host.
+
+--- a/Libraries/LibJS/Rust/src/bytecode/executable.rs
++++ b/Libraries/LibJS/Rust/src/bytecode/executable.rs
+@@ -1328,6 +1328,10 @@ struct ExecutableRareData {
+     environment_shape_caches: ThinSlice<NullableMember<EnvironmentShape>>,
+     /// Whether LIBJS_JIT=dump-feedback printed the executable's feedback already.
+     has_dumped_feedback: Cell<bool>,
++    /// The tier the executable was to move to when there was no room in the cage for its feedback, which the VM tries
++    /// again after the next garbage collection (`Vm::retry_feedback_after_gc`).
++    #[cfg(feature = "jit")]
++    tier_without_feedback: Cell<Option<InterpreterTier>>,
+ }
+ 
+ /// A unit of bytecode: a script, a module, a function body or an eval, with what the interpreter needs to run it.
+@@ -2058,30 +2062,45 @@ impl Executable {
+     }
+ 
+     /// Moves the executable's frames to the handlers of `tier`, the next time the interpreter enters one of them.
+-    pub fn set_interpreter_tier(&self, tier: InterpreterTier) {
+-        match tier {
+-            InterpreterTier::Plain => {}
++    pub fn set_interpreter_tier(&self, #[cfg_attr(not(feature = "jit"), allow(unused_variables))] vm: &Vm, tier: InterpreterTier) {
++        let has_feedback = match tier {
++            InterpreterTier::Plain => true,
+             #[cfg(feature = "jit")]
+             InterpreterTier::Profiling => {
+-                self.ensure_feedback();
++                let has_feedback = self.ensure_feedback().is_some();
+                 // NB: A call that hits its call cache records no call feedback, as the call that linked the entry did.
+                 //     The calls that linked the entries in another tier did not.
+-                self.clear_call_caches();
++                if has_feedback {
++                    self.clear_call_caches();
++                }
++                has_feedback
+             }
+             #[cfg(feature = "jit")]
+-            _ => {
+-                self.ensure_feedback_without_value_buckets();
+-            }
+-        }
++            _ => self.ensure_feedback_without_value_buckets().is_some(),
++        };
++        // NB: With no room in the cage for its feedback, the executable runs in the plain tier, which records none and
++        //     checks no tier-up budget, until the VM tries the tier again after a garbage collection, which may have
++        //     freed room.
++        #[cfg(feature = "jit")]
++        let tier = if has_feedback {
++            tier
++        } else {
++            self.rare_data().tier_without_feedback.set(Some(tier));
++            self.head.tier_up_budget.set(i32::MAX);
++            vm.retry_feedback_after_gc();
++            InterpreterTier::Plain
++        };
++        #[cfg(not(feature = "jit"))]
++        let _ = has_feedback;
+         self.interpreter_tier.set(tier);
+         self.head.dispatch_table_index.set(tier as u8);
+     }
+ 
+     /// Gives the executable its feedback without the value buckets, which only the profiling tier writes, if it has
+-    /// none yet, and points the interpreter at it.
+-    fn ensure_feedback_without_value_buckets(&self) -> &ExecutableFeedback {
++    /// none yet, and points the interpreter at it. None if there is no room for it in the cage.
++    fn ensure_feedback_without_value_buckets(&self) -> Option<&ExecutableFeedback> {
+         if let Some(feedback) = self.feedback.get() {
+-            return feedback;
++            return Some(feedback);
+         }
+         let property_lookup_cache_count =
+             u32::try_from(self.head.property_lookup_caches.len()).expect("property lookup cache indices are 16-bit");
+@@ -2092,24 +2111,27 @@ impl Executable {
+             call: cache_counts.call_feedback,
+             keyed: cache_counts.keyed_feedback,
+         };
+-        let feedback = Box::new(ExecutableFeedback::new(slot_counts, property_lookup_cache_count));
++        let feedback = Box::new(ExecutableFeedback::new(slot_counts, property_lookup_cache_count)?);
+         if self.feedback.set(feedback).is_err() {
+             unreachable!("the feedback is made once");
+         }
+         let feedback = self.feedback.get().expect("the feedback was just made");
+         self.head.call_caches.set(feedback.call_caches().as_ptr());
+         self.point_interpreter_at_feedback(feedback);
+-        feedback
++        Some(feedback)
+     }
+ 
+     /// Gives the executable all its feedback arrays, if it does not have them yet, and points the interpreter at them.
+-    pub fn ensure_feedback(&self) -> &ExecutableFeedback {
+-        let feedback = self.ensure_feedback_without_value_buckets();
++    /// None if there is no room for them in the cage.
++    pub fn ensure_feedback(&self) -> Option<&ExecutableFeedback> {
++        let feedback = self.ensure_feedback_without_value_buckets()?;
+         if !feedback.has_value_buckets() {
+-            feedback.ensure_value_buckets();
++            if !feedback.ensure_value_buckets() {
++                return None;
++            }
+             self.point_interpreter_at_feedback(feedback);
+         }
+-        feedback
++        Some(feedback)
+     }
+ 
+     fn point_interpreter_at_feedback(&self, feedback: &ExecutableFeedback) {
+@@ -2121,6 +2143,12 @@ impl Executable {
+         head.keyed.set(keyed);
+     }
+ 
++    /// The tier that the executable could not move to for want of room for its feedback, which is forgotten here.
++    #[cfg(feature = "jit")]
++    pub(crate) fn take_tier_without_feedback(&self) -> Option<InterpreterTier> {
++        self.rare_data.get().and_then(|rare_data| rare_data.tier_without_feedback.take())
++    }
++
+     pub fn has_dumped_feedback(&self) -> bool {
+         self.rare_data
+             .get()
+--- a/Libraries/LibJS/Rust/src/bytecode/feedback.rs
++++ b/Libraries/LibJS/Rust/src/bytecode/feedback.rs
+@@ -17,7 +17,7 @@ use core::cell::{Cell, OnceCell};
+ use core::ptr::NonNull;
+ 
+ use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
+-use crate::gc::primitive_storage::{OwnedPrimitiveStorage, ZeroFillNewBytes};
++use crate::gc::primitive_storage::{OutOfMemory, OwnedPrimitiveStorage, ZeroFillNewBytes};
+ use crate::gc::sweep::Sweep;
+ use crate::layout::cell::{CellHeader, Gc};
+ use crate::layout::executable::CallCache;
+@@ -49,12 +49,15 @@ fn cage_offset_in(storage: Option<&OwnedPrimitiveStorage>, offset: usize) -> u64
+     storage.map_or(0, |storage| (storage.offset() + offset) as u64)
+ }
+ 
+-fn allocate_feedback_storage(size: usize) -> Option<OwnedPrimitiveStorage> {
++/// Storage for `size` bytes of feedback, or none for no bytes. The cage is shared by everything the process runs, and a
++/// page can fill it, so this can fail, and the executable then runs without feedback. The engine's reserve of the cage
++/// makes that rare.
++fn allocate_feedback_storage(size: usize) -> Result<Option<OwnedPrimitiveStorage>, OutOfMemory> {
+     // NB: No arith feedback, no call targets, no keyed feedback and no value feedback are all zero bytes.
+-    (size != 0).then(|| {
+-        OwnedPrimitiveStorage::allocate(size, ZeroFillNewBytes::Yes)
+-            .expect("there is memory for the feedback of an executable")
+-    })
++    if size == 0 {
++        return Ok(None);
++    }
++    OwnedPrimitiveStorage::allocate_from_engine_reserve(size, ZeroFillNewBytes::Yes).map(Some)
+ }
+ 
+ /// The feedback of one executable, one array per kind, indexed by the slot indices of its instructions. The arrays
+@@ -238,8 +241,8 @@ impl ExecutableFeedback {
+         }
+     }
+ 
+-    /// The feedback of an executable, without the value buckets.
+-    pub fn new(counts: FeedbackSlotCounts, property_lookup_cache_count: u32) -> Self {
++    /// The feedback of an executable, without the value buckets, or None if there is no room for it in the cage.
++    pub fn new(counts: FeedbackSlotCounts, property_lookup_cache_count: u32) -> Option<Self> {
+         let mut feedback = Self {
+             storage: None,
+             counts,
+@@ -249,25 +252,29 @@ impl ExecutableFeedback {
+         };
+         feedback.storage = allocate_feedback_storage(
+             feedback.cache_value_offset() + size_of::<Cell<u16>>() * property_lookup_cache_count as usize,
+-        );
++        )
++        .ok()?;
+         const _: () = assert!(arith_feedback::NONE == 0 && value_feedback::NONE == 0);
+         for call in feedback.call() {
+             call.value_bucket.set(value_feedback::EMPTY_VALUE_BUCKET_TAG);
+         }
+-        feedback
++        Some(feedback)
+     }
+ 
+     pub fn call_caches(&self) -> &[CallCache] {
+         &self.call_caches
+     }
+ 
+-    /// Makes the value buckets, if they are not there yet. The interpreter has to be pointed at them.
+-    pub fn ensure_value_buckets(&self) {
++    /// Makes the value buckets, if they are not there yet, and returns whether they are there: false if there is no
++    /// room for them in the cage. The interpreter has to be pointed at them.
++    pub fn ensure_value_buckets(&self) -> bool {
+         if self.has_value_buckets() {
+-            return;
++            return true;
+         }
+-        let Some(storage) = allocate_feedback_storage(size_of::<Cell<u64>>() * self.value_bucket_count()) else {
+-            unreachable!("has_value_buckets() is true for executables without value buckets");
++        let storage = match allocate_feedback_storage(size_of::<Cell<u64>>() * self.value_bucket_count()) {
++            Ok(Some(storage)) => storage,
++            Ok(None) => unreachable!("has_value_buckets() is true for executables without value buckets"),
++            Err(OutOfMemory) => return false,
+         };
+         if self.value_bucket_storage.set(storage).is_err() {
+             unreachable!("the value buckets are made once");
+@@ -275,6 +282,7 @@ impl ExecutableFeedback {
+         for bucket in self.value_buckets().iter().chain(self.cache_value_buckets()) {
+             bucket.set(value_feedback::EMPTY_VALUE_BUCKET);
+         }
++        true
+     }
+ 
+     /// Where the arith feedback, the value buckets, the call feedback and the keyed feedback start, as offsets into
+--- a/Libraries/LibJS/Rust/src/gc/capi.rs
++++ b/Libraries/LibJS/Rust/src/gc/capi.rs
+@@ -177,6 +177,12 @@ unsafe extern "C" {
+         out_handle: *mut GCPrimitiveStorageHandle,
+         out_layout: *mut GCPrimitiveStorageLayout,
+     ) -> bool;
++    pub fn gc_primitive_storage_allocate_from_engine_reserve(
++        size: usize,
++        zero_fill: bool,
++        out_handle: *mut GCPrimitiveStorageHandle,
++        out_layout: *mut GCPrimitiveStorageLayout,
++    ) -> bool;
+     pub fn gc_primitive_storage_reserve(
+         size: usize,
+         capacity: usize,
+--- a/Libraries/LibJS/Rust/src/gc/primitive_storage.rs
++++ b/Libraries/LibJS/Rust/src/gc/primitive_storage.rs
+@@ -109,6 +109,24 @@ impl OwnedPrimitiveStorage {
+         Self::from_creation(created, handle, layout)
+     }
+ 
++    /// allocate() for the engine's own storage, which may also come from the part of the cage that storage a page makes
++    /// leaves free (PrimitiveStorage::engine_reserve_size), so that the engine can still allocate once a page has
++    /// filled the rest.
++    pub fn allocate_from_engine_reserve(size: usize, zero_fill_new_bytes: ZeroFillNewBytes) -> Result<Self, OutOfMemory> {
++        let mut handle = GC_PRIMITIVE_STORAGE_NULL_HANDLE;
++        let mut layout = LAYOUT_OF_NO_STORAGE;
++        // SAFETY: The handle and the layout are valid places for the results.
++        let created = unsafe {
++            capi::gc_primitive_storage_allocate_from_engine_reserve(
++                size,
++                zero_fill_new_bytes.as_bool(),
++                &raw mut handle,
++                &raw mut layout,
++            )
++        };
++        Self::from_creation(created, handle, layout)
++    }
++
+     /// PrimitiveStorage::try_reserve(): `size` bytes in a reservation of `capacity` bytes of its own, which the
+     /// storage can grow into without moving.
+     pub fn reserve(size: usize, capacity: usize, zero_fill_new_bytes: ZeroFillNewBytes) -> Result<Self, OutOfMemory> {
+--- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+@@ -624,6 +624,9 @@ pub struct Vm {
+     /// The executables whose inline caches the sweep callback prunes. The list is weak: the callback drops the
+     /// executables that die.
+     executables: RefCell<Vec<Gc<Executable>>>,
++    /// Whether a task to give feedback to the executables that found no room for it is queued for after a collection.
++    #[cfg(feature = "jit")]
++    feedback_retry_queued: Cell<bool>,
+     static_property_lookup_caches: StaticPropertyLookupCaches,
+     keyed_property_lookup_cache: KeyedPropertyLookupCache,
+     prototype_transition_cache: Box<PrototypeTransitionCache>,
+@@ -815,6 +818,8 @@ impl Vm {
+             interrupt_exception: OnceCell::new(),
+             global_symbol_registry: OnceCell::new(),
+             executables: RefCell::new(Vec::new()),
++            #[cfg(feature = "jit")]
++            feedback_retry_queued: Cell::new(false),
+             static_property_lookup_caches: StaticPropertyLookupCaches::new(),
+             keyed_property_lookup_cache: KeyedPropertyLookupCache::new(),
+             prototype_transition_cache: Box::new(PrototypeTransitionCache::new()),
+@@ -1777,6 +1782,21 @@ impl Vm {
+     }
+ 
+     /// Has the JIT code that idled long enough in this collection flushed once the collection is over.
++    /// Tries again, once the next garbage collection is over, to move the executables that found no room in the
++    /// primitive storage cage for their feedback to the tier they were to move to: the collection may have freed
++    /// storage, a page's array buffers in particular.
++    #[cfg(feature = "jit")]
++    pub(crate) fn retry_feedback_after_gc(&self) {
++        if self.feedback_retry_queued.replace(true) {
++            return;
++        }
++        // SAFETY: The VM outlives its heap, whose collections run the task.
++        unsafe {
++            self.heap()
++                .enqueue_post_gc_task(retry_feedback_of_executables, core::ptr::from_ref(self).cast_mut().cast());
++        }
++    }
++
+     pub(crate) fn enqueue_code_flushing_task(&self) {
+         // SAFETY: The VM outlives its heap, whose collections run the task.
+         unsafe {
+@@ -1787,7 +1807,7 @@ impl Vm {
+ 
+     pub fn register_executable(&self, executable: Gc<Executable>) {
+         let (tier, tier_up_budget) = tier_up::initial_tier(&self.jit);
+-        executable.set_interpreter_tier(tier);
++        executable.set_interpreter_tier(self, tier);
+         executable.head.tier_up_budget.set(tier_up_budget);
+         executable.allocate_jit_entry_slot(self);
+         self.executables.borrow_mut().push(executable);
+@@ -2587,6 +2607,27 @@ unsafe extern "C" fn flush_idle_jit_code(context: *mut c_void) {
+     vm.code_flushing.flush_idle_jit_code(vm);
+ }
+ 
++#[cfg(feature = "jit")]
++unsafe extern "C" fn retry_feedback_of_executables(context: *mut c_void) {
++    // SAFETY: The task was enqueued with the VM as its context.
++    let vm = unsafe { &*context.cast::<Vm>() };
++    vm.feedback_retry_queued.set(false);
++    let executables = vm.executables.borrow().clone();
++    for executable in executables {
++        let Some(tier) = executable.take_tier_without_feedback() else {
++            continue;
++        };
++        // NB: A tier that still finds no room is noted again, and queues another try.
++        executable.set_interpreter_tier(vm, tier);
++        if executable.interpreter_tier() == tier {
++            executable
++                .head
++                .tier_up_budget
++                .set(crate::jit::tier_up::initial_tier_up_budget(&vm.jit));
++        }
++    }
++}
++
+ unsafe extern "C" fn enqueue_cleanup_jobs_of_finalization_registries_with_dead_cells(context: *mut c_void) {
+     // SAFETY: The task was enqueued with the VM as its context.
+     let vm = unsafe { &*context.cast::<Vm>() };
+--- a/Libraries/LibJS/Rust/src/jit/snapshot.rs
++++ b/Libraries/LibJS/Rust/src/jit/snapshot.rs
+@@ -815,6 +815,8 @@ impl SnapshotBuilder<'_> {
+             return None;
+         }
+         let executable = builtin.shared_data().executable()?;
++        // NB: A candidate needs its feedback, which may have no room in the cage. Then it is not inlined.
++        executable.ensure_feedback()?;
+         let index = u32::try_from(self.entries.len()).expect("the executable count fits in u32");
+         self.entries.push(Entry {
+             executable,
+@@ -837,6 +839,8 @@ impl SnapshotBuilder<'_> {
+         if caller.depth + 1 > self.vm.jit.options.inline_depth {
+             return None;
+         }
++        // NB: A candidate needs its feedback, which may have no room in the cage. Then it is not inlined.
++        executable.ensure_feedback()?;
+         let index = u32::try_from(self.entries.len()).expect("the executable count fits in u32");
+         self.entries.push(Entry {
+             executable,
+@@ -1274,7 +1278,9 @@ impl SnapshotBuilder<'_> {
+         // NB: Value feedback is only up to date once the values the interpreter recorded since the last update are
+         //     folded in.
+         // NB: Executables that never left the plain tier have no feedback arrays yet, and an inlined callee may be one.
+-        let feedback = executable.ensure_feedback();
++        let feedback = executable
++            .ensure_feedback()
++            .expect("compile() and the inlining candidates have their feedback");
+         feedback.update_value_feedback();
+         let call = self.snapshot.begin();
+         for call in feedback.call() {
+--- a/Libraries/LibJS/Rust/src/jit/testing.rs
++++ b/Libraries/LibJS/Rust/src/jit/testing.rs
+@@ -107,7 +107,7 @@ fn prepare(vm: &Vm) -> ThrowCompletionOr<Value> {
+     if executable.jit_compile_state() == CompileState::Refused {
+         return Ok(Value::UNDEFINED);
+     }
+-    executable.set_interpreter_tier(InterpreterTier::Profiling);
++    executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
+     executable.head.tier_up_budget.set(i32::MAX);
+     Ok(Value::UNDEFINED)
+ }
+--- a/Libraries/LibJS/Rust/src/jit/tier_up.rs
++++ b/Libraries/LibJS/Rust/src/jit/tier_up.rs
+@@ -175,7 +175,7 @@ pub fn refuse_jit_compile(vm: &Vm, executable: &Executable) {
+     executable.set_jit_compile_state(CompileState::Refused);
+     executable.head.tier_up_budget.set(i32::MAX);
+     if !vm.jit.options.dump_feedback {
+-        executable.set_interpreter_tier(InterpreterTier::Unprofiled);
++        executable.set_interpreter_tier(vm, InterpreterTier::Unprofiled);
+     }
+ }
+ 
+@@ -245,14 +245,16 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
+                 //     inlines them, and needs their feedback.
+                 executable.set_jit_compile_state(CompileState::Refused);
+                 executable.head.tier_up_budget.set(i32::MAX);
+-                executable.set_interpreter_tier(InterpreterTier::Profiling);
++                executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
+                 return;
+             }
+             refuse_jit_compile(vm, &executable);
+             return;
+         }
+-        executable.set_interpreter_tier(InterpreterTier::Profiling);
+-        executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
++        executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
++        if executable.interpreter_tier() == InterpreterTier::Profiling {
++            executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
++        }
+         return;
+     }
+ 
+@@ -462,6 +464,12 @@ fn compile(
+     sync: bool,
+ ) {
+     assert_eq!(executable.jit_compile_state(), CompileState::None);
++    // NB: The snapshot reads the feedback, which may have no room in the cage. Then the code is not compiled now: the
++    //     executable moves to the plain tier until a collection may have freed room (`Vm::retry_feedback_after_gc`).
++    if executable.ensure_feedback().is_none() {
++        executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
++        return;
++    }
+     executable.set_jit_compile_state(CompileState::Queued);
+ 
+     // NB: Asking the realm watches its intrinsics anew with new sets where the old ones fired, which allocates, so it
+@@ -538,7 +546,9 @@ pub fn compile_now(vm: &Vm, function: Gc<EcmascriptFunctionObject>) -> bool {
+         executable.detach_discarded_jit_code_if_unused(vm);
+     }
+     if executable.jit_compile_state() == CompileState::None {
+-        executable.ensure_feedback().update_value_feedback();
++        if let Some(feedback) = executable.ensure_feedback() {
++            feedback.update_value_feedback();
++        }
+         function.shared_data().note_jit_compile(vm);
+         compile(vm, executable, Some(function), None, true);
+     }

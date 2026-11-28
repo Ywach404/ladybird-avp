@@ -1,0 +1,284 @@
+LibGC: on visionOS, hold the top 256 MiB of the primitive storage cage
+back for the engine's own storage.
+
+Every service and every page runs in one process on visionOS, so one
+8 GiB cage holds the ArrayBuffers, Wasm memories and SharedArrayBuffers
+of all of them, and a page can fill it. Storage is now made below a
+ceiling, the cage size less PrimitiveStorage::engine_reserve_size, unless
+its maker asks for the reserve (UseEngineReserve::Yes, through
+gc_primitive_storage_allocate_from_engine_reserve()). A page that fills
+the cage then stops with the RangeError it already gets for a failed
+allocation, and the engine can still allocate. A ceiling rather than a
+count of bytes, because the allocator is first fit over free ranges: a
+count can allow an allocation that no free range can hold, and the
+ceiling keeps the reserve one free range at the top.
+
+Small storage shares 64 KiB slabs. A slab belongs to the kind of storage
+that made it, and each kind only takes slots of its own slabs, so a page
+cannot use up the slots of slabs the engine made in the reserve.
+
+Only interpreter feedback asks for the reserve (rust 0030), and only
+builds with the JIT make feedback, so on visionOS today the reserve is
+headroom nothing uses. The reserve is 0 elsewhere, so other platforms
+are unchanged.
+
+--- a/Libraries/LibGC/CAPI.cpp
++++ b/Libraries/LibGC/CAPI.cpp
+@@ -541,6 +541,12 @@ bool gc_primitive_storage_allocate(size_t size, bool zero_fill, GCPrimitiveStora
+     return store_created_primitive_storage(storage, storage.try_allocate(size, as_zero_fill_new_bytes(zero_fill)), out_handle, out_layout);
+ }
+ 
++bool gc_primitive_storage_allocate_from_engine_reserve(size_t size, bool zero_fill, GCPrimitiveStorageHandle* out_handle, GCPrimitiveStorageLayout* out_layout)
++{
++    auto& storage = PrimitiveStorage::the();
++    return store_created_primitive_storage(storage, storage.try_allocate(size, as_zero_fill_new_bytes(zero_fill), PrimitiveStorage::UseEngineReserve::Yes), out_handle, out_layout);
++}
++
+ bool gc_primitive_storage_reserve(size_t size, size_t capacity, bool zero_fill, size_t guard_size, GCPrimitiveStorageHandle* out_handle, GCPrimitiveStorageLayout* out_layout)
+ {
+     auto& storage = PrimitiveStorage::the();
+--- a/Libraries/LibGC/CAPI.h
++++ b/Libraries/LibGC/CAPI.h
+@@ -302,6 +302,9 @@ typedef struct GCPrimitiveStorageLayout {
+ //
+ // Storage of size bytes, which may share pages with other small storage.
+ GC_API bool gc_primitive_storage_allocate(size_t size, bool zero_fill, GCPrimitiveStorageHandle* out_handle, GCPrimitiveStorageLayout* out_layout);
++// gc_primitive_storage_allocate() for the engine's own storage, which may also come from the part of the cage that
++// storage a page can make leaves free (PrimitiveStorage::engine_reserve_size).
++GC_API bool gc_primitive_storage_allocate_from_engine_reserve(size_t size, bool zero_fill, GCPrimitiveStorageHandle* out_handle, GCPrimitiveStorageLayout* out_layout);
+ // Storage of size bytes in a reservation of its own: capacity bytes followed by guard_size inaccessible bytes, both
+ // rounded up to whole pages. Only the pages the size covers are committed. Fails if size is greater than capacity.
+ GC_API bool gc_primitive_storage_reserve(size_t size, size_t capacity, bool zero_fill, size_t guard_size, GCPrimitiveStorageHandle* out_handle, GCPrimitiveStorageLayout* out_layout);
+--- a/Libraries/LibGC/PrimitiveStorage.cpp
++++ b/Libraries/LibGC/PrimitiveStorage.cpp
+@@ -94,6 +94,9 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
+     if (reservation_size.has_overflow())
+         return Error::from_errno(ENOMEM);
+ 
++    static_assert(PrimitiveStorage::engine_reserve_size < PrimitiveStorage::default_cage_size);
++    m_ceiling_without_reserve = m_cage_size - PrimitiveStorage::engine_reserve_size;
++
+     // Leave inaccessible memory after the logical cage, so that neither a
+     // masked fixed-width access at the top edge nor a JIT access at a masked
+     // offset plus a scaled 32-bit index can reach an unrelated mapping.
+@@ -103,15 +106,15 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
+     return {};
+ }
+ 
+-ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate(size_t size, size_t capacity, ZeroFillNewBytes zero_fill_new_bytes, size_t guard_size, bool force_large)
++ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate(size_t size, size_t capacity, ZeroFillNewBytes zero_fill_new_bytes, size_t guard_size, bool force_large, UseEngineReserve use_engine_reserve)
+ {
+     VERIFY(size <= capacity);
+     if (!force_large && guard_size == 0 && size == capacity && small_size_class_index(size).has_value())
+-        return allocate_small_storage(size, zero_fill_new_bytes);
+-    return allocate_large_storage(size, capacity, guard_size);
++        return allocate_small_storage(size, zero_fill_new_bytes, use_engine_reserve);
++    return allocate_large_storage(size, capacity, guard_size, use_engine_reserve);
+ }
+ 
+-ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate_small_storage(size_t size, ZeroFillNewBytes zero_fill_new_bytes)
++ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate_small_storage(size_t size, ZeroFillNewBytes zero_fill_new_bytes, UseEngineReserve use_engine_reserve)
+ {
+     auto size_class_index = small_size_class_index(size);
+     VERIFY(size_class_index.has_value());
+@@ -119,9 +122,9 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     TRY(ensure_cage());
+ 
+     auto slot_size = small_slot_size_for_class(*size_class_index);
+-    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[*size_class_index];
++    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[to_underlying(use_engine_reserve)][*size_class_index];
+     if (slabs_with_free_slots.is_empty())
+-        return allocate_from_new_slab(*size_class_index, slot_size);
++        return allocate_from_new_slab(*size_class_index, slot_size, use_engine_reserve);
+ 
+     auto slab_index = slabs_with_free_slots.last();
+     auto& slab = m_small_slabs[*size_class_index][slab_index];
+@@ -141,17 +144,17 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     };
+ }
+ 
+-ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate_from_new_slab(u16 size_class_index, size_t slot_size)
++ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate_from_new_slab(u16 size_class_index, size_t slot_size, UseEngineReserve use_engine_reserve)
+ {
+     auto& slabs = m_small_slabs[size_class_index];
+     if (slabs.size() >= NumericLimits<u16>::max())
+         return Error::from_errno(ENOMEM);
+ 
+     // Every slab of the class can be on the list at once, and deallocation must not fail to put one there.
+-    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[size_class_index];
++    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[to_underlying(use_engine_reserve)][size_class_index];
+     TRY(slabs_with_free_slots.try_ensure_capacity(slabs.size() + 1));
+ 
+-    auto slab_offset = TRY(allocate_cage_range(small_slab_size));
++    auto slab_offset = TRY(allocate_cage_range(small_slab_size, use_engine_reserve));
+     auto commit_result = Core::System::commit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector);
+     if (commit_result.is_error()) {
+         release_cage_range(slab_offset, small_slab_size);
+@@ -166,6 +169,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     slab.slot_size = slot_size;
+     slab.slot_count = static_cast<u32>(small_slab_size / slot_size);
+     slab.used_slot_count = 1;
++    slab.use_engine_reserve = use_engine_reserve;
+     slab.free_slots.ensure_capacity(slab.slot_count);
+     for (u32 slot = slab.slot_count - 1; slot > 0; --slot)
+         slab.free_slots.unchecked_append(slot);
+@@ -186,7 +190,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     };
+ }
+ 
+-ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate_large_storage(size_t size, size_t capacity, size_t guard_size)
++ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::allocate_large_storage(size_t size, size_t capacity, size_t guard_size, UseEngineReserve use_engine_reserve)
+ {
+     TRY(ensure_cage());
+ 
+@@ -197,7 +201,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     if (reservation_size.has_overflow())
+         return Error::from_errno(ENOMEM);
+ 
+-    auto offset = TRY(allocate_cage_range(reservation_size.value()));
++    auto offset = TRY(allocate_cage_range(reservation_size.value(), use_engine_reserve));
+     auto committed_size = round_up_to_page(size);
+     if (committed_size > 0) {
+         auto commit_result = Core::System::commit_memory(m_cage_base + offset, committed_size, Core::System::MemoryTag::GarbageCollector);
+@@ -216,17 +220,21 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     };
+ }
+ 
+-ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservation_size)
++ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservation_size, UseEngineReserve use_engine_reserve)
+ {
+     VERIFY(m_cage_base);
+     reservation_size = round_up_to_page(reservation_size);
+     if (reservation_size == 0)
+         return m_next_offset;
+ 
++    auto end_limit = use_engine_reserve == UseEngineReserve::Yes ? m_cage_size : m_ceiling_without_reserve;
+     for (size_t i = 0; i < m_free_ranges.size(); ++i) {
+         auto range = m_free_ranges[i];
+         if (range.size < reservation_size)
+             continue;
++        // NB: The range starts below the end of the cage, so this does not overflow.
++        if (range.offset + reservation_size > end_limit)
++            continue;
+ 
+         auto offset = range.offset;
+         m_free_ranges[i].offset += reservation_size;
+@@ -239,7 +247,7 @@ ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservat
+     auto next_offset = align_up_to(m_next_offset, page_size());
+     Checked<size_t> new_next_offset = next_offset;
+     new_next_offset += reservation_size;
+-    if (new_next_offset.has_overflow() || new_next_offset.value() > m_cage_size)
++    if (new_next_offset.has_overflow() || new_next_offset.value() > end_limit)
+         return Error::from_errno(ENOMEM);
+ 
+     m_next_offset = new_next_offset.value();
+@@ -305,7 +313,7 @@ void PrimitiveStorage::Allocator::deallocate(Allocation& allocation)
+         auto& slab = slabs[small_allocation->slab_index];
+         VERIFY(slab.free_slots.size() < slab.slot_count);
+         if (slab.free_slots.is_empty())
+-            m_small_slabs_with_free_slots[small_allocation->size_class_index].unchecked_append(small_allocation->slab_index);
++            m_small_slabs_with_free_slots[to_underlying(slab.use_engine_reserve)][small_allocation->size_class_index].unchecked_append(small_allocation->slab_index);
+         slab.free_slots.unchecked_append(small_allocation->slot_index);
+         VERIFY(slab.used_slot_count > 0);
+         --slab.used_slot_count;
+@@ -415,10 +423,10 @@ u8* PrimitiveStorage::Allocator::data(Allocation const& allocation, size_t byte_
+     return m_cage_base + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
+ }
+ 
+-ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_allocate(size_t size, ZeroFillNewBytes zero_fill_new_bytes)
++ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_allocate(size_t size, ZeroFillNewBytes zero_fill_new_bytes, UseEngineReserve use_engine_reserve)
+ {
+     MutexLocker locker { m_mutex };
+-    auto allocation = TRY(m_allocator.allocate(size, size, zero_fill_new_bytes, 0, false));
++    auto allocation = TRY(m_allocator.allocate(size, size, zero_fill_new_bytes, 0, false, use_engine_reserve));
+     return install_allocation(move(allocation), size);
+ }
+ 
+--- a/Libraries/LibGC/PrimitiveStorage.h
++++ b/Libraries/LibGC/PrimitiveStorage.h
+@@ -31,6 +31,14 @@ public:
+         Yes,
+     };
+ 
++    // Whether storage may come from the top of the cage that is held back for the engine's own needs (see
++    // engine_reserve_size). Everything a page can make (array buffers, Wasm memories) leaves it alone, so that a page
++    // that fills the cage stops with a RangeError while the engine can still allocate.
++    enum class UseEngineReserve {
++        No,
++        Yes,
++    };
++
+ #if defined(AK_OS_VISIONOS)
+     // A visionOS app has about 64 GiB of address space, so the cage is reserved at 8 GiB there (ensure_cage), and the
+     // offset mask follows it: a masked offset, however corrupted, stays inside the reservation.
+@@ -40,6 +48,13 @@ public:
+ #endif
+     static_assert(is_power_of_two(default_cage_size));
+     static constexpr size_t cage_offset_mask = default_cage_size - 1;
++#if defined(AK_OS_VISIONOS)
++    // Every service and every page shares one 8 GiB cage on visionOS, where they all run in one process, so the top
++    // of it is held back from what pages can make.
++    static constexpr size_t engine_reserve_size = 256ull * MiB;
++#else
++    static constexpr size_t engine_reserve_size = 0;
++#endif
+     // NB: JIT code accesses typed array elements at a masked offset plus a
+     //     zero-extended 32-bit index scaled by at most 8, which this keeps in
+     //     inaccessible memory past the cage.
+@@ -50,7 +65,7 @@ public:
+     static PrimitiveStorage& the();
+     static constexpr size_t mask_offset(size_t offset) { return offset & cage_offset_mask; }
+ 
+-    ErrorOr<PrimitiveStorageHandle> try_allocate(size_t size, ZeroFillNewBytes = ZeroFillNewBytes::Yes);
++    ErrorOr<PrimitiveStorageHandle> try_allocate(size_t size, ZeroFillNewBytes = ZeroFillNewBytes::Yes, UseEngineReserve = UseEngineReserve::No);
+     ErrorOr<PrimitiveStorageHandle> try_reserve(size_t size, size_t capacity, ZeroFillNewBytes = ZeroFillNewBytes::Yes, size_t guard_size = 0);
+ 
+     ErrorOr<void> ensure_cage();
+@@ -104,7 +119,7 @@ private:
+             Optional<SmallAllocation> small_allocation;
+         };
+ 
+-        ErrorOr<Allocation> allocate(size_t size, size_t capacity, ZeroFillNewBytes, size_t guard_size, bool force_large);
++        ErrorOr<Allocation> allocate(size_t size, size_t capacity, ZeroFillNewBytes, size_t guard_size, bool force_large, UseEngineReserve = UseEngineReserve::No);
+         ErrorOr<void> resize(Allocation&, size_t old_size, size_t new_size, ZeroFillNewBytes);
+         ErrorOr<Allocation> reallocate(Allocation const&, size_t old_size, size_t new_size, size_t new_capacity, ZeroFillNewBytes, bool force_large);
+         void deallocate(Allocation&);
+@@ -129,13 +144,14 @@ private:
+             size_t slot_size { 0 };
+             u32 slot_count { 0 };
+             u32 used_slot_count { 0 };
++            UseEngineReserve use_engine_reserve { UseEngineReserve::No };
+             Vector<u32> free_slots;
+         };
+ 
+-        ErrorOr<Allocation> allocate_small_storage(size_t size, ZeroFillNewBytes);
+-        ErrorOr<Allocation> allocate_large_storage(size_t size, size_t capacity, size_t guard_size);
+-        ErrorOr<Allocation> allocate_from_new_slab(u16 size_class_index, size_t slot_size);
+-        ErrorOr<size_t> allocate_cage_range(size_t reservation_size);
++        ErrorOr<Allocation> allocate_small_storage(size_t size, ZeroFillNewBytes, UseEngineReserve);
++        ErrorOr<Allocation> allocate_large_storage(size_t size, size_t capacity, size_t guard_size, UseEngineReserve);
++        ErrorOr<Allocation> allocate_from_new_slab(u16 size_class_index, size_t slot_size, UseEngineReserve);
++        ErrorOr<size_t> allocate_cage_range(size_t reservation_size, UseEngineReserve);
+         ErrorOr<void> commit_large_storage(Allocation&, size_t new_size);
+         void decommit_large_storage(Allocation const&);
+         void release_cage_range(size_t offset, size_t size);
+@@ -146,11 +162,17 @@ private:
+ 
+         u8* m_cage_base { nullptr };
+         size_t m_cage_size { 0 };
++        // The end of the part of the cage that storage without UseEngineReserve::Yes may occupy: the cage size less
++        // engine_reserve_size. A ceiling rather than a count of bytes, so the reserve stays one free range at the top.
++        size_t m_ceiling_without_reserve { 0 };
+         size_t m_next_offset { 0 };
+         Vector<FreeRange> m_free_ranges;
+         Vector<Slab> m_small_slabs[13];
+-        // The indices of the slabs of each size class that have a free slot, so that allocation never visits a full one.
+-        Vector<u16> m_small_slabs_with_free_slots[13];
++        // The indices of the slabs of each size class that have a free slot, so that allocation never visits a full one:
++        // [0] for the slabs of storage that leaves the engine's reserve alone, [1] for the slabs of the engine's own
++        // storage. Each kind only takes slots of its own slabs, so a page cannot fill the slabs the engine made, which
++        // may lie in the reserve.
++        Vector<u16> m_small_slabs_with_free_slots[2][13];
+     };
+ 
+     struct Entry {

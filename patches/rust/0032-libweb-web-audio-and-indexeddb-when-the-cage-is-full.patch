@@ -1,0 +1,438 @@
+LibWeb: Web Audio and IndexedDB report a full primitive storage cage
+rather than abort.
+
+The cage is shared by every page and service of the process on visionOS,
+and a page can fill it.
+
+- ScriptProcessorNode: a block whose AudioBuffers cannot be made goes back
+  to the rendering thread unprocessed, as for a document that is not fully
+  active; the audioprocess event has no way to report it.
+- AudioWorkletNode: when the Float32Arrays of a quantum cannot be made,
+  the RangeError is that quantum's completion, as if process() threw it:
+  the processor stops and the node gets processorerror.
+- IndexedDB: converting a binary key to a value makes an ArrayBuffer,
+  which the specification asserts cannot fail. It now throws the
+  RangeError from the key getters of IDBKeyRange, IDBRecord and IDBCursor.
+  The requests that return keys (put, add, getKey, an index's get,
+  getAllKeys, a cursor's update) fail with an "UnknownError"
+  DOMException, as a request's error is a DOMException and this failure
+  is unrelated to the database. Injecting a key into a value only ever
+  converts a generated key, a number, so that stays an assertion.
+
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/cpp.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/cpp.rs
+@@ -66,20 +66,24 @@ impl DomException {
+         })
+     }
+ 
+-    /// The operations of requests only throw DOMExceptions.
++    /// The error of a request, which is a DOMException. The operations of requests throw DOMExceptions, except that
++    /// converting a binary key to a value makes an ArrayBuffer, which throws a RangeError when the primitive storage
++    /// cage has no room for it; the cage is shared by the whole process, and a page can fill it. Such an error becomes
++    /// an "UnknownError" DOMException, which the specification gives for failures unrelated to the database itself.
+     pub(crate) fn from_exception(exception: Exception) -> Self {
++        const NOT_A_DOM_EXCEPTION: &str = "The operation failed: there was no memory for a value it returns";
+         match exception {
+             Exception::Dom(name, message) => Self::create_with_utf16_message(name, &message),
+             Exception::Thrown(throw) => {
+                 // SAFETY: The value is live while the call reads it.
+                 let exception = unsafe { web_indexed_db_dom_exception_from_value(throw.value().to_raw()) };
+-                assert!(!exception.is_null(), "the operation of a request threw a DOMException");
++                if exception.is_null() {
++                    return Self::create("UnknownError", NOT_A_DOM_EXCEPTION);
++                }
+                 // SAFETY: LibWeb returns a live DOMException.
+                 Self(unsafe { CppCell::from_raw(exception) })
+             }
+-            Exception::TypeError(_) | Exception::RangeError(_) => {
+-                unreachable!("the operation of a request threw a DOMException")
+-            }
++            Exception::TypeError(_) | Exception::RangeError(_) => Self::create("UnknownError", NOT_A_DOM_EXCEPTION),
+         }
+     }
+ 
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_cursor.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_cursor.rs
+@@ -292,7 +292,7 @@ impl IDBCursor {
+             .as_ref()
+             .is_some_and(|cached| Rc::ptr_eq(cached, &key));
+         if !is_cached {
+-            let value = convert_a_key_to_a_value(cx, &key);
++            let value = convert_a_key_to_a_value(cx, &key)?;
+             *self.cached_key_value.borrow_mut(cx.vm()) = CachedKeyValue { key: Some(key), value };
+         }
+         Ok(self.cached_key_value.borrow().value)
+@@ -316,7 +316,7 @@ impl IDBCursor {
+             .as_ref()
+             .is_some_and(|cached| Rc::ptr_eq(cached, &effective_key));
+         if !is_cached {
+-            let value = convert_a_key_to_a_value(cx, &effective_key);
++            let value = convert_a_key_to_a_value(cx, &effective_key)?;
+             *self.cached_primary_key_value.borrow_mut(cx.vm()) = CachedKeyValue {
+                 key: Some(effective_key),
+                 value,
+@@ -756,7 +756,7 @@ impl IDBCursor {
+                     return Ok(Value::UNDEFINED);
+                 };
+ 
+-                Ok(convert_a_key_to_a_value(&cx, &optional_key))
++                Ok(convert_a_key_to_a_value(&cx, &optional_key)?)
+             })
+         });
+ 
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_index.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_index.rs
+@@ -335,7 +335,7 @@ impl IDBIndex {
+                 &CallContext::new(vm, realm),
+                 index,
+                 &range,
+-            ))
++            )?)
+         });
+ 
+         // 7. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_key_range.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_key_range.rs
+@@ -95,7 +95,7 @@ impl IDBKeyRange {
+         // The lower getter steps are to return the result of converting a key to a
+         // value with this's lower bound if it is not null, or undefined otherwise.
+         if let Some(lower_key) = self.lower_key() {
+-            return Ok(convert_a_key_to_a_value(cx, lower_key));
++            return Ok(convert_a_key_to_a_value(cx, lower_key)?);
+         }
+ 
+         Ok(Value::UNDEFINED)
+@@ -105,7 +105,7 @@ impl IDBKeyRange {
+         // The upper getter steps are to return the result of converting a key to a
+         // value with this's upper bound if it is not null, or undefined otherwise.
+         if let Some(upper_key) = self.upper_key() {
+-            return Ok(convert_a_key_to_a_value(cx, upper_key));
++            return Ok(convert_a_key_to_a_value(cx, upper_key)?);
+         }
+ 
+         Ok(Value::UNDEFINED)
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_object_store.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_object_store.rs
+@@ -555,7 +555,7 @@ impl IDBObjectStore {
+                         return Ok(Value::UNDEFINED);
+                     };
+ 
+-                    Ok(convert_a_key_to_a_value(&cx, &optional_key))
++                    Ok(convert_a_key_to_a_value(&cx, &optional_key)?)
+                 })
+             },
+         );
+@@ -863,7 +863,7 @@ impl IDBObjectStore {
+                 &CallContext::new(vm, realm),
+                 store,
+                 &range,
+-            ))
++            )?)
+         });
+ 
+         // 7. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_record.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_record.rs
+@@ -59,13 +59,13 @@ impl IDBRecord {
+     pub(crate) fn key(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+         // The key getter steps are to return the result of converting a key to a
+         // value with this's key.
+-        Ok(convert_a_key_to_a_value(cx, &self.key))
++        Ok(convert_a_key_to_a_value(cx, &self.key)?)
+     }
+ 
+     pub(crate) fn primary_key(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+         // The primaryKey getter steps are to return the result of converting a key
+         // to a value with this's primary key.
+-        Ok(convert_a_key_to_a_value(cx, &self.primary_key))
++        Ok(convert_a_key_to_a_value(cx, &self.primary_key)?)
+     }
+ 
+     // https://w3c.github.io/IndexedDB/#dom-idbrecord-value
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/internal/algorithms.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/internal/algorithms.rs
+@@ -15,7 +15,7 @@ use core::cell::Cell;
+ use ak::Utf16String;
+ use libjs_rust::api::{
+     Array, ArrayBuffer, ArrayBufferShared, CanonicalIndexMode, Date, EmbedderCell, EmbedderClass, EmbedderValue, Gc,
+-    MarkedVec, Must, Object, PrimitiveString, PropertyKey, Realm, Trace, TypedArrayBase, Value, Vm,
++    MarkedVec, Must, Object, PrimitiveString, PropertyKey, Realm, ThrowCompletionOr, Trace, TypedArrayBase, Value, Vm,
+     canonical_numeric_index_string, is_host_instance_of, length_of_array_like,
+ };
+ use libunicode_rust::character_types::{
+@@ -962,7 +962,10 @@ pub(crate) fn abort_a_transaction(vm: &Vm, transaction: Ref<IDBTransaction>, err
+ }
+ 
+ // https://w3c.github.io/IndexedDB/#convert-a-key-to-a-value
+-pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> Value {
++// NB: The specification asserts that this cannot fail, but the bytes of a binary key go into the primitive storage cage,
++//     which the whole process shares and a page can fill. Then this throws the RangeError of the ArrayBuffer
++//     constructor.
++pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> ThrowCompletionOr<Value> {
+     let vm = cx.vm();
+     let realm = cx.realm();
+ 
+@@ -973,7 +976,7 @@ pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> Value {
+     // NB: The steps read the value for its type below.
+ 
+     // 3. Switch on type:
+-    match r#type {
++    Ok(match r#type {
+         KeyType::Number => {
+             // Return an ECMAScript Number value equal to value
+             Value::from_f64(key.value_as_double())
+@@ -1009,8 +1012,7 @@ pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> Value {
+                     byte.write(*value);
+                 }
+                 len
+-            })
+-            .must();
++            })?;
+ 
+             // 5. Return buffer.
+             Value::from_object(array_buffer)
+@@ -1032,7 +1034,7 @@ pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> Value {
+             // 5. While index is less than len:
+             while index < len {
+                 // 1. Let entry be the result of converting a key to a value with value[index].
+-                let entry = convert_a_key_to_a_value(cx, &data[index]);
++                let entry = convert_a_key_to_a_value(cx, &data[index])?;
+ 
+                 // 2. Let status be CreateDataProperty(array, index, entry).
+                 let status = array
+@@ -1050,7 +1052,7 @@ pub(crate) fn convert_a_key_to_a_value(cx: &CallContext, key: &Key) -> Value {
+             Value::from_object(array)
+         }
+         KeyType::Invalid => unreachable!("an invalid key is not converted to a value"),
+-    }
++    })
+ }
+ 
+ // https://tc39.es/ecma262/#prod-IdentifierName
+@@ -1780,7 +1782,8 @@ pub(crate) fn inject_a_key_into_a_value_using_a_key_path(
+     assert!(value.is_object() || value.is_array(vm).must());
+ 
+     // 6. Let keyValue be the result of converting a key to a value with key.
+-    let key_value = convert_a_key_to_a_value(cx, key);
++    // NB: Only generated keys are injected, and they are numbers, which need no storage in the cage.
++    let key_value = convert_a_key_to_a_value(cx, key).must();
+ 
+     // 7. Let status be CreateDataProperty(value, last, keyValue).
+     let status = value
+@@ -2536,13 +2539,13 @@ pub(crate) fn retrieve_a_key_from_an_object_store(
+     cx: &CallContext,
+     store: ObjectStoreRef,
+     range: &IDBKeyRange,
+-) -> Value {
++) -> ThrowCompletionOr<Value> {
+     // 1. Let record be the first record in store’s list of records whose key is in range, if any.
+     let record = store.first_in_range(range);
+ 
+     // 2. If record was not found, return undefined.
+     let Some(record) = record else {
+-        return Value::UNDEFINED;
++        return Ok(Value::UNDEFINED);
+     };
+ 
+     // 3. Return the result of converting a key to a value with record’s key.
+@@ -2594,7 +2597,7 @@ pub(crate) fn retrieve_multiple_items_from_an_object_store(
+         match kind {
+             RecordKind::Key => {
+                 // 1. Let key be the result of converting a key to a value with record’s key.
+-                let key = convert_a_key_to_a_value(cx, &record.key);
++                let key = convert_a_key_to_a_value(cx, &record.key)?;
+ 
+                 // 2. Append key to list.
+                 list.create_data_property_or_throw(vm, &property_key, key).must();
+@@ -2655,13 +2658,17 @@ pub(crate) fn retrieve_a_referenced_value_from_an_index(
+ }
+ 
+ // https://w3c.github.io/IndexedDB/#retrieve-a-value-from-an-index
+-pub(crate) fn retrieve_a_value_from_an_index(cx: &CallContext, index: IndexRef, range: &IDBKeyRange) -> Value {
++pub(crate) fn retrieve_a_value_from_an_index(
++    cx: &CallContext,
++    index: IndexRef,
++    range: &IDBKeyRange,
++) -> ThrowCompletionOr<Value> {
+     // 1. Let record be the first record in index’s list of records whose key is in range, if any.
+     let record = index.first_in_range(range);
+ 
+     // 2. If record was not found, return undefined.
+     let Some(record) = record else {
+-        return Value::UNDEFINED;
++        return Ok(Value::UNDEFINED);
+     };
+ 
+     // 3. Return the result of converting a key to a value with record’s value.
+@@ -2857,7 +2864,7 @@ pub(crate) fn retrieve_multiple_items_from_an_index(
+             // "key"
+             RecordKind::Key => {
+                 // 1. Let key be the result of converting a key to a value with record’s value.
+-                let key = convert_a_key_to_a_value(target_cx, &record.value);
++                let key = convert_a_key_to_a_value(target_cx, &record.value)?;
+ 
+                 // 2. Append key to list.
+                 list.create_data_property_or_throw(vm, &property_key, key).must();
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_audio/audio_worklet_node.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_audio/audio_worklet_node.rs
+@@ -16,8 +16,8 @@ use std::sync::Arc;
+ use ak::Utf16String;
+ use libjs_rust::api::{
+     Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, FunctionObject, GcWeak, MarkedVec, Object,
+-    PropertyKey, RawNativeFunctionResult, TypedArrayBase, TypedArrayKind, Value, Vm, call, construct,
+-    create_typed_array,
++    PropertyKey, RawNativeFunctionResult, ThrowCompletionOr, TypedArrayBase, TypedArrayKind, Value, Vm, call,
++    construct, create_typed_array,
+ };
+ use libjs_rust::api::{Gc, Realm, Trace};
+ use libweb_rust::web_audio::rendering::audio_worklet_pipe::{
+@@ -608,41 +608,50 @@ impl AudioWorkletNode {
+ 
+                         // The processor may detach channel arrays, so they cannot be reused without checking their buffers.
+                         // FIXME: Reuse arrays that remain attached.
+-                        let build_channel_array =
+-                            |channel_count: usize, fill_channel: &dyn Fn(usize, &TypedArrayBase)| {
+-                                let channels = Array::create(vm, realm, channel_count as u64, None)
+-                                    .expect("a channel array is created");
+-                                for channel in 0..channel_count {
+-                                    let float32_array = create_typed_array(
++                        // NB: The Float32Arrays' bytes are in the primitive storage cage, which the whole process
++                        //     shares and a page can fill. Then the RangeError is the completion of this quantum, as if
++                        //     process() threw it.
++                        let build_channel_array = |channel_count: usize,
++                                                   fill_channel: &dyn Fn(usize, &TypedArrayBase)|
++                         -> ThrowCompletionOr<_> {
++                            let channels = Array::create(vm, realm, channel_count as u64, None)
++                                .expect("a channel array is created");
++                            for channel in 0..channel_count {
++                                let float32_array = create_typed_array(
++                                    vm,
++                                    realm,
++                                    TypedArrayKind::Float32Array,
++                                    config.quantum_size,
++                                )?;
++                                fill_channel(channel, &float32_array);
++                                channels
++                                    .create_data_property(
+                                         vm,
+-                                        realm,
+-                                        TypedArrayKind::Float32Array,
+-                                        config.quantum_size,
++                                        &PropertyKey::from(channel as u32),
++                                        Value::from_object(float32_array),
++                                        None,
++                                        None,
+                                     )
+-                                    .expect("a channel's Float32Array is created");
+-                                    fill_channel(channel, &float32_array);
+-                                    channels
+-                                        .create_data_property(
+-                                            vm,
+-                                            &PropertyKey::from(channel as u32),
+-                                            Value::from_object(float32_array),
+-                                            None,
+-                                            None,
+-                                        )
+-                                        .expect("a new array accepts a property");
+-                                }
+-                                channels
+-                            };
++                                    .expect("a new array accepts a property");
++                            }
++                            Ok(channels)
++                        };
+ 
+                         let inputs = Array::create(vm, realm, config.input_count as u64, None)
+                             .expect("the inputs array is created");
+                         for input in 0..config.input_count {
+-                            let channels = build_channel_array(
++                            let channels = match build_channel_array(
+                                 input_slot.actual_channel_count(input) as usize,
+                                 &|channel, float32_array| {
+                                     overwrite_float32_array(float32_array, input_slot.input_channel(input, channel));
+                                 },
+-                            );
++                            ) {
++                                Ok(channels) => channels,
++                                Err(error) => {
++                                    pump_error = Some(error.value());
++                                    return;
++                                }
++                            };
+                             inputs
+                                 .create_data_property(
+                                     vm,
+@@ -664,7 +673,13 @@ impl AudioWorkletNode {
+                             .expect("the outputs array is created");
+                         let output_channel_arrays = MarkedVec::with_capacity(vm, config.output_count);
+                         for output in 0..config.output_count {
+-                            let channels = build_channel_array(output_channel_count(output), &|_, _| {});
++                            let channels = match build_channel_array(output_channel_count(output), &|_, _| {}) {
++                                Ok(channels) => channels,
++                                Err(error) => {
++                                    pump_error = Some(error.value());
++                                    return;
++                                }
++                            };
+                             output_channel_arrays.push(channels);
+                             outputs
+                                 .create_data_property(
+@@ -681,8 +696,13 @@ impl AudioWorkletNode {
+                         for param_index in 0..config.param_count {
+                             let block = input_slot.param_block(param_index);
+                             let float32_array =
+-                                create_typed_array(vm, realm, TypedArrayKind::Float32Array, block.len())
+-                                    .expect("a parameter's Float32Array is created");
++                                match create_typed_array(vm, realm, TypedArrayKind::Float32Array, block.len()) {
++                                    Ok(float32_array) => float32_array,
++                                    Err(error) => {
++                                        pump_error = Some(error.value());
++                                        return;
++                                    }
++                                };
+                             overwrite_float32_array(&float32_array, block);
+                             parameters
+                                 .create_data_property(
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_audio/script_processor_node.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_audio/script_processor_node.rs
+@@ -168,13 +168,18 @@ impl ScriptProcessorNode {
+             return;
+         }
+         let sample_rate = self.node.context_value().sample_rate_value();
+-        let input_buffer = AudioBuffer::create(
++        // NB: The channels of the buffers are in the primitive storage cage, which the whole process shares and a page
++        //     can fill. With no room for them, the block goes back unprocessed, as for a document that is not fully
++        //     active: the event has no way to report it.
++        let Ok(input_buffer) = AudioBuffer::create(
+             vm,
+             config.input_channel_count as u32,
+             config.buffer_size as u32,
+             sample_rate,
+-        )
+-        .expect("input buffer allocation succeeds");
++        ) else {
++            unsafe { pipe.hand_block_back_to_rendering_thread(block, false) };
++            return;
++        };
+         for channel in 0..config.input_channel_count {
+             let (destination, size) = input_buffer
+                 .channel_data(channel as u32)
+@@ -183,13 +188,15 @@ impl ScriptProcessorNode {
+             assert!(length * size_of::<f32>() <= size);
+             unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), destination, length * size_of::<f32>()) };
+         }
+-        let output_buffer = AudioBuffer::create(
++        let Ok(output_buffer) = AudioBuffer::create(
+             vm,
+             config.output_channel_count as u32,
+             config.buffer_size as u32,
+             sample_rate,
+-        )
+-        .expect("output buffer allocation succeeds");
++        ) else {
++            unsafe { pipe.hand_block_back_to_rendering_thread(block, false) };
++            return;
++        };
+         let playback_time =
+             (start_frame + (config.block_count * config.buffer_size) as u64) as f64 / f64::from(sample_rate);
+         let realm = self.node.context_value().realm();

@@ -59,6 +59,20 @@ keep a pinch's focus still by scrolling the top-level viewport, with no
 wheel event for the page's listeners or a nested scroller to take.
 Reasoning in `docs/decisions.md` (L3).
 
+0030 to 0031 and rust 0030 to 0032 stop a page that fills the 8 GiB cage
+from ending the app. Ladybird 0030 holds the top 256 MiB of the cage back
+for the engine's own storage on visionOS, so a page's ArrayBuffers and
+Wasm memories stop at a ceiling below it; rust 0030 takes interpreter
+feedback from that reserve and runs an executable without feedback when
+even that is full. Rust 0031 and ladybird 0031 make an ArrayBuffer made
+from bytes (fetch, Blob, XHR, FileReader, WebSocket, Web Crypto,
+`Uint8Array.fromBase64`) throw a RangeError instead of abort, fail a
+WebSocket connection whose message cannot be made, and give a document
+whose body cannot be read an error message and its load event; rust
+0032 does the same for Web Audio and IndexedDB binary keys (a request
+fails with an UnknownError). Reasoning, and what each API reports, in
+`docs/decisions.md`.
+
 0052 bounds what a page prints to the log on visionOS: newlines escaped,
 1000 bytes a message, 20 console or exception lines a second for all
 pages together. Reasoning in `docs/decisions.md` (L3).
