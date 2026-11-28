@@ -35,3 +35,8 @@ simulator never tested: resources inside the `.app`, the standard paths in
 the container's `Library/` and `tmp/`, and unlinked temporary files in place
 of POSIX shared memory, which the device sandbox denies. Reasoning in
 `docs/decisions.md`.
+
+0011, 0012 and rust 0009 fit Ladybird's address space reservations into the
+64 GiB a visionOS app can have: the GC heap region reserved alone at an
+aligned address, the primitive storage cage at 8 GiB, and zone and column
+limits at 512 MiB.
