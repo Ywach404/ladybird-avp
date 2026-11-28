@@ -29,7 +29,7 @@ set(service_sandboxes
     "${services_dir}/ImageDecoder/SandboxUnimplemented.cpp"
 )
 
-add_executable(ladybird-avp-render main.cpp probe.cpp ${service_mains} ${service_sandboxes})
+add_executable(ladybird-avp-render main.cpp probe.cpp ServiceThreads.cpp ${service_mains} ${service_sandboxes})
 
 # The Hub is not one of the threads: the launcher's own main thread is the Hub, as it is in upstream's headless mode.
 set(template_executables WebContent Compositor RequestServer ImageDecoder Hub)
@@ -52,14 +52,55 @@ target_link_libraries(ladybird-avp-render PRIVATE hubservice hubipc LibWebView L
 # their own executables are compiled without it for.
 target_compile_options(ladybird-avp-render PRIVATE -Wno-exit-time-destructors)
 
-# The same launcher as an app's executable, for the headset (scripts/render-smoke-xros.sh puts it in a bundle). An app
-# is launched, not run with a command line, so app_main.cpp maps a launch onto the launcher's arguments and paths the
-# app can use, then calls the launcher's main(), renamed for this target (render_main_for_app.cpp). Every other setting
-# is copied from the launcher target, so the two cannot drift.
-add_executable(ladybird-avp-render-app app_main.cpp render_main_for_app.cpp probe.cpp ${service_mains} ${service_sandboxes})
+# The visionOS app: the browser when launched from the Home View, and the render smoke test when launched with a page to
+# render (scripts/render-smoke-xros.sh). An app is launched, not run with a command line, so app_main.cpp maps a launch
+# onto one mode or the other, and calls the launcher's main() renamed for this target (render_main_for_app.cpp) for a
+# render. Every setting of the launcher target is copied, so the two cannot drift.
+add_executable(ladybird-avp-app app_main.cpp render_main_for_app.cpp probe.cpp ServiceThreads.cpp ui/LadybirdEngine.mm ${service_mains} ${service_sandboxes})
 foreach (property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
     get_target_property(values ladybird-avp-render ${property})
     if (values)
-        set_property(TARGET ladybird-avp-render-app PROPERTY ${property} ${values})
+        set_property(TARGET ladybird-avp-app PROPERTY ${property} ${values})
     endif()
 endforeach()
+set_source_files_properties(ui/LadybirdEngine.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+# The SwiftUI shell, compiled by swiftc into a static library that the app links. CMake's own Swift support is not
+# enabled for the whole Ladybird tree just for these files; the library is a plain input of the link instead. Swift
+# reaches the engine through the one Objective-C header, imported as a bridging header.
+set(ui_swift_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/App.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/Browser.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/BrowserWindow.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageView.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/UIScript.swift"
+)
+if (CMAKE_OSX_SYSROOT MATCHES "XRSimulator")
+    set(ui_swift_target "arm64-apple-xros${CMAKE_OSX_DEPLOYMENT_TARGET}-simulator")
+    set(ui_swift_platform xrsimulator)
+else()
+    set(ui_swift_target "arm64-apple-xros${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    set(ui_swift_platform xros)
+endif()
+execute_process(COMMAND xcrun --find swiftc OUTPUT_VARIABLE ui_swiftc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+get_filename_component(ui_swift_toolchain_lib "${ui_swiftc}/../../lib/swift/${ui_swift_platform}" ABSOLUTE)
+set(ui_swift_library "${CMAKE_CURRENT_BINARY_DIR}/libLadybirdUI.a")
+add_custom_command(
+    OUTPUT "${ui_swift_library}"
+    COMMAND "${ui_swiftc}" -target "${ui_swift_target}" -sdk "${CMAKE_OSX_SYSROOT}" -swift-version 5 -O
+        -parse-as-library -module-name LadybirdUI
+        -import-objc-header "${CMAKE_CURRENT_SOURCE_DIR}/ui/LadybirdEngine.h"
+        -module-cache-path "${CMAKE_CURRENT_BINARY_DIR}/swift-module-cache"
+        -emit-library -static -o "${ui_swift_library}" ${ui_swift_sources}
+    DEPENDS ${ui_swift_sources} "${CMAKE_CURRENT_SOURCE_DIR}/ui/LadybirdEngine.h"
+    COMMENT "Compiling the SwiftUI shell"
+    VERBATIM
+)
+add_custom_target(ladybird-avp-ui-swift DEPENDS "${ui_swift_library}")
+add_dependencies(ladybird-avp-app ladybird-avp-ui-swift)
+target_link_libraries(ladybird-avp-app PRIVATE "${ui_swift_library}")
+# The Swift objects ask for their runtime libraries by name (autolinking); these are where the SDK keeps them.
+target_link_options(ladybird-avp-app PRIVATE
+    "-L${CMAKE_OSX_SYSROOT}/usr/lib/swift" "-L${ui_swift_toolchain_lib}"
+    "SHELL:-framework UIKit" "SHELL:-framework SwiftUI" "SHELL:-framework QuartzCore" "SHELL:-framework ImageIO"
+    "SHELL:-framework CoreGraphics" "SHELL:-framework Foundation")

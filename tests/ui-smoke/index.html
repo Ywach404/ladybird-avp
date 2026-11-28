@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ui smoke</title>
+<!--
+  The browser's scripted check (scripts/browser-xrsimulator.sh, scripts/browser-xros.sh). Every element sits at a
+  fixed place in the top left, so that the script can click it by its position in points:
+
+    input       x 20..420,  y 20..60
+    button      x 440..600, y 20..60   (alert)
+    confirm     x 620..780, y 20..60
+    select      x 20..420,  y 80..120
+    _blank link x 440..780, y 80..120
+    worker      x 20..420,  y 140..180
+    video       x 440..780, y 140..180
+    form        x 20..420,  y 200..240 (submits to #submitted)
+
+  The status line (#status, y 260) and the title record what happened, and the page is 4000 px tall so a scroll shows.
+-->
+<style>
+  body { margin: 0; font: 18px Helvetica, sans-serif; height: 4000px; background: linear-gradient(#fff, #9cf); }
+  .at { position: absolute; box-sizing: border-box; height: 40px; }
+  #status { position: absolute; left: 20px; top: 260px; font-size: 20px; }
+  #far { position: absolute; left: 20px; top: 1500px; font-size: 40px; color: #a00; }
+</style>
+</head>
+<body>
+<input id="field" class="at" style="left:20px;top:20px;width:400px" placeholder="type here">
+<button class="at" style="left:440px;top:20px;width:160px" onclick="alert('hello from the page'); note('alert answered')">alert</button>
+<button class="at" style="left:620px;top:20px;width:160px" onclick="note('confirm=' + confirm('sure?'))">confirm</button>
+<select id="choice" class="at" style="left:20px;top:80px;width:400px" onchange="note('select=' + this.value)">
+  <option value="one">one</option>
+  <option value="two">two</option>
+  <optgroup label="more"><option value="three">three</option></optgroup>
+</select>
+<a class="at" style="left:440px;top:80px;width:340px;display:block" href="#blank-opened" target="_blank">target=_blank link</a>
+<button class="at" style="left:20px;top:140px;width:400px" onclick="startWorker()">start a worker</button>
+<button class="at" style="left:440px;top:140px;width:340px" onclick="playVideo()">play a video</button>
+<form class="at" style="left:20px;top:200px;width:400px" action="#submitted" onsubmit="note('form submitted: ' + document.getElementById('field').value)">
+  <input name="q" style="width:300px;height:36px" placeholder="submit me">
+</form>
+<div id="status">status: loaded</div>
+<div id="far">scrolled into view</div>
+<script>
+  function note(text) {
+    document.getElementById('status').textContent = 'status: ' + text;
+    document.title = 'ui smoke: ' + text;
+  }
+  document.getElementById('field').addEventListener('input', e => note('typed ' + e.target.value));
+  document.getElementById('field').addEventListener('keydown', e => { if (e.key === 'Enter') note('enter in ' + e.target.value); });
+  window.addEventListener('scroll', () => note('scrollY=' + Math.round(window.scrollY)));
+  window.addEventListener('hashchange', () => note('hash ' + location.hash));
+  function startWorker() {
+    try {
+      const source = 'onmessage = e => postMessage(e.data * 2)';
+      const worker = new Worker(URL.createObjectURL(new Blob([source])));
+      worker.onmessage = e => note('worker answered ' + e.data);
+      worker.onerror = e => note('worker error');
+      worker.postMessage(21);
+      note('worker started');
+    } catch (e) {
+      note('worker threw ' + e);
+    }
+  }
+  function playVideo() {
+    const video = document.createElement('video');
+    video.src = 'data:video/mp4;base64,AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQ==';
+    video.onerror = () => note('video error');
+    document.body.appendChild(video);
+    video.play().then(() => note('video playing'), e => note('video refused ' + e.name));
+  }
+</script>
+</body>
+</html>
