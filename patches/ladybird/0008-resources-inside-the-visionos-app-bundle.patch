@@ -1,0 +1,16 @@
+--- a/Libraries/LibWebCommon/WebView/Utilities.cpp
++++ b/Libraries/LibWebCommon/WebView/Utilities.cpp
+@@ -77,6 +77,13 @@
+         auto app_dir = MUST(application_directory());
+ #ifdef AK_OS_MACOS
+         return LexicalPath(app_dir).parent().append("Resources"sv).string();
++#elif defined(AK_OS_VISIONOS)
++        // A visionOS app is a flat bundle with its executable at the top, and nothing outside the bundle is installed
++        // with it, so an app keeps its resources inside itself. An executable outside a bundle (the simulator smoke
++        // test runs one from bin/) finds them in its prefix, as on other platforms.
++        if (app_dir.ends_with(".app"sv))
++            return LexicalPath(app_dir).append("share/Lagom"sv).string();
++        return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();
+ #else
+         return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();
+ #endif

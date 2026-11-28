@@ -1,0 +1,52 @@
+--- a/Libraries/LibCore/StandardPaths.cpp
++++ b/Libraries/LibCore/StandardPaths.cpp
+@@ -217,7 +217,8 @@
+     StringBuilder builder;
+     builder.append(home_directory());
+ 
+-#    if defined(AK_OS_MACOS)
++    // A visionOS app may only write inside its own container, whose Library holds the same folders as a Mac's.
++#    if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     builder.append("/Library/Caches"sv);
+ #    else
+     builder.append("/.cache"sv);
+@@ -241,7 +242,7 @@
+         return LexicalPath::canonicalized_path(*config_directory);
+ 
+     builder.append(home_directory());
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     builder.append("/Library/Preferences"sv);
+ #elif defined(AK_OS_HAIKU)
+     builder.append("/config/settings"sv);
+@@ -263,7 +264,7 @@
+     builder.append(home_directory());
+ #if defined(AK_OS_SERENITY)
+     builder.append("/.data"sv);
+-#elif defined(AK_OS_MACOS)
++#elif defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     builder.append("/Library/Application Support"sv);
+ #elif defined(AK_OS_HAIKU)
+     builder.append("/config/non-packaged/data"sv);
+@@ -297,7 +298,8 @@
+ 
+     StringBuilder builder;
+ 
+-#if defined(AK_OS_MACOS)
++    // On visionOS, as for the folders above: /tmp is outside the app's container and cannot be written.
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     builder.append(home_directory());
+     builder.append("/Library/Application Support"sv);
+ #elif defined(AK_OS_HAIKU)
+@@ -329,6 +331,11 @@
+ {
+ #if defined(AK_OS_WINDOWS)
+     return getenv("TEMP");
++#elif defined(AK_OS_VISIONOS)
++    // /tmp is outside the app's container; the system points TMPDIR at the container's own tmp folder.
++    if (auto temp_directory = get_environment_if_not_empty("TMPDIR"sv); temp_directory.has_value())
++        return LexicalPath::canonicalized_path(*temp_directory);
++    return "/tmp";
+ #else
+     return "/tmp";
+ #endif

@@ -1,0 +1,38 @@
+--- a/Libraries/LibIPC/Rust/src/shared_memory.rs
++++ b/Libraries/LibIPC/Rust/src/shared_memory.rs
+@@ -143,8 +143,34 @@
+     }
+ }
+ 
+-#[cfg(not(target_os = "linux"))]
++#[cfg(target_os = "visionos")]
+ pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
++    use std::os::fd::AsRawFd;
++    use std::os::unix::ffi::OsStrExt;
++
++    // NB: An app on the device may not use POSIX shared memory: shm_open() fails with EPERM in the app sandbox. A file in
++    //     the app's own temporary folder, unlinked at once, gives the same thing: a descriptor that maps shared, that
++    //     only its holders can reach, and whose storage goes when the last one closes it.
++    let mut template = std::env::temp_dir().join("anon-XXXXXXXX").as_os_str().as_bytes().to_vec();
++    template.push(0);
++    // NB: mkstemp() rewrites the NUL-terminated template in place and returns a new descriptor.
++    let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // NB: The descriptor is new, and nothing else owns it.
++    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++    // NB: unlink() reads the NUL-terminated path mkstemp() wrote. fcntl() only changes the descriptor's flags.
++    if unsafe { libc::unlink(template.as_ptr().cast()) } != 0
++        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0
++    {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(fd)
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "visionos")))]
++pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+     use std::hash::{BuildHasher, RandomState};
+     use std::os::fd::AsRawFd;
+ 

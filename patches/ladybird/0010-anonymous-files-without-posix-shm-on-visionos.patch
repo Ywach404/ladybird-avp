@@ -1,0 +1,77 @@
+--- a/Libraries/LibCore/System.cpp
++++ b/Libraries/LibCore/System.cpp
+@@ -253,7 +253,25 @@
+     if (::munmap(address, size) < 0)
+         return Error::from_syscall("munmap"sv, errno);
+     return {};
++}
++
++#if defined(AK_OS_VISIONOS)
++static int anon_create_unlinked_temporary_file()
++{
++    auto const* temporary_directory = getenv("TMPDIR");
++    auto path = ByteString::formatted("{}/anon-XXXXXXXX", temporary_directory && *temporary_directory ? temporary_directory : "/tmp");
++    Vector<char> buffer;
++    buffer.append(path.characters(), path.length() + 1);
++    int fd = ::mkstemp(buffer.data());
++    if (fd >= 0 && ::unlink(buffer.data()) == -1) {
++        auto saved_errno = errno;
++        ::close(fd);
++        errno = saved_errno;
++        return -1;
++    }
++    return fd;
+ }
++#endif
+ 
+ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int options, [[maybe_unused]] AllowSealing allow_sealing)
+ {
+@@ -265,6 +283,18 @@
+         linux_options |= MFD_ALLOW_SEALING;
+ #    endif
+     fd = memfd_create("", linux_options);
++#elif defined(AK_OS_VISIONOS)
++    // An app on the device may not use POSIX shared memory: shm_open() fails with EPERM in the app sandbox. A file in
++    // the app's own temporary folder, unlinked at once, gives the same thing: a descriptor that maps shared, that only
++    // its holders can reach, and whose storage goes when the last one closes it.
++    fd = anon_create_unlinked_temporary_file();
++    if (fd >= 0 && (options & O_CLOEXEC)) {
++        if (::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
++            auto saved_errno = errno;
++            TRY(close(fd));
++            return Error::from_errno(saved_errno);
++        }
++    }
+ #elif defined(SHM_ANON)
+     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | options, 0600);
+ #elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
+--- a/Libraries/LibWebView/FontService.cpp
++++ b/Libraries/LibWebView/FontService.cpp
+@@ -193,6 +193,27 @@
+     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
+     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
+     return IPC::File::clone_fd(buffer.fd());
++#elif defined(AK_OS_VISIONOS)
++    // As below, a descriptor opened read-only over data nobody else can change, but from a file in the app's
++    // temporary folder: POSIX shared memory is denied to apps on the device (shm_open() fails with EPERM). The file is
++    // unlinked as soon as both descriptors are open.
++    auto const* temporary_directory = getenv("TMPDIR");
++    auto path = ByteString::formatted("{}/font-XXXXXXXX", temporary_directory && *temporary_directory ? temporary_directory : "/tmp");
++    Vector<char> path_buffer;
++    path_buffer.append(path.characters(), path.length() + 1);
++    auto writable_fd = ::mkstemp(path_buffer.data());
++    if (writable_fd < 0)
++        return Error::from_syscall("mkstemp"sv, errno);
++    ScopeGuard unlink_and_close_writable_fd = [&] {
++        ::unlink(path_buffer.data());
++        close(writable_fd);
++    };
++    while (!bytes.is_empty())
++        bytes = bytes.slice(TRY(Core::System::write(writable_fd, bytes)));
++    auto read_only_fd = ::open(path_buffer.data(), O_RDONLY | O_CLOEXEC);
++    if (read_only_fd < 0)
++        return Error::from_syscall("open"sv, errno);
++    return IPC::File::adopt_fd(read_only_fd);
+ #else
+     // Without file seals, hand out a descriptor that was opened read-only, so that a helper cannot map the data writable
+     // and change it for every other process that uses it. Fill the object through a descriptor that nobody else sees.
