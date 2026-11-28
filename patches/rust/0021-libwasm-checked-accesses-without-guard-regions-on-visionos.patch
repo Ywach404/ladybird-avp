@@ -7,10 +7,12 @@ in the primitive storage cage, which is 8 GiB on visionOS (ladybird
 0012), so not one fits and instantiation fails with a LinkError.
 
 The cage is shared by the whole process, and the JavaScript engine
-needs it too: the feedback of every function it compiles is allocated
-there, and a failure to allocate it panics. A memory with no maximum
-reserves 1 GiB, so without a cap on all memories together eight of them
-filled the cage and the next compile anywhere ended the app.
+allocates from it too: the bytes of every ArrayBuffer, and the feedback
+of functions in builds with the JIT. A memory with no maximum reserves
+1 GiB, so without a cap on all memories together eight of them filled
+the cage, and the next ArrayBuffer any API made from bytes ended the app
+(ladybird 0030 and 0031 and rust 0030 to 0032 later made that an
+error); the cap keeps half of the cage for everything else.
 
 The Wasm JIT's compiled accesses rely on the guard region, so a
 visionOS build that would run compiled code fails to compile.
@@ -33,9 +35,9 @@ visionOS build that would run compiled code fails to compile.
 +
 +/// The most bytes all memories of the process reserve together on visionOS: 4 GiB, half the cage. Every service runs
 +/// in one process there, so the cage is shared by every page, and the JavaScript engine allocates from it too (array
-+/// buffers, and the feedback of every function it compiles, which it cannot do without). A memory with no maximum
-+/// reserves a whole 1 GiB, so without a cap a few lines of script fill the cage and the next compile anywhere in the
-+/// app fails. Past this, a memory is not made, which a page sees as a RangeError or a LinkError, as for any failed
++/// buffers, and in builds with the JIT the feedback of the functions it runs). A memory with no maximum reserves a
++/// whole 1 GiB, so without a cap a few lines of script fill the cage and leave nothing for any other page's buffers.
++/// Past this, a memory is not made, which a page sees as a RangeError or a LinkError, as for any failed
 +/// reservation.
 +#[cfg(target_os = "visionos")]
 +const VISIONOS_MAX_TOTAL_RESERVED_BYTES: u64 = 4 << 30;
