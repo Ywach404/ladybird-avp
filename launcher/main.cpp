@@ -7,7 +7,7 @@
  * The main thread plays the Hub, the way upstream's headless mode runs the Hub with no UI.
  *
  * Usage: ladybird-avp-render <url> <png-path> [--width N] [--height N] [--settle-ms N] [--timeout-s N] [--probe]
- *     --probe logs the primitive storage cage and font fallback facts first (launcher/probe.cpp).
+ *     --probe logs the primitive storage cage and font fallback facts once the page has loaded (launcher/probe.cpp).
  */
 
 #include "ServiceThreads.h"
@@ -101,9 +101,6 @@ ErrorOr<int> run(int argc, char** argv)
     if (!url.has_value())
         return Error::from_string_literal("Not a URL");
 
-    if (options.probe)
-        run_launcher_probe();
-
     // Every launch LibWebView makes from here on comes to this process's threads.
     LadybirdAVP::install_in_process_service_launcher();
 
@@ -175,6 +172,10 @@ ErrorOr<int> run(int argc, char** argv)
             return;
         load_finished_ms = launch_clock().elapsed_milliseconds();
         warnln("[launcher] {:>6} ms  load finished: {}", load_finished_ms, finished_url);
+        // After the load, so that the WebContent thread has made its GC heap region and the cage in the order the
+        // app makes them. Probing first would reserve the cage ahead of the heap, a layout the app never has.
+        if (options.probe)
+            run_launcher_probe();
         settle_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(options.settle_ms), [&] { take_screenshot(); });
         settle_timer->start();
     };
