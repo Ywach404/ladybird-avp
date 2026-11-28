@@ -1,0 +1,58 @@
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -87,12 +87,23 @@
+ #    define AK_OS_LINUX
+ #endif
+ 
+-#if defined(__APPLE__) && defined(__MACH__) && !defined(__IOS__)
++// visionOS is told apart by TARGET_OS_VISION, which Apple's clang predefines and TargetConditionals.h defines for
++// older compilers. It is an iOS-family OS, so it also gets AK_OS_IOS: no AppKit, UIKit-era APIs, and the Darwin
++// kernel that the existing AK_OS_IOS paths already expect.
++#if defined(__APPLE__) && defined(__MACH__)
++#    include <TargetConditionals.h>
++#endif
++
++#if defined(__APPLE__) && defined(__MACH__) && defined(TARGET_OS_VISION) && TARGET_OS_VISION
++#    define AK_OS_VISIONOS
++#endif
++
++#if defined(__APPLE__) && defined(__MACH__) && !defined(__IOS__) && !defined(AK_OS_VISIONOS)
+ #    define AK_OS_MACOS
+ #    define AK_OS_BSD_GENERIC
+ #endif
+ 
+-#if defined(__IOS__)
++#if defined(__IOS__) || defined(AK_OS_VISIONOS)
+ #    define AK_OS_IOS
+ #    define AK_OS_BSD_GENERIC
+ #endif
+--- a/Libraries/LibWebCommon/Loader/UserAgent.h
++++ b/Libraries/LibWebCommon/Loader/UserAgent.h
+@@ -40,6 +40,8 @@
+ #    define OS_STRING "Linux"
+ #elif defined(AK_OS_MACOS)
+ #    define OS_STRING "macOS"
++#elif defined(AK_OS_VISIONOS)
++#    define OS_STRING "visionOS"
+ #elif defined(AK_OS_IOS)
+ #    define OS_STRING "iOS"
+ #elif defined(AK_OS_WINDOWS)
+@@ -73,7 +75,8 @@
+ //     the frozen tokens sent by major browsers. Reporting the actual OS and CPU here gets us
+ //     served degraded or broken content (e.g. the Instagram login page), so the platform token is
+ //     frozen per OS and decoupled from the real platform.
+-#if defined(AK_OS_MACOS)
++// visionOS reports the Mac token, as Safari on visionOS does, so sites serve their desktop layout.
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ #    define UA_PLATFORM_STRING "Macintosh; Intel Mac OS X 10_15_7"
+ #elif defined(AK_OS_IOS)
+ #    define UA_PLATFORM_STRING "iPhone; CPU iPhone OS 27_2 like Mac OS X"
+@@ -91,7 +94,7 @@
+ // "MacIntel", "Win32", "Linux x86_64", "Linux armv81"."
+ // Browsers on macOS report MacIntel whatever the CPU is, and browsers on Windows report Win32; elsewhere, the platform
+ // is what uname() reports as the system name and the machine, spelled the way the kernel spells them.
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ #    define NAVIGATOR_PLATFORM_STRING "MacIntel"
+ #elif defined(AK_OS_IOS)
+ #    define NAVIGATOR_PLATFORM_STRING "iPhone"

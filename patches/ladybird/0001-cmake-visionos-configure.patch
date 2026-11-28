@@ -1,0 +1,82 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -25,7 +25,12 @@
+     HOMEPAGE_URL "https://ladybird.org"
+ )
+ 
+-if (ANDROID OR IOS)
++# CMake sets IOS for iOS only and has no variable of its own for visionOS.
++if (CMAKE_SYSTEM_NAME STREQUAL "visionOS")
++    set(VISIONOS TRUE)
++endif()
++
++if (ANDROID OR IOS OR VISIONOS)
+     set(BUILD_SHARED_LIBS OFF)
+ endif()
+ 
+@@ -121,7 +126,7 @@
+ endif()
+ 
+ # No utilities or tests in these configs
+-if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS))
++if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS OR VISIONOS))
+     add_subdirectory(Utilities)
+ 
+     include(CTest)
+@@ -132,10 +137,16 @@
+ 
+ if (ENABLE_GUI_TARGETS)
+     add_subdirectory(Services)
+-    add_subdirectory(UI)
++    # The visionOS app is its own SwiftUI shell, outside this tree; the Qt UI is not built.
++    if (NOT VISIONOS)
++        add_subdirectory(UI)
++    endif()
+ 
+     include(check_skia_confinement)
+-    set(processes_without_skia ${ladybird_helper_processes} ladybird WebDriver)
++    set(processes_without_skia ${ladybird_helper_processes} WebDriver)
++    if (TARGET ladybird)
++        list(APPEND processes_without_skia ladybird)
++    endif()
+     list(REMOVE_ITEM processes_without_skia Compositor)
+     ladybird_check_skia_confinement(${processes_without_skia})
+ endif()
+--- a/Meta/CMake/check_for_dependencies.cmake
++++ b/Meta/CMake/check_for_dependencies.cmake
+@@ -2,7 +2,8 @@
+ 
+ find_package(PkgConfig REQUIRED)
+ 
+-if (NOT WIN32 AND NOT ANDROID)
++# Only the js REPL links libedit, and visionOS builds no utilities.
++if (NOT WIN32 AND NOT ANDROID AND NOT VISIONOS)
+     pkg_check_modules(LIBEDIT REQUIRED IMPORTED_TARGET libedit)
+ endif()
+ 
+@@ -184,7 +185,7 @@
+     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
+ endif()
+ 
+-if (ENABLE_GUI_TARGETS AND NOT ANDROID)
++if (ENABLE_GUI_TARGETS AND NOT ANDROID AND NOT VISIONOS)
+     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+     if (NOT APPLE)
+         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
+--- a/Meta/CMake/audio.cmake
++++ b/Meta/CMake/audio.cmake
+@@ -1,9 +1,13 @@
+ include_guard()
+ 
+ # Audio backend -- how we output audio to the speakers.
+-if (APPLE AND NOT IOS)
++if (APPLE AND NOT IOS AND NOT VISIONOS)
+     set(LADYBIRD_AUDIO_BACKEND "AUDIO_UNIT")
+     return()
++elseif (VISIONOS)
++    # The AUDIO_UNIT backend drives the macOS HAL (AudioObject, HALOutput), which visionOS does not have.
++    message(STATUS "No audio backend for visionOS yet")
++    return()
+ elseif (NOT WIN32)
+     pkg_check_modules(PULSEAUDIO IMPORTED_TARGET libpulse)
+ 

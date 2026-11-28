@@ -13,3 +13,8 @@ patch to that copy, so the patches also apply to `build/vcpkg` with
 `rust/`: patches to upstream's Rust crates and `Meta/CMake/rust_crate.cmake`,
 applied by `scripts/build-rust-xrsimulator.sh` to a copy in `build/rust-src`.
 Findings and reasoning in `rust/NOTES.md`.
+
+`ladybird/`: patches to Ladybird's own CMake and C++ for a visionOS
+simulator build of its libraries, applied after `rust/` by
+`scripts/build-ladybird-xrsimulator.sh` to a copy in `build/ladybird-src`.
+Reasoning in `docs/decisions.md`.

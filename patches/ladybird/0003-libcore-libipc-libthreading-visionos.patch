@@ -1,0 +1,149 @@
+--- a/Libraries/LibCore/CMakeLists.txt
++++ b/Libraries/LibCore/CMakeLists.txt
+@@ -81,7 +81,7 @@
+ # FIXME: Implement MemoryPressure for Windows and *BSD
+ if (LINUX)
+     list(APPEND SOURCES Platform/MemoryPressureLinux.cpp)
+-elseif (APPLE AND NOT IOS)
++elseif (APPLE AND NOT IOS AND NOT VISIONOS)
+     list(APPEND SOURCES Platform/MemoryPressureMacOS.cpp)
+ else ()
+     list(APPEND SOURCES Platform/MemoryPressureUnimplemented.cpp)
+@@ -90,20 +90,20 @@
+ # FIXME: Implement ProcessStatistics for Windows and *BSD
+ if (LINUX)
+     list(APPEND SOURCES Platform/ProcessStatisticsLinux.cpp)
+-elseif (APPLE AND NOT IOS)
++elseif (APPLE AND NOT IOS AND NOT VISIONOS)
+     list(APPEND SOURCES Platform/ProcessStatisticsMach.cpp)
+ else ()
+     list(APPEND SOURCES Platform/ProcessStatisticsUnimplemented.cpp)
+ endif()
+ 
+-if (APPLE AND NOT IOS)
++if (APPLE AND NOT IOS AND NOT VISIONOS)
+     list(APPEND SOURCES Platform/TaskRoleMacOS.cpp)
+     list(APPEND SOURCES Platform/ThreadQoSMacOS.cpp)
+ endif()
+ 
+ if (LINUX OR BSD)
+     list(APPEND SOURCES TimeZoneWatcherUnix.cpp)
+-elseif (APPLE AND NOT IOS)
++elseif (APPLE AND NOT IOS AND NOT VISIONOS)
+     list(APPEND SOURCES TimeZoneWatcherMacOS.mm)
+ elseif (WIN32)
+     list(APPEND SOURCES TimeZoneWatcherWindows.cpp)
+@@ -172,7 +172,7 @@
+     target_link_libraries(LibCore PRIVATE log)
+ endif()
+ 
+-if ((APPLE AND NOT IOS) OR LINUX)
++if ((APPLE AND NOT IOS AND NOT VISIONOS) OR LINUX)
+     target_sources(LibCore PRIVATE CrashHandlerPOSIX.cpp)
+ else()
+     target_sources(LibCore PRIVATE CrashHandlerUnimplemented.cpp)
+--- a/Libraries/LibCore/GeolocationProviderCoreLocation.mm
++++ b/Libraries/LibCore/GeolocationProviderCoreLocation.mm
+@@ -174,7 +174,10 @@
+         return false;
+ 
+     auto authorization_status = m_location_manager.authorizationStatus;
+-#if defined(AK_OS_IOS)
++#if defined(AK_OS_VISIONOS)
++    // visionOS only grants location while the app is in use.
++    return authorization_status == kCLAuthorizationStatusAuthorizedWhenInUse;
++#elif defined(AK_OS_IOS)
+     return authorization_status == kCLAuthorizationStatusAuthorizedAlways
+         || authorization_status == kCLAuthorizationStatusAuthorizedWhenInUse;
+ #else
+--- a/Libraries/LibCore/IOSurface.cpp
++++ b/Libraries/LibCore/IOSurface.cpp
+@@ -7,12 +7,17 @@
+ #include <AK/OwnPtr.h>
+ #include <LibCore/IOSurface.h>
+ 
+-#if !defined(AK_OS_MACOS)
++#if !defined(AK_OS_MACOS) && !defined(AK_OS_VISIONOS)
+ static_assert(false, "This file must only be used for macOS");
+ #endif
+ 
+ #import <CoreGraphics/CoreGraphics.h>
+-#import <IOSurface/IOSurface.h>
++#if defined(AK_OS_VISIONOS)
++// The visionOS SDK has no IOSurface.h umbrella; IOSurfaceRef.h is the C API it would include.
++#    import <IOSurface/IOSurfaceRef.h>
++#else
++#    import <IOSurface/IOSurface.h>
++#endif
+ 
+ namespace Core {
+ 
+@@ -237,7 +242,7 @@
+ 
+ bool IOSurfaceHandle::lock_read_only() const
+ {
+-    return IOSurfaceLock(m_ref_wrapper->ref, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess;
++    return IOSurfaceLock(m_ref_wrapper->ref, kIOSurfaceLockReadOnly, nullptr) == KERN_SUCCESS;
+ }
+ 
+ void IOSurfaceHandle::unlock_read_only() const
+--- a/Libraries/LibCore/Platform/ScopedAutoreleasePool.h
++++ b/Libraries/LibCore/Platform/ScopedAutoreleasePool.h
+@@ -12,7 +12,7 @@
+ 
+ namespace Core {
+ 
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ 
+ class CORE_API ScopedAutoreleasePool {
+     AK_MAKE_NONCOPYABLE(ScopedAutoreleasePool);
+--- a/Libraries/LibIPC/CMakeLists.txt
++++ b/Libraries/LibIPC/CMakeLists.txt
+@@ -20,7 +20,7 @@
+ 
+ if (APPLE)
+     list(APPEND SOURCES AttachmentMachPort.cpp)
+-    if (NOT IOS)
++    if (NOT IOS AND NOT VISIONOS)
+         list(APPEND SOURCES
+             MachBootstrapListener.cpp
+             TransportBootstrapMach.cpp)
+--- a/Libraries/LibIPC/StartupTransport.cpp
++++ b/Libraries/LibIPC/StartupTransport.cpp
+@@ -9,7 +9,7 @@
+ 
+ #if defined(AK_OS_MACOS)
+ #    include <LibIPC/TransportBootstrapMach.h>
+-#else
++#elif !defined(AK_OS_VISIONOS)
+ #    include <LibCore/SystemServerTakeover.h>
+ #endif
+ 
+@@ -27,6 +27,15 @@
+     return Transport::create(move(ports.receive_right), move(ports.send_right));
+ }
+ 
++#elif defined(AK_OS_VISIONOS)
++
++// A visionOS app cannot spawn its helpers, so no process starts with a connection to take over. The services run in
++// the app's own process and are handed one end of Transport::create_paired() instead.
++ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
++{
++    return Error::from_string_literal("visionOS has no startup transport");
++}
++
+ #else
+ 
+ ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
+--- a/Libraries/LibThreading/Thread.cpp
++++ b/Libraries/LibThreading/Thread.cpp
+@@ -89,7 +89,7 @@
+             {
+                 // pthread_setname_np expects a 16-byte or shorter null-terminated C string.
+                 auto thread_name = self->thread_name().substring(0, min(self->thread_name().length(), 15));
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+                 pthread_setname_np(thread_name.characters());
+ #elif defined(AK_OS_OPENBSD)
+                 pthread_set_name_np(pthread_self(), thread_name.characters());

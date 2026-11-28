@@ -1,0 +1,75 @@
+--- a/Libraries/LibGfx/CMakeLists.txt
++++ b/Libraries/LibGfx/CMakeLists.txt
+@@ -44,7 +44,12 @@
+ )
+ 
+ if (APPLE)
+-    list(APPEND SOURCES Font/TypefaceCoreText.cpp MetalContext.mm VideoSurfaceImage.mm)
++    list(APPEND SOURCES Font/TypefaceCoreText.cpp)
++    # The Metal context and IOSurface-backed images are the macOS GPU path (AK_OS_MACOS); visionOS has no path of its
++    # own yet and paints on the CPU.
++    if (NOT VISIONOS)
++        list(APPEND SOURCES MetalContext.mm VideoSurfaceImage.mm)
++    endif()
+ endif()
+ 
+ if (HAS_DIRECTX)
+--- a/Libraries/LibMediaCodecs/CMakeLists.txt
++++ b/Libraries/LibMediaCodecs/CMakeLists.txt
+@@ -34,7 +34,8 @@
+     list(APPEND SOURCES FFmpeg/SystemFFmpeg.cpp)
+ endif()
+ 
+-if (APPLE)
++# The VideoToolbox decoder hands out IOSurface frames for the macOS GPU path; visionOS decodes with FFmpeg for now.
++if (APPLE AND NOT VISIONOS)
+     list(APPEND SOURCES VideoToolbox/VideoToolboxVideoDecoder.mm)
+ endif()
+ 
+--- a/Libraries/LibDevTools/CMakeLists.txt
++++ b/Libraries/LibDevTools/CMakeLists.txt
+@@ -44,7 +44,8 @@
+     StorageHelpers.cpp
+ )
+ 
+-if (APPLE)
++# Launching Firefox for remote debugging needs AppKit, and a visionOS app cannot launch another.
++if (APPLE AND NOT VISIONOS)
+     list(APPEND SOURCES LaunchApplicationMacOS.mm)
+     set_source_files_properties(LaunchApplicationMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+ endif()
+@@ -52,6 +53,6 @@
+ ladybird_lib(LibDevTools devtools EXPLICIT_SYMBOL_EXPORT)
+ target_link_libraries(LibDevTools PRIVATE LibCore LibFileSystem LibHTTP LibTextCodec LibURL LibWebCommon)
+ 
+-if (APPLE)
++if (APPLE AND NOT VISIONOS)
+     target_link_libraries(LibDevTools PRIVATE "-framework AppKit")
+ endif()
+--- a/Services/Compositor/CMakeLists.txt
++++ b/Services/Compositor/CMakeLists.txt
+@@ -80,7 +80,11 @@
+     target_sources(compositorservice PRIVATE VideoFrameSkiaVulkan.cpp)
+ endif()
+ 
+-if (APPLE)
++if (VISIONOS)
++    # VideoFrameSkia.mm wraps IOSurface video frames for Metal, the macOS GPU path; visionOS takes VideoFrameSkia.cpp's.
++    target_sources(compositorservice PRIVATE MainDispatchQueue.mm)
++    target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
++elseif (APPLE)
+     target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm)
+     target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
+ endif()
+--- a/Services/RequestServer/CMakeLists.txt
++++ b/Services/RequestServer/CMakeLists.txt
+@@ -15,6 +15,9 @@
+ 
+ if (LINUX)
+     list(APPEND SOURCES SandboxLinux.cpp)
++elseif (VISIONOS)
++    # The Seatbelt sandbox is macOS only, and the app's own sandbox already confines the process it would run in.
++    list(APPEND SOURCES SandboxUnimplemented.cpp SystemTrustMacOS.cpp)
+ elseif (APPLE)
+     list(APPEND SOURCES SandboxMacOS.cpp SystemTrustMacOS.cpp)
+ else()

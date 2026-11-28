@@ -1,0 +1,139 @@
+--- a/Libraries/LibWebView/CMakeLists.txt
++++ b/Libraries/LibWebView/CMakeLists.txt
+@@ -107,9 +107,18 @@
+     WorkerAgentManager.cpp
+ )
+ 
+-if (APPLE)
++if (VISIONOS)
++    # The media session backend needs AppKit, the reaper and quarantine are for spawned helpers and downloads on macOS,
++    # and their callers are all macOS only.
+     list(APPEND SOURCES
+         CrashReportPOSIX.cpp
++        NotificationBackendMacOS.mm
++        StringConversionsMacOS.mm
++    )
++    set_source_files_properties(NotificationBackendMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
++elseif (APPLE)
++    list(APPEND SOURCES
++        CrashReportPOSIX.cpp
+         MediaSessionPlatformBackendMacOS.mm
+         NotificationBackendMacOS.mm
+         ProcessReaper.cpp
+@@ -195,7 +204,9 @@
+     endif()
+ endif()
+ 
+-if (APPLE)
++if (VISIONOS)
++    target_link_libraries(LibWebView PRIVATE "-framework CoreServices" "-framework Foundation" "-framework UserNotifications")
++elseif (APPLE)
+     target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices" "-framework Foundation" "-framework MediaPlayer" "-framework UserNotifications")
+ endif()
+ 
+--- a/Libraries/LibWebView/BrowserProcess.cpp
++++ b/Libraries/LibWebView/BrowserProcess.cpp
+@@ -58,7 +58,7 @@
+     auto pid_file_status = Core::File::stat(pid_path);
+     if (pid_file_status.is_error())
+         return {};
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtimespec);
+ #elif !defined(AK_OS_WINDOWS)
+     return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtim);
+@@ -444,7 +444,12 @@
+         browser_pid = peer_pid.value();
+ #    endif
+ 
++#    if defined(AK_OS_VISIONOS)
++    // NB: visionOS runs one instance of an app, and its transport is over Mach ports, not a socket.
++    auto transport = TRY(ErrorOr<NonnullOwnPtr<IPC::Transport>> { Error::from_string_literal("visionOS has no socket transport") });
++#    else
+     auto transport = TRY(IPC::Transport::from_socket(socket.release_value()));
++#    endif
+     auto client = UIProcessClient::construct(move(transport));
+     auto handover = hand_over(*client, raw_urls, new_window, handover_timeout);
+ #    if defined(AK_OS_WINDOWS)
+@@ -474,7 +479,12 @@
+     TRY(m_local_server->take_over_fd(socket_fd));
+ 
+     m_local_server->on_accept = [this](auto client_socket) {
++#    if defined(AK_OS_VISIONOS)
++        (void)client_socket;
++        auto transport = ErrorOr<NonnullOwnPtr<IPC::Transport>> { Error::from_string_literal("visionOS has no socket transport") };
++#    else
+         auto transport = IPC::Transport::from_socket(move(client_socket));
++#    endif
+         if (transport.is_error()) {
+             dbgln("Failed to create IPC transport for UIProcess client: {}", transport.error());
+             return;
+--- a/Libraries/LibWebView/CrashReportPOSIX.cpp
++++ b/Libraries/LibWebView/CrashReportPOSIX.cpp
+@@ -5,7 +5,7 @@
+  */
+ 
+ #include <AK/Demangle.h>
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ #    include <LibCore/CrashReportDataMacOS.h>
+ #else
+ #    include <LibCore/CrashReportDataLinux.h>
+@@ -29,7 +29,7 @@
+ void CrashReport::symbolicate_frame(ReportFrame& frame)
+ {
+     Optional<SymbolAtAddress> symbol;
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     for (u32 i = 0; i < _dyld_image_count() && !symbol.has_value(); ++i)
+         symbol = symbolicate_image(frame, image_at_index(i));
+ #else
+--- a/Libraries/LibWebView/CrashReportStore.cpp
++++ b/Libraries/LibWebView/CrashReportStore.cpp
+@@ -199,7 +199,7 @@
+ 
+ static timespec modified_time(struct stat const& status)
+ {
+-#    if defined(AK_OS_MACOS)
++#    if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     return status.st_mtimespec;
+ #    else
+     return status.st_mtim;
+--- a/Libraries/LibWebView/Process.cpp
++++ b/Libraries/LibWebView/Process.cpp
+@@ -240,6 +240,14 @@
+ 
+ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
+ {
++#if defined(AK_OS_VISIONOS)
++    // A visionOS app cannot start other programs. Its services run as threads of the app, connected with
++    // IPC::Transport::create_paired(), and nothing reaches this.
++    (void)type;
++    (void)options;
++    (void)capture_output;
++    return Error::from_string_literal("visionOS cannot spawn helper processes");
++#else
+     // Set up pipes for stdout/stderr capture if requested
+     ProcessOutputCapture output_capture;
+     Array<int, 2> stdout_pipe {};
+@@ -347,6 +355,7 @@
+ 
+     terminate_process_on_failure.disarm();
+     return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture) };
++#endif
+ }
+ 
+ ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)
+--- a/Libraries/LibWebView/WebDriverBrowserConnection.cpp
++++ b/Libraries/LibWebView/WebDriverBrowserConnection.cpp
+@@ -23,6 +23,10 @@
+ #if defined(AK_OS_MACOS)
+     auto transport_ports = TRY(IPC::bootstrap_transport_from_mach_server(webdriver_endpoint));
+     auto transport = TRY(IPC::Transport::create(move(transport_ports.receive_right), move(transport_ports.send_right)));
++#elif defined(AK_OS_VISIONOS)
++    // NB: WebDriver drives a browser it started, and nothing starts a visionOS app that way.
++    (void)webdriver_endpoint;
++    auto transport = TRY(ErrorOr<NonnullOwnPtr<IPC::Transport>> { Error::from_string_literal("visionOS has no WebDriver connection") });
+ #else
+     auto socket = TRY(Core::LocalSocket::connect(webdriver_endpoint));
+     auto transport = TRY(IPC::Transport::from_socket(move(socket)));
