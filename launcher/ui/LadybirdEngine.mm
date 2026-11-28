@@ -2,10 +2,12 @@
  * ladybird-avp: the browser engine behind the SwiftUI shell. See LadybirdEngine.h.
  *
  * Threads. The main thread is UIKit's and SwiftUI's, and has no Core::EventLoop; nothing here calls into Ladybird
- * from it. The Hub runs on a thread of its own, as the main thread of upstream's headless mode, and owns the one view
- * (VisionWebView below). The main thread reaches the Hub by queueing a closure and waking the Hub's event loop; the
- * Hub reaches the main thread with dispatch_async, carrying only Objective-C objects and plain values across, since
- * AK's reference counts are not atomic.
+ * from it. The Hub runs on a thread of its own, as the main thread of upstream's headless mode, and owns every view
+ * (VisionWebView below), each of which the Hub gives a WebContent thread of its own. The main thread reaches the Hub
+ * by queueing a closure and waking the Hub's event loop; the Hub reaches the main thread with dispatch_async,
+ * carrying only Objective-C objects and plain values across, since AK's reference counts are not atomic. A view is
+ * named across threads by its identifier, never by a pointer: the main thread may destroy it while work for it is
+ * still queued, and that work then finds no view and is dropped.
  *
  * Frames. The Compositor paints into backing stores that the view hands back to it as soon as the next frame is shown,
  * so the main thread must never read one. Each presented frame is copied on the Hub's thread into a CGImage of its
@@ -17,6 +19,7 @@
 #include "../ServiceThreads.h"
 
 #include <AK/Format.h>
+#include <AK/HashMap.h>
 #include <AK/LexicalPath.h>
 #include <AK/Utf16String.h>
 #include <Hub/Application.h>
@@ -43,11 +46,22 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 @interface LBSelectOption ()
 - (instancetype)initWithIdentifier:(NSInteger)identifier label:(NSString*)label selected:(BOOL)selected enabled:(BOOL)enabled;
+@end
+
+@interface LBEngineView ()
+- (instancetype)initWithIdentifier:(NSInteger)identifier;
+@property (nonatomic) BOOL usesEngineDelegate;
+@property (nonatomic) BOOL isDestroyed;
+@end
+
+@interface LBEngine ()
+- (nullable id<LBEngineDelegate>)delegateForView:(u64)identifier;
 @end
 
 @implementation LBSelectOption
@@ -127,30 +141,37 @@ struct FrameStatistics {
     }
 };
 
-// The newest frame copied on the Hub's thread that the main thread has not taken yet.
+// For each view, the newest frame copied on the Hub's thread that the main thread has not taken yet.
 struct PendingFrame {
     CGImageRef image { nullptr };
     double scale { 1 };
     double copy_ms { 0 };
     u64 presented_at { 0 };
+    bool delivery_scheduled { false };
+    int replaced { 0 };
 };
 
 std::mutex s_frame_mutex;
-PendingFrame s_pending_frame;
-bool s_frame_delivery_scheduled { false };
-int s_frames_replaced { 0 };
+std::unordered_map<u64, PendingFrame> s_pending_frames;
 
 class VisionWebView;
 
-// What the main thread asks of the view, waiting for the Hub's thread to run it.
+// What the main thread asks of the Hub, waiting for the Hub's thread to run it.
 std::mutex s_queue_mutex;
-std::vector<std::function<void(VisionWebView&)>> s_queue;
+std::vector<std::function<void()>> s_queue;
 RefPtr<Core::WeakEventLoopReference> s_hub_event_loop;
-VisionWebView* s_view { nullptr };
+
+// The Hub's thread only: every view not yet destroyed, by identifier, and the theme each new one is given.
+HashMap<u64, NonnullOwnPtr<VisionWebView>>& hub_views()
+{
+    static HashMap<u64, NonnullOwnPtr<VisionWebView>> views;
+    return views;
+}
+Optional<Core::AnonymousBuffer> s_theme;
 
 void run_queued_work();
 
-void post_to_hub(std::function<void(VisionWebView&)> work)
+void post_to_hub(std::function<void()> work)
 {
     std::lock_guard lock { s_queue_mutex };
     s_queue.push_back(move(work));
@@ -161,10 +182,19 @@ void post_to_hub(std::function<void(VisionWebView&)> work)
         event_loop->deferred_invoke([] { run_queued_work(); });
 }
 
-void on_main_thread(void (^block)(id<LBEngineDelegate> delegate))
+// Work for one view, dropped if the view is destroyed before the Hub's thread gets to it.
+void post_to_view(u64 view_id, std::function<void(VisionWebView&)> work)
+{
+    post_to_hub([view_id, work = move(work)] {
+        if (auto view = hub_views().get(view_id); view.has_value())
+            work(*view.value());
+    });
+}
+
+void on_main_thread(u64 view_id, void (^block)(id<LBEngineDelegate> delegate))
 {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (auto delegate = LBEngine.shared.delegate)
+        if (auto delegate = [LBEngine.shared delegateForView:view_id])
             block(delegate);
     });
 }
@@ -219,29 +249,30 @@ CGImageRef copy_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize frame_size)
     return image;
 }
 
-void deliver_newest_frame_on_main_thread()
+void deliver_newest_frame_on_main_thread(u64 view_id)
 {
-    static FrameStatistics statistics;
+    static std::unordered_map<u64, FrameStatistics> statistics_by_view;
 
     PendingFrame frame;
-    int replaced = 0;
     {
         std::lock_guard lock { s_frame_mutex };
-        frame = exchange(s_pending_frame, {});
-        replaced = exchange(s_frames_replaced, 0);
-        s_frame_delivery_scheduled = false;
+        auto it = s_pending_frames.find(view_id);
+        if (it == s_pending_frames.end())
+            return;
+        frame = exchange(it->second, {});
     }
     if (!frame.image)
         return;
 
-    if (auto delegate = LBEngine.shared.delegate)
+    if (auto delegate = [LBEngine.shared delegateForView:view_id])
         [delegate engineDidPresentFrame:frame.image scale:frame.scale];
 
+    auto& statistics = statistics_by_view[view_id];
     statistics.add(frame.copy_ms, milliseconds_since(frame.presented_at));
-    statistics.frames_replaced_before_delivery += replaced;
+    statistics.frames_replaced_before_delivery += frame.replaced;
     if (statistics.frames == 60) {
-        warnln("[frames] {:>6} ms  60 frames {}x{} @{}: copy avg {:.2} max {:.2} ms; present to shown avg {:.2} max {:.2} ms; {} dropped for a newer one; footprint {:.0} MB",
-            launch_clock().elapsed_milliseconds(), CGImageGetWidth(frame.image), CGImageGetHeight(frame.image), frame.scale,
+        warnln("[frames] {:>6} ms  view {}: 60 frames {}x{} @{}: copy avg {:.2} max {:.2} ms; present to shown avg {:.2} max {:.2} ms; {} dropped for a newer one; footprint {:.0} MB",
+            launch_clock().elapsed_milliseconds(), view_id, CGImageGetWidth(frame.image), CGImageGetHeight(frame.image), frame.scale,
             statistics.copy_ms_total / statistics.frames, statistics.copy_ms_max,
             statistics.delivery_ms_total / statistics.frames, statistics.delivery_ms_max,
             statistics.frames_replaced_before_delivery, footprint_megabytes());
@@ -250,11 +281,26 @@ void deliver_newest_frame_on_main_thread()
     CGImageRelease(frame.image);
 }
 
+// Once a view is destroyed: a frame it presented last is not shown, and its image is let go.
+void forget_frames_of_view(u64 view_id)
+{
+    CGImageRef image = nullptr;
+    {
+        std::lock_guard lock { s_frame_mutex };
+        if (auto it = s_pending_frames.find(view_id); it != s_pending_frames.end()) {
+            image = it->second.image;
+            s_pending_frames.erase(it);
+        }
+    }
+    if (image)
+        CGImageRelease(image);
+}
+
 class VisionWebView final : public WebView::HeadlessWebView {
 public:
-    static NonnullOwnPtr<VisionWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
+    static NonnullOwnPtr<VisionWebView> create(u64 view_id, Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
     {
-        auto view = adopt_own(*new VisionWebView(move(theme), viewport_size, device_pixel_ratio));
+        auto view = adopt_own(*new VisionWebView(view_id, move(theme), viewport_size, device_pixel_ratio));
         view->initialize_tab(Web::HTML::VisibilityState::Visible);
         // The frames are shown from CPU memory: Skia paints on the CPU on visionOS for now, and the view copies them.
         view->set_presents_from_cpu_memory(true);
@@ -367,55 +413,57 @@ public:
     using HeadlessWebView::prompt_closed;
 
 private:
-    VisionWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
+    VisionWebView(u64 view_id, Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
         : HeadlessWebView(move(theme), viewport_size)
+        , m_view_id(view_id)
     {
         m_device_pixel_ratio = device_pixel_ratio;
+        auto view_id_for_blocks = m_view_id;
 
-        on_url_change = [this](URL::URL const& url) {
+        on_url_change = [this, view_id_for_blocks](URL::URL const& url) {
             NSString* string = to_ns_string(url.serialize().bytes_as_string_view());
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineDidChangeURL:string];
             });
             report_navigation_state();
         };
-        on_title_change = [](Utf16String const& title) {
+        on_title_change = [view_id_for_blocks](Utf16String const& title) {
             NSString* string = to_ns_string(title);
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineDidChangeTitle:string];
             });
         };
         on_loading_state_change = [this](bool) { report_navigation_state(); };
         on_load_finish = [this](URL::URL const& url) {
-            warnln("[ui] {:>6} ms  load finished: {}", launch_clock().elapsed_milliseconds(), url);
+            warnln("[ui] {:>6} ms  view {}: load finished: {}", launch_clock().elapsed_milliseconds(), m_view_id, url);
             report_navigation_state();
         };
-        on_input_method_state_change = [this] {
+        on_input_method_state_change = [this, view_id_for_blocks] {
             BOOL is_active = input_method_state().is_enabled;
             if (is_active == m_text_input_active)
                 return;
             m_text_input_active = is_active;
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineDidChangeTextInputActive:is_active];
             });
         };
 
-        on_request_alert = [](Utf16String const& message) {
+        on_request_alert = [view_id_for_blocks](Utf16String const& message) {
             NSString* string = to_ns_string(message);
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineRequestsAlert:string];
             });
         };
-        on_request_confirm = [](Utf16String const& message) {
+        on_request_confirm = [view_id_for_blocks](Utf16String const& message) {
             NSString* string = to_ns_string(message);
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineRequestsConfirm:string];
             });
         };
-        on_request_prompt = [](Utf16String const& message, Utf16String const& default_text) {
+        on_request_prompt = [view_id_for_blocks](Utf16String const& message, Utf16String const& default_text) {
             NSString* string = to_ns_string(message);
             NSString* default_string = to_ns_string(default_text);
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineRequestsPrompt:string defaultText:default_string];
             });
         };
@@ -438,7 +486,15 @@ private:
         on_request_before_unload = [](String const&, Function<void(bool)> on_complete) { on_complete(true); };
         // No file picker yet; an empty choice, rather than a page that waits for one forever.
         on_request_file_picker = [this](auto const&, auto) { file_picker_closed({}); };
-        on_request_select_dropdown = [](Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem> items) {
+        // The view's WebContent thread ended while the view lives on. Loading a page again starts a new one.
+        on_web_content_crashed = [this, view_id_for_blocks](auto) {
+            warnln("[ui] {:>6} ms  view {}: lost its WebContent", launch_clock().elapsed_milliseconds(), m_view_id);
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
+                if ([delegate respondsToSelector:@selector(engineDidLoseWebContent)])
+                    [delegate engineDidLoseWebContent];
+            });
+        };
+        on_request_select_dropdown = [view_id_for_blocks](Gfx::IntPoint, i32, Vector<Web::HTML::SelectItem> items) {
             NSMutableArray<LBSelectOption*>* options = [NSMutableArray array];
             auto add_option = [&](Web::HTML::SelectItemOption const& option, bool in_group) {
                 NSString* label = to_ns_string(option.label);
@@ -456,13 +512,13 @@ private:
                     },
                     [&](Web::HTML::SelectItemSeparator const&) {});
             }
-            on_main_thread(^(id<LBEngineDelegate> delegate) {
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
                 [delegate engineRequestsSelect:options];
             });
         };
     }
 
-    // One tab for now: what a page or the user would open in another tab or window loads in this one.
+    // What a page opens in another tab or window loads in this one, until the window UI makes a view for it.
     virtual ViewImplementation* create_view_for_new_tab_or_window(WebView::IsPrivate is_private) override
     {
         if (is_private != this->is_private())
@@ -488,15 +544,21 @@ private:
         auto copy_ms = milliseconds_since(presented_at);
 
         std::lock_guard lock { s_frame_mutex };
-        if (s_pending_frame.image) {
-            CGImageRelease(s_pending_frame.image);
-            ++s_frames_replaced;
+        auto& pending = s_pending_frames[m_view_id];
+        if (pending.image) {
+            CGImageRelease(pending.image);
+            ++pending.replaced;
         }
-        s_pending_frame = { image, frame->device_pixel_ratio, copy_ms, presented_at };
-        if (!exchange(s_frame_delivery_scheduled, true))
+        pending.image = image;
+        pending.scale = frame->device_pixel_ratio;
+        pending.copy_ms = copy_ms;
+        pending.presented_at = presented_at;
+        if (!exchange(pending.delivery_scheduled, true)) {
+            auto view_id = m_view_id;
             dispatch_async(dispatch_get_main_queue(), ^{
-                deliver_newest_frame_on_main_thread();
+                deliver_newest_frame_on_main_thread(view_id);
             });
+        }
     }
 
     void report_navigation_state()
@@ -504,7 +566,7 @@ private:
         BOOL is_loading = this->is_loading();
         BOOL can_go_back = can_navigate_back();
         BOOL can_go_forward = can_navigate_forward();
-        on_main_thread(^(id<LBEngineDelegate> delegate) {
+        on_main_thread(m_view_id, ^(id<LBEngineDelegate> delegate) {
             [delegate engineDidChangeLoading:is_loading canGoBack:can_go_back canGoForward:can_go_forward];
         });
     }
@@ -526,65 +588,89 @@ private:
         return event;
     }
 
+    u64 m_view_id { 0 };
     BOOL m_text_input_active { NO };
 };
 
 void run_queued_work()
 {
-    std::vector<std::function<void(VisionWebView&)>> work;
+    std::vector<std::function<void()>> work;
     {
         std::lock_guard lock { s_queue_mutex };
         work.swap(s_queue);
     }
     for (auto& item : work)
-        item(*s_view);
+        item();
 }
 
-struct StartRequest {
+struct ViewRequest {
+    u64 view_id { 0 };
     std::string url;
     double width { 0 };
     double height { 0 };
     double scale { 1 };
 };
 
-ErrorOr<void> run_hub(StartRequest const& request)
+// On the Hub's thread. Making the view launches its WebContent thread: one per tab, as upstream's tab process mode
+// without site isolation has it.
+void create_view(ViewRequest const& request)
+{
+    if (!s_theme.has_value()) {
+        auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+        auto theme = Gfx::load_system_theme(theme_path.string());
+        if (theme.is_error()) {
+            warnln("[ui] no theme: {}", theme.error());
+            return;
+        }
+        s_theme = theme.release_value();
+    }
+    auto size = Web::DevicePixelSize { static_cast<int>(round(request.width * request.scale)), static_cast<int>(round(request.height * request.scale)) };
+    auto view = VisionWebView::create(request.view_id, *s_theme, size, request.scale);
+    warnln("[ui] {:>6} ms  view {} created at {}x{} pixels, scale {}", launch_clock().elapsed_milliseconds(), request.view_id, size.width(), size.height(), request.scale);
+    auto& view_ref = *view;
+    hub_views().set(request.view_id, move(view));
+    view_ref.open_input(request.url);
+}
+
+// On the Hub's thread. The view closes its page as it goes, the Hub then tells the view's WebContent to close, and its
+// thread ends once that WebContent has shut its agent down.
+void destroy_view(u64 view_id)
+{
+    if (hub_views().remove(view_id))
+        warnln("[ui] {:>6} ms  view {} destroyed", launch_clock().elapsed_milliseconds(), view_id);
+    // After the view, which presents only on this thread: no frame of it can come in later.
+    forget_frames_of_view(view_id);
+}
+
+ErrorOr<void> run_hub()
 {
     LadybirdAVP::install_in_process_service_launcher();
 
-    // Headless, as upstream's terminal view is: a view the app shows itself, with no Qt UI process for the Hub to
+    // Headless, as upstream's terminal view is: views the app shows itself, with no Qt UI process for the Hub to
     // connect to. A headless Hub keeps cookies and history in its database but does not restore sessions.
     auto hub_strings = LadybirdAVP::hub_arguments_for_one_process("ladybird-avp");
     hub_strings.append("--headless=manual");
     Vector<char*> hub_argv;
-    Vector<StringView> hub_views;
+    Vector<StringView> hub_argument_views;
     for (auto& string : hub_strings) {
         hub_argv.append(const_cast<char*>(string.characters()));
-        hub_views.append(string.view());
+        hub_argument_views.append(string.view());
     }
     hub_argv.append(nullptr);
     Main::Arguments hub_arguments {
-        .argc = static_cast<int>(hub_views.size()),
+        .argc = static_cast<int>(hub_argument_views.size()),
         .argv = hub_argv.data(),
-        .strings = hub_views.span(),
+        .strings = hub_argument_views.span(),
     };
 
     auto application = TRY(Hub::Application::create(hub_arguments, nullptr));
     warnln("[ui] {:>6} ms  Hub application created on its own thread", launch_clock().elapsed_milliseconds());
-
-    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
-    auto theme = TRY(Gfx::load_system_theme(theme_path.string()));
-    auto size = Web::DevicePixelSize { static_cast<int>(round(request.width * request.scale)), static_cast<int>(round(request.height * request.scale)) };
-    auto view = VisionWebView::create(move(theme), size, request.scale);
-    s_view = view.ptr();
-    warnln("[ui] {:>6} ms  view created at {}x{} pixels, scale {}", launch_clock().elapsed_milliseconds(), size.width(), size.height(), request.scale);
 
     {
         std::lock_guard lock { s_queue_mutex };
         s_hub_event_loop = Core::EventLoop::current_weak();
     }
     run_queued_work();
-
-    view->open_input(request.url);
 
     auto& event_loop = Core::EventLoop::current();
     event_loop.exec();
@@ -593,8 +679,115 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 }
 
+@implementation LBEngineView
+
+- (instancetype)initWithIdentifier:(NSInteger)identifier
+{
+    if ((self = [super init]))
+        _identifier = identifier;
+    return self;
+}
+
+- (void)post:(std::function<void(VisionWebView&)>)work
+{
+    if (_isDestroyed)
+        return;
+    post_to_view(static_cast<u64>(_identifier), move(work));
+}
+
+- (void)loadInput:(NSString*)text
+{
+    std::string input = text.UTF8String;
+    [self post:[input](VisionWebView& view) { view.open_input(input); }];
+}
+
+- (void)goBack
+{
+    [self post:[](VisionWebView& view) { view.traverse_the_history_by_delta(-1); }];
+}
+
+- (void)goForward
+{
+    [self post:[](VisionWebView& view) { view.traverse_the_history_by_delta(1); }];
+}
+
+- (void)reload
+{
+    [self post:[](VisionWebView& view) { view.reload(); }];
+}
+
+- (void)stopLoading
+{
+    [self post:[](VisionWebView& view) { view.stop_loading(); }];
+}
+
+- (void)resizeToWidth:(double)width height:(double)height scale:(double)scale
+{
+    [self post:[=](VisionWebView& view) { view.resize(width, height, scale); }];
+}
+
+- (void)clickAtX:(double)x y:(double)y
+{
+    [self post:[=](VisionWebView& view) { view.click(x, y); }];
+}
+
+- (void)scrollByX:(double)deltaX y:(double)deltaY atX:(double)x y:(double)y phase:(LBScrollPhase)phase
+{
+    [self post:[=](VisionWebView& view) { view.scroll(deltaX, deltaY, x, y, phase); }];
+}
+
+- (void)insertText:(NSString*)text
+{
+    std::string string = text.UTF8String;
+    [self post:[string](VisionWebView& view) { view.commit_text_from_input_method(to_utf16(string)); }];
+}
+
+- (void)pressKey:(LBKey)key
+{
+    [self post:[key](VisionWebView& view) { view.press_key(key); }];
+}
+
+- (void)answerAlert
+{
+    [self post:[](VisionWebView& view) { view.alert_closed(); }];
+}
+
+- (void)answerConfirm:(BOOL)accepted
+{
+    bool answer = accepted;
+    [self post:[answer](VisionWebView& view) { view.confirm_closed(answer); }];
+}
+
+- (void)answerPrompt:(NSString*)text
+{
+    bool has_text = text != nil;
+    std::string string = has_text ? text.UTF8String : "";
+    [self post:[has_text, string](VisionWebView& view) {
+        if (has_text)
+            view.prompt_closed(to_utf16(string));
+        else
+            view.prompt_closed({});
+    }];
+}
+
+- (void)answerSelect:(NSInteger)identifier
+{
+    auto id = static_cast<u32>(identifier);
+    [self post:[id](VisionWebView& view) { view.answer_select(id); }];
+}
+
+- (void)dismissSelect
+{
+    [self post:[](VisionWebView& view) { view.answer_select({}); }];
+}
+
+@end
+
 @implementation LBEngine {
-    BOOL _started;
+    BOOL _hubStarted;
+    NSInteger _nextViewIdentifier;
+    LBEngineView* _firstView;
+    NSMutableArray<LBEngineView*>* _views;
 }
 
 + (LBEngine*)shared
@@ -603,16 +796,38 @@ ErrorOr<void> run_hub(StartRequest const& request)
     return engine;
 }
 
-- (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
+- (instancetype)init
 {
-    if (_started)
-        return;
-    _started = YES;
+    if ((self = [super init])) {
+        _nextViewIdentifier = 1;
+        _views = [NSMutableArray array];
+    }
+    return self;
+}
 
-    StartRequest request { url.UTF8String, width, height, scale };
-    warnln("[ui] {:>6} ms  starting the Hub thread: {}x{} points at scale {}", launch_clock().elapsed_milliseconds(), width, height, scale);
-    auto thread = Threading::Thread::construct("Hub"sv, [request = move(request)]() -> intptr_t {
-        if (auto result = run_hub(request); result.is_error()) {
+- (NSArray<LBEngineView*>*)views
+{
+    return [_views copy];
+}
+
+- (nullable id<LBEngineDelegate>)delegateForView:(u64)identifier
+{
+    for (LBEngineView* view in _views) {
+        if (static_cast<u64>(view.identifier) == identifier)
+            return view.usesEngineDelegate ? self.delegate : view.delegate;
+    }
+    return nil;
+}
+
+- (void)startHubIfNeeded
+{
+    if (_hubStarted)
+        return;
+    _hubStarted = YES;
+
+    warnln("[ui] {:>6} ms  starting the Hub thread", launch_clock().elapsed_milliseconds());
+    auto thread = Threading::Thread::construct("Hub"sv, []() -> intptr_t {
+        if (auto result = run_hub(); result.is_error()) {
             warnln("[ui] the Hub ended with an error: {}", result.error());
             return 1;
         }
@@ -623,90 +838,117 @@ ErrorOr<void> run_hub(StartRequest const& request)
     thread->detach();
 }
 
+- (LBEngineView*)makeViewWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
+{
+    [self startHubIfNeeded];
+    auto* view = [[LBEngineView alloc] initWithIdentifier:_nextViewIdentifier++];
+    [_views addObject:view];
+    ViewRequest request { static_cast<u64>(view.identifier), url.UTF8String, width, height, scale };
+    warnln("[ui] {:>6} ms  view {} requested: {}x{} points at scale {}", launch_clock().elapsed_milliseconds(), request.view_id, width, height, scale);
+    post_to_hub([request = move(request)] { create_view(request); });
+    return view;
+}
+
+- (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
+{
+    if (_firstView)
+        return;
+    _firstView = [self makeViewWithURL:url width:width height:height scale:scale];
+    _firstView.usesEngineDelegate = YES;
+}
+
+- (LBEngineView*)createViewWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale delegate:(id<LBEngineDelegate>)delegate
+{
+    auto* view = [self makeViewWithURL:url width:width height:height scale:scale];
+    view.delegate = delegate;
+    return view;
+}
+
+- (void)destroyView:(LBEngineView*)view
+{
+    if (view.isDestroyed)
+        return;
+    view.isDestroyed = YES;
+    [_views removeObject:view];
+    if (view == _firstView)
+        _firstView = nil;
+    auto view_id = static_cast<u64>(view.identifier);
+    post_to_hub([view_id] { destroy_view(view_id); });
+}
+
 - (void)loadInput:(NSString*)text
 {
-    std::string input = text.UTF8String;
-    post_to_hub([input](VisionWebView& view) { view.open_input(input); });
+    [_firstView loadInput:text];
 }
 
 - (void)goBack
 {
-    post_to_hub([](VisionWebView& view) { view.traverse_the_history_by_delta(-1); });
+    [_firstView goBack];
 }
 
 - (void)goForward
 {
-    post_to_hub([](VisionWebView& view) { view.traverse_the_history_by_delta(1); });
+    [_firstView goForward];
 }
 
 - (void)reload
 {
-    post_to_hub([](VisionWebView& view) { view.reload(); });
+    [_firstView reload];
 }
 
 - (void)stopLoading
 {
-    post_to_hub([](VisionWebView& view) { view.stop_loading(); });
+    [_firstView stopLoading];
 }
 
 - (void)resizeToWidth:(double)width height:(double)height scale:(double)scale
 {
-    post_to_hub([=](VisionWebView& view) { view.resize(width, height, scale); });
+    [_firstView resizeToWidth:width height:height scale:scale];
 }
 
 - (void)clickAtX:(double)x y:(double)y
 {
-    post_to_hub([=](VisionWebView& view) { view.click(x, y); });
+    [_firstView clickAtX:x y:y];
 }
 
 - (void)scrollByX:(double)deltaX y:(double)deltaY atX:(double)x y:(double)y phase:(LBScrollPhase)phase
 {
-    post_to_hub([=](VisionWebView& view) { view.scroll(deltaX, deltaY, x, y, phase); });
+    [_firstView scrollByX:deltaX y:deltaY atX:x y:y phase:phase];
 }
 
 - (void)insertText:(NSString*)text
 {
-    std::string string = text.UTF8String;
-    post_to_hub([string](VisionWebView& view) { view.commit_text_from_input_method(to_utf16(string)); });
+    [_firstView insertText:text];
 }
 
 - (void)pressKey:(LBKey)key
 {
-    post_to_hub([key](VisionWebView& view) { view.press_key(key); });
+    [_firstView pressKey:key];
 }
 
 - (void)answerAlert
 {
-    post_to_hub([](VisionWebView& view) { view.alert_closed(); });
+    [_firstView answerAlert];
 }
 
 - (void)answerConfirm:(BOOL)accepted
 {
-    bool answer = accepted;
-    post_to_hub([answer](VisionWebView& view) { view.confirm_closed(answer); });
+    [_firstView answerConfirm:accepted];
 }
 
 - (void)answerPrompt:(NSString*)text
 {
-    bool has_text = text != nil;
-    std::string string = has_text ? text.UTF8String : "";
-    post_to_hub([has_text, string](VisionWebView& view) {
-        if (has_text)
-            view.prompt_closed(to_utf16(string));
-        else
-            view.prompt_closed({});
-    });
+    [_firstView answerPrompt:text];
 }
 
 - (void)answerSelect:(NSInteger)identifier
 {
-    auto id = static_cast<u32>(identifier);
-    post_to_hub([id](VisionWebView& view) { view.answer_select(id); });
+    [_firstView answerSelect:identifier];
 }
 
 - (void)dismissSelect
 {
-    post_to_hub([](VisionWebView& view) { view.answer_select({}); });
+    [_firstView dismissSelect];
 }
 
 @end
