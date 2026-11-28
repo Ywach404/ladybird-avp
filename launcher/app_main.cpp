@@ -30,6 +30,27 @@
 #include <unistd.h>
 #include <vector>
 
+namespace {
+
+// Whether path is non-empty, relative, and has no ".." component.
+bool is_plain_relative_path(std::string const& path)
+{
+    if (path.empty() || path[0] == '/')
+        return false;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos)
+            end = path.size();
+        if (end - start == 2 && path.compare(start, 2, "..") == 0)
+            return false;
+        start = end + 1;
+    }
+    return true;
+}
+
+}
+
 // The launcher's main(), renamed at compile time for this target (launcher/CMakeLists.txt).
 int ladybird_avp_render_main(int argc, char** argv);
 
@@ -88,8 +109,16 @@ int main(int argc, char** argv)
     std::string url = argv[2];
     if (url == "local")
         url = "file://" + bundle + "/render-smoke/index.html";
-    else if (url.rfind("local:", 0) == 0)
-        url = "file://" + bundle + "/render-smoke/" + url.substr(6);
+    else if (url.rfind("local:", 0) == 0) {
+        // A launch argument is input from whoever can launch the app, so the name stays inside render-smoke/: no
+        // absolute path and no ".." component, which would reach the rest of the bundle or the container.
+        std::string file = url.substr(6);
+        if (!is_plain_relative_path(file)) {
+            fprintf(stderr, "[app] local page must be a relative path inside render-smoke: %s\n", file.c_str());
+            return 6;
+        }
+        url = "file://" + bundle + "/render-smoke/" + file;
+    }
 
     std::vector<std::string> strings { argv[0], url, png_path };
     for (int i = 3; i < argc; ++i)
