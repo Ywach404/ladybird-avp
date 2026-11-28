@@ -26,6 +26,18 @@ struct BrowserToolbar: View {
         .onAppear {
             UIScript.log("[ui] ornament shown")
         }
+        .onChange(of: browser.addressFocusRequests) {
+            isAddressFocused = true
+        }
+        .onChange(of: browser.isAddressFieldFocused) { _, isFocused in
+            if !isFocused {
+                isAddressFocused = false
+            }
+        }
+        .onChange(of: isAddressFocused) { _, isFocused in
+            browser.isAddressFieldFocused = isFocused
+            UIScript.log("[ui] address field focused: \(isFocused)")
+        }
     }
 
     private var navigationButtons: some View {

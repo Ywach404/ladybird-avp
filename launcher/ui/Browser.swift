@@ -12,6 +12,13 @@ final class Browser: NSObject, LBEngineDelegate {
     var canGoForward = false
     var isTextInputActive = false
     var zoomLevel = 1.0
+    /// Counts requests to give the address field the keyboard; the window's toolbar focuses it on each change.
+    var addressFocusRequests = 0
+    /// Whether the address field has the keyboard. The ornament is a window of its own, so the page view stays first
+    /// responder of the page's window meanwhile and cannot tell by itself that the keyboard has gone.
+    var isAddressFieldFocused = false {
+        didSet { pageView?.isKeyboardTakenElsewhere = isAddressFieldFocused }
+    }
 
     // What the page waits for the user to answer.
     var dialog: PageDialog?

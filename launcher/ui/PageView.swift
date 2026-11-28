@@ -9,6 +9,9 @@ struct PageView: UIViewRepresentable {
     func makeUIView(context: Context) -> PageUIView {
         let view = PageUIView(engine: browser.engine)
         browser.pageView = view
+        view.didTakeKeyboard = { [weak browser] in
+            browser?.isAddressFieldFocused = false
+        }
         return view
     }
 
@@ -165,6 +168,10 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     // Set from the engine: whether a field in the page has focus.
     var isTextInputActive = false
+    // Set from the window's controls: whether a field outside the page (the address field) has the keyboard.
+    var isKeyboardTakenElsewhere = false
+    // Called when the page takes the keyboard back, so that the address field gives up its focus too.
+    var didTakeKeyboard: (() -> Void)?
 
     @objc private func didTap(_ recognizer: UITapGestureRecognizer) {
         tap(at: recognizer.location(in: self))
@@ -176,7 +183,12 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         click(at: point)
         // A tap on the field that already has focus changes nothing the engine reports, so the keyboard, dismissed
         // by the user or taken by the address bar meanwhile, is asked for again here.
-        if isTextInputActive && !isFirstResponder {
+        if isTextInputActive && (!isFirstResponder || isKeyboardTakenElsewhere) {
+            // Still first responder of its own window while the ornament's field has the keyboard: resigning
+            // first is what makes becoming first responder again bring the keyboard back here.
+            if isFirstResponder {
+                resignFirstResponder()
+            }
             setKeyboardShown(true)
         }
     }
@@ -191,8 +203,8 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case .began:
             stopMomentum()
             lastPanTranslation = .zero
+            // The target views stay until the touch is over: one of them is where this touch landed.
             targets.isSuspended = true
-            targets.discardTargets()
         case .changed:
             let translation = recognizer.translation(in: self)
             let delta = CGPoint(x: translation.x - lastPanTranslation.x, y: translation.y - lastPanTranslation.y)
@@ -205,6 +217,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             // As the Qt view sends a touchpad's: when a flick hands the scroll over to momentum, the end of the
             // gesture waits until the momentum runs out.
             let velocity = recognizer.velocity(in: self)
+            targets.discardTargets()
             if recognizer.state != .ended || pinch != nil || !startMomentum(velocity: CGPoint(x: -velocity.x, y: -velocity.y), at: location) {
                 scroll(by: .zero, at: location, phase: .ended)
                 targets.isSuspended = pinch != nil
@@ -302,7 +315,6 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     func beginPinch(at focus: CGPoint) {
         stopMomentum()
         targets.isSuspended = true
-        targets.discardTargets()
         pinch = Pinch(startLevel: zoomLevel, focus: focus)
     }
 
@@ -315,6 +327,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     func endPinch(scale: Double) {
         guard let pinch else { return }
         self.pinch = nil
+        targets.discardTargets()
         let level = Self.snappedZoom(pinch.startLevel * scale)
         UIScript.log("[ui] pinch: zoom \(pinch.startLevel) to \(level)")
         guard level != pinch.startLevel else {
@@ -385,6 +398,10 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         isTextInputActive = shown
         if shown {
             let became = becomeFirstResponder()
+            if became {
+                isKeyboardTakenElsewhere = false
+                didTakeKeyboard?()
+            }
             UIScript.log("[ui] keyboard: page view became first responder: \(became)")
         } else if isFirstResponder {
             resignFirstResponder()

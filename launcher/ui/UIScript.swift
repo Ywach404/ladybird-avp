@@ -31,6 +31,8 @@
 //   press <label>          what the ornament's button with that label does, unless it is disabled
 //   address <text>         what the address field does on return; "#name" is this page's address with that fragment
 //   resign-keyboard        takes the keyboard from the page view, as the address field does when tapped
+//   focus-address          focuses the ornament's address field, as a tap on it does
+//   keyboard               logs whether the page view has the keyboard
 
 import Foundation
 import ImageIO
@@ -183,12 +185,24 @@ enum UIScript {
             log("[script] address: \(text)")
             browser.open(text)
         case "resign-keyboard":
-            // What the address field taking the keyboard does to the page view.
+            // What the address field taking the keyboard does to the page view, short of the field itself.
             browser.pageView?.resignFirstResponder()
-            log("[script] page view is first responder: \(browser.pageView?.isFirstResponder ?? false)")
+            logKeyboard(browser: browser)
+        case "focus-address":
+            // The ornament's own field, focused through its focus state, as a tap on it focuses it.
+            browser.addressFocusRequests += 1
+            try? await Task.sleep(for: .milliseconds(500))
+            logKeyboard(browser: browser)
+        case "keyboard":
+            logKeyboard(browser: browser)
         default:
             log("[script] unknown command \(name)")
         }
+    }
+
+    private static func logKeyboard(browser: Browser) {
+        let view = browser.pageView
+        log("[script] keyboard: page view first responder \(view?.isFirstResponder ?? false), its window key \(view?.window?.isKeyWindow ?? false)")
     }
 
     private static func evaluate(_ body: String, browser: Browser) async -> String? {
