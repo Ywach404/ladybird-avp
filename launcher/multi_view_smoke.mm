@@ -235,6 +235,8 @@ struct Smoke {
     std::string pages_dir;
     int cycles { 10 };
     NSString* cycle_page { @"heavy.html" };
+    // The same pages served over HTTP from the Mac, for a page whose cookies go to the UI side; empty for none.
+    std::string http_base;
     int failures { 0 };
 
     void fail(std::string const& what)
@@ -443,6 +445,42 @@ struct Smoke {
             if (!workers_ended)
                 fail("a closed tab's worker agent lives on");
         }
+        // Closed while busy: two workers flooding the page with messages and the page answering each, and (over HTTP) a
+        // page looping on document.cookie, whose WebContent is waiting on the UI side when the tab closes.
+        auto close_busy = [&](SmokeView* view, char const* what) {
+            // NB: A page that loops never presents another frame; its title says it got going.
+            wait_until([&] { return [view.title hasPrefix:view.titlePrefix]; }, 30);
+            if (![view.title hasPrefix:view.titlePrefix])
+                fail(std::string("busy page did not get going: ") + what);
+            settle(1);
+            close(view);
+            bool ended = wait_for_web_content_threads(0, 30);
+            bool workers_ended = wait_until([] { return Web::Bindings::worker_agent_count() == 0; }, 10);
+            warnln("[teardown] {} closed: WebContent ended {}, {} worker agents, {}", what, ended, Web::Bindings::worker_agent_count(), memory_breakdown().c_str());
+            if (!workers_ended)
+                fail(std::string("workers of a closed tab live on: ") + what);
+        };
+        for (int cycle = 1; cycle <= 2; ++cycle) {
+            @autoreleasepool {
+                close_busy(open([NSString stringWithFormat:@"flood-%d", cycle], @"worker-flood.html", @"multi E flooding", { 0x7a, 0x1e, 0xd6 }), "worker flood");
+            }
+        }
+        if (!http_base.empty()) {
+            for (int cycle = 1; cycle <= 2; ++cycle) {
+                @autoreleasepool {
+                    auto* view = [[SmokeView alloc] init];
+                    view.name = [NSString stringWithFormat:@"cookies-%d", cycle];
+                    view.titlePrefix = @"multi F cookies";
+                    view.expected = { 0x55, 0x55, 0x55 };
+                    auto url = [NSString stringWithFormat:@"%s/cookie-loop.html", http_base.c_str()];
+                    view.view = [LBEngine.shared createViewWithURL:url width:view_width height:view_height scale:view_scale delegate:view];
+                    close_busy(view, "cookie loop");
+                }
+            }
+        } else {
+            warnln("[teardown] no HTTP server; the cookie loop is not run");
+        }
+
         // NB: The render smoke page decodes an image, so its tab has an ImageDecoder thread too.
         for (NSString* page in @[ @"heavy.html", @"../render-smoke/index.html", @"https://example.com/" ]) {
             for (int delay_ms : { 0, 100, 500 }) {
@@ -485,6 +523,8 @@ extern "C" int ladybird_avp_multi_view_smoke(int argc, char** argv)
         smoke.cycles = atoi(argv[4]);
     if (argc > 5)
         smoke.cycle_page = [NSString stringWithUTF8String:argv[5]];
+    if (argc > 6)
+        smoke.http_base = argv[6];
     int result = 0;
     @autoreleasepool {
         result = smoke.run();

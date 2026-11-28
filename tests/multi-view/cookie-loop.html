@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>multi F waiting</title>
+<style>html, body { margin: 0; height: 100%; background: #555; color: white; font: bold 48px sans-serif; }</style>
+</head>
+<body>
+<div>VIEW F</div>
+<script>
+// Served over HTTP, so each document.cookie is a synchronous request to the UI side. The page never yields, and the
+// tab is closed while it waits on one of those requests. The title counts the round trips as they go, which shows the
+// cookies work (a page with none would stop at once).
+setTimeout(() => {
+  let i = 0;
+  for (;;) {
+    document.cookie = "n=" + (++i);
+    if (document.cookie.length === 0) {
+      document.title = "multi F has no cookies";
+      break;
+    }
+    if (i % 200 === 0)
+      document.title = "multi F cookies " + i;
+  }
+}, 200);
+</script>
+</body>
+</html>

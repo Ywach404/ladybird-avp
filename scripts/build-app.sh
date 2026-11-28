@@ -16,6 +16,7 @@
 #                      build/ladybird-xrsimulator-tsan into
 #                      build/app-xrsimulator-tsan (for
 #                      scripts/multi-view-smoke-xrsimulator.sh; not installed).
+#   ASAN=1             the same with AddressSanitizer, build/app-xrsimulator-asan.
 #   PROFILE=<path>     xros: the provisioning profile (default: the newest
 #                      unexpired one of TEAM for BUNDLE_ID, else the team's
 #                      wildcard).
@@ -41,12 +42,17 @@ if [ "${TSAN:-0}" = 1 ]; then
     OUT=$OUT-tsan
     STAGE=$STAGE-tsan
 fi
+if [ "${ASAN:-0}" = 1 ]; then
+    [ "$PLATFORM" = xrsimulator ] || { echo "error: ASAN=1 is for the simulator" >&2; exit 1; }
+    OUT=$OUT-asan
+    STAGE=$STAGE-asan
+fi
 BUNDLE_ID=local.port.ladybird
 EXE=ladybird-avp
 APP=$STAGE/$EXE.app
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    PLATFORM=$PLATFORM TSAN=${TSAN:-0} "$ROOT/scripts/build-ladybird-xrsimulator.sh"
+    PLATFORM=$PLATFORM TSAN=${TSAN:-0} ASAN=${ASAN:-0} "$ROOT/scripts/build-ladybird-xrsimulator.sh"
     if [ -f "$HOME/.cargo/env" ]; then
         . "$HOME/.cargo/env"
     fi

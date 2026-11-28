@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>multi E waiting</title>
+<style>html, body { margin: 0; height: 100%; background: #7a1ed6; color: white; font: bold 48px sans-serif; }</style>
+</head>
+<body>
+<div id="count">0</div>
+<script>
+// Two dedicated workers that post to the page as fast as they can, and a page that answers each message: the tab is
+// closed while both directions are busy.
+const source = `
+  let n = 0;
+  onmessage = () => {};
+  (function flood() { for (let i = 0; i < 50; ++i) postMessage(++n); setTimeout(flood, 0); })();`;
+const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+let received = 0;
+for (let w = 0; w < 2; ++w) {
+  const worker = new Worker(url);
+  worker.onmessage = (event) => {
+    ++received;
+    worker.postMessage(event.data);
+    if (received % 500 === 0) document.getElementById("count").textContent = received;
+  };
+}
+setTimeout(() => { document.title = "multi E flooding"; }, 300);
+</script>
+</body>
+</html>

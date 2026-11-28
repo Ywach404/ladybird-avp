@@ -18,6 +18,7 @@
 #   CYCLE_PAGE=p   the page each cycle opens: heavy.html (default) or colors.html.
 #   TSAN=1         the app built with ThreadSanitizer (TSAN=1 scripts/build-app.sh,
 #                  into build/app-xrsimulator-tsan); its reports go to the log.
+#   ASAN=1         the same with AddressSanitizer (build/app-xrsimulator-asan).
 #
 # Output: renders/multi-view-*.png and build/app-xrsimulator/multi-view.log
 # (multi-view-tsan.log with TSAN=1).
@@ -30,12 +31,15 @@ CYCLES=${CYCLES:-10}
 if [ "${TSAN:-0}" = 1 ]; then
     STAGE=$ROOT/build/app-xrsimulator-tsan
     LOG=$STAGE/multi-view-tsan.log
+elif [ "${ASAN:-0}" = 1 ]; then
+    STAGE=$ROOT/build/app-xrsimulator-asan
+    LOG=$STAGE/multi-view-asan.log
 else
     STAGE=$ROOT/build/app-xrsimulator
     LOG=$STAGE/multi-view.log
 fi
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    PLATFORM=xrsimulator TSAN=${TSAN:-0} "$ROOT/scripts/build-app.sh"
+    PLATFORM=xrsimulator TSAN=${TSAN:-0} ASAN=${ASAN:-0} "$ROOT/scripts/build-app.sh"
 fi
 APP=$STAGE/ladybird-avp.app
 [ -x "$APP/ladybird-avp" ] || { echo "error: $APP not built" >&2; exit 1; }
@@ -46,14 +50,22 @@ echo "simulator $UDID"
 
 mkdir -p "$RENDERS"
 rm -f "$RENDERS"/multi-view-*.png
+# The pages over HTTP as well, for the page that loops on document.cookie (a file: page has no cookies). The simulator
+# shares the Mac's network, so a server on the Mac's loopback is the page's origin.
+PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$ROOT/tests/multi-view" > /dev/null 2>&1 &
+server=$!
+trap 'kill $server 2>/dev/null || true' EXIT
 status=0
 # TSan's report, if any, goes to the log beside the test's own lines; halt_on_error=0 keeps the run going so that
 # every report is seen, and the run fails at the end if there was one.
 SIMCTL_CHILD_TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 history_size=4" \
-    xcrun simctl spawn "$UDID" "$APP/ladybird-avp" --multi-view-smoke "$RENDERS" "$ROOT/tests/multi-view" "$CYCLES" "${CYCLE_PAGE:-heavy.html}" > "$LOG" 2>&1 || status=$?
+SIMCTL_CHILD_ASAN_OPTIONS="halt_on_error=0 detect_leaks=0" \
+    xcrun simctl spawn "$UDID" "$APP/ladybird-avp" --multi-view-smoke "$RENDERS" "$ROOT/tests/multi-view" "$CYCLES" "${CYCLE_PAGE:-heavy.html}" "http://127.0.0.1:$PORT" > "$LOG" 2>&1 || status=$?
 
-grep -E '^\[smoke\]|^\[memory\]|^\[teardown\]|VERIFICATION FAILED|ASSERTION FAILED|panicked at|WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer' "$LOG" || true
+grep -E '^\[smoke\]|^\[memory\]|^\[teardown\]|VERIFICATION FAILED|ASSERTION FAILED|panicked at|WARNING: ThreadSanitizer|SUMMARY: (Thread|Address)Sanitizer' "$LOG" || true
 races=$(grep -c 'WARNING: ThreadSanitizer' "$LOG" || true)
-echo "exit $status; ThreadSanitizer reports: $races; log $LOG"
+errors=$(grep -c '^==[0-9]*==ERROR: AddressSanitizer' "$LOG" || true)
+echo "exit $status; ThreadSanitizer reports: $races; AddressSanitizer errors: $errors; log $LOG"
 ls "$RENDERS"/multi-view-*.png 2>/dev/null || true
 [ "$status" -eq 0 ] && grep -q '^\[smoke\] done: 0 failures' "$LOG"

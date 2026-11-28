@@ -1,0 +1,627 @@
+--- a/Libraries/LibAudio/ClientConnection.cpp
++++ b/Libraries/LibAudio/ClientConnection.cpp
+@@ -24,6 +24,10 @@
+ void ClientConnection::set_transport_factory(TransportFactory factory)
+ {
+     *s_transport_factory = move(factory);
++    // NB: As MediaClient's: no factory, no connection made by the last one either, which a WebContent thread that ends
++    //     on visionOS would otherwise leave behind.
++    if (!*s_transport_factory)
++        *s_connection = nullptr;
+ }
+ 
+ bool ClientConnection::has_transport_factory()
+--- a/Libraries/LibWeb/Compositor/RenderClock.cpp
++++ b/Libraries/LibWeb/Compositor/RenderClock.cpp
+@@ -4,7 +4,9 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/HashMap.h>
+ #include <AK/Math.h>
++#include <AK/Mutex.h>
+ #include <Compositor/RenderClockClientEndpoint.h>
+ #include <Compositor/RenderClockServerEndpoint.h>
+ #include <LibCore/EventLoop.h>
+@@ -66,11 +68,32 @@
+ // The WebContent thread's clock on that thread, and the clock a clock thread runs on that one.
+ static thread_local RenderClock* s_this_thread_clock { nullptr };
+ 
++// The clock each armed context was armed on, for the pointer moves the shared Render thread hands on by context: it
++// runs every tab's documents and has no clock of its own.
++static Mutex& context_clocks_mutex()
++{
++    static Mutex& mutex = *new Mutex;
++    return mutex;
++}
++
++static HashMap<u64, RenderClock*>& context_clocks()
++{
++    static HashMap<u64, RenderClock*>& clocks = *new HashMap<u64, RenderClock*>;
++    return clocks;
++}
++
+ RenderClock& RenderClock::the()
+ {
+     if (!s_this_thread_clock)
+         s_this_thread_clock = new RenderClock;
+     return *s_this_thread_clock;
++}
++
++void RenderClock::hand_pointer_move_to_context(Web::CompositorContextId context_id, Optional<Gfx::FloatPoint> device_position, u32 buttons, bool scrolled_since_frame, u64 input_event_id)
++{
++    MutexLocker locker(context_clocks_mutex());
++    if (auto clock = context_clocks().get(context_id.value()); clock.has_value())
++        clock.value()->hand_pointer_move(context_id, device_position, buttons, scrolled_since_frame, input_event_id);
+ }
+ 
+ void RenderClock::shut_down_for_this_thread()
+@@ -78,6 +101,10 @@
+     auto* clock = exchange(s_this_thread_clock, nullptr);
+     if (!clock)
+         return;
++    {
++        MutexLocker locker(context_clocks_mutex());
++        context_clocks().remove_all_matching([&](auto, auto* context_clock) { return context_clock == clock; });
++    }
+     // The clock thread drops its channel and runs what is queued on it once its loop ends, and nothing reaches the
+     // clock after it is joined.
+     if (clock->invoke_on_clock_thread([] { Core::EventLoop::current().quit(0); }))
+@@ -196,6 +223,12 @@
+ void RenderClock::arm_lane(Web::CompositorContextId context_id, double maximum_frames_per_second, NonnullRefPtr<ClockTicksHandle> ticks, Optional<i64> tick_now_at)
+ {
+     VERIFY(isfinite(maximum_frames_per_second) && maximum_frames_per_second > 0);
++#if defined(AK_OS_VISIONOS)
++    {
++        MutexLocker locker(context_clocks_mutex());
++        context_clocks().set(context_id.value(), this);
++    }
++#endif
+     auto arm = [this, context_id, maximum_frames_per_second, ticks = move(ticks), tick_now_at]() mutable {
+         RustFFI::render_clock_lanes_arm_lane(&m_lanes, context_id.value(), maximum_frames_per_second, ticks->ticks(), tick_now_at.has_value(), tick_now_at.value_or(0));
+     };
+@@ -208,6 +241,12 @@
+ 
+ void RenderClock::forget_context(Web::CompositorContextId context_id)
+ {
++#if defined(AK_OS_VISIONOS)
++    {
++        MutexLocker locker(context_clocks_mutex());
++        context_clocks().remove(context_id.value());
++    }
++#endif
+     (void)invoke_on_clock_thread([this, context_id] {
+         RustFFI::render_clock_lanes_forget_context(&m_lanes, context_id.value());
+     });
+@@ -268,5 +307,10 @@
+     Optional<Gfx::FloatPoint> position;
+     if (has_position)
+         position = Gfx::FloatPoint { x, y };
++#if defined(AK_OS_VISIONOS)
++    // NB: The Render thread calls this for every tab; the move goes to the clock the context was armed on, or nowhere.
++    Web::Compositor::RenderClock::hand_pointer_move_to_context(Web::CompositorContextId { context_id }, position, buttons, scrolled_since_frame, input_event_id);
++#else
+     Web::Compositor::RenderClock::the().hand_pointer_move(Web::CompositorContextId { context_id }, position, buttons, scrolled_since_frame, input_event_id);
++#endif
+ }
+--- a/Libraries/LibWeb/Compositor/RenderClock.h
++++ b/Libraries/LibWeb/Compositor/RenderClock.h
+@@ -77,6 +77,9 @@
+ #if defined(AK_OS_VISIONOS)
+     // Ends the calling WebContent thread's clock and its thread, once its contexts are gone.
+     static void shut_down_for_this_thread();
++
++    // Any thread: hands the pointer move to the clock the context was last armed on, if any.
++    static void hand_pointer_move_to_context(Web::CompositorContextId, Optional<Gfx::FloatPoint> device_position, u32 buttons, bool scrolled_since_frame, u64 input_event_id);
+ #endif
+ 
+     // Takes up a channel to the Compositor on the clock thread, in place of the previous one and with nothing armed.
+--- a/Libraries/LibWeb/CSS/StyleScope.cpp
++++ b/Libraries/LibWeb/CSS/StyleScope.cpp
+@@ -718,13 +718,14 @@
+         auto outer_scopes = parent ? parent->counter_style_lookup_chain(read) : CounterStyleLookupChain {};
+         auto length_resolution_context = to_ffi_length_resolution_context(CSS::Length::ResolutionContext::for_document(document()));
+         counter_styles = Parser::ValueParserFFI::rust_counter_styles_resolve(ffi_rules.data(), ffi_rules.size(), is_document, outer_scopes.data(), outer_scopes.size(), m_counter_styles, &length_resolution_context);
+-        if (registers_only_user_agent_counter_styles)
++        if (registers_only_user_agent_counter_styles) {
+             user_agent_counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(counter_styles);
+ #if defined(AK_OS_VISIONOS)
+             Bindings::after_this_agent_shut_down([] {
+                 Parser::ValueParserFFI::rust_counter_styles_release(exchange(user_agent_counter_styles, nullptr));
+             });
+ #endif
++        }
+     }
+ 
+     if (counter_styles != m_counter_styles) {
+--- a/Libraries/LibWeb/HTML/DedicatedWorkerThreadLink.h
++++ b/Libraries/LibWeb/HTML/DedicatedWorkerThreadLink.h
+@@ -18,6 +18,11 @@
+ 
+     virtual void terminate() = 0;
+ 
++#if defined(AK_OS_VISIONOS)
++    // Whether the worker's thread has shut its agent down, which its owner waits for before it ends its own thread.
++    virtual bool has_worker_thread_ended() const = 0;
++#endif
++
+     virtual void rtc_transform_init(u64 transform_id, SerializedTransferRecord options_record) = 0;
+     virtual void rtc_transform_teardown(u64 transform_id) = 0;
+     virtual void rtc_transform_encoded_audio_frame(u64 transform_id, ByteBuffer payload, u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number) = 0;
+--- a/Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp
++++ b/Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp
+@@ -1622,10 +1622,11 @@
+     if (exchange(m_frame_completion_registered, true))
+         return;
+ #if defined(AK_OS_VISIONOS)
+-    // NB: The callback is one per process, installed by the first WebContent thread, and posts to every one's loop.
+-    Layout::RustFFI::stage_thread_set_flight_finished([] { FrameCompletion::post_to_every_event_loop(); });
++    // NB: The callback is one per process, installed by the first WebContent thread, and posts to the loop of the
++    //     thread that submitted the job that finished.
++    Layout::RustFFI::stage_thread_set_flight_finished([](u64 submitter) { FrameCompletion::post_to_submitter(submitter); });
+ #else
+-    Layout::RustFFI::stage_thread_set_flight_finished([] { FrameCompletion::the().post(); });
++    Layout::RustFFI::stage_thread_set_flight_finished([](u64) { FrameCompletion::the().post(); });
+ #endif
+     FrameCompletion::the().register_event_loop([] { main_thread_event_loop().schedule(); });
+ }
+--- a/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.cpp
++++ b/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.cpp
+@@ -8,6 +8,7 @@
+ #include <AK/Vector.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
++#include <LibWeb/Layout/TreeBuilderRustFFI.h>
+ 
+ namespace Web::HTML {
+ 
+@@ -34,11 +35,13 @@
+     return *s_this_thread_completion;
+ }
+ 
+-void FrameCompletion::post_to_every_event_loop()
++void FrameCompletion::post_to_submitter(u64 submitter)
+ {
+     MutexLocker locker(registry_mutex());
+-    for (auto* completion : registry())
+-        completion->post();
++    for (auto* completion : registry()) {
++        if (completion->m_submitter == submitter)
++            completion->post();
++    }
+ }
+ 
+ void FrameCompletion::forget_this_thread()
+@@ -71,6 +74,7 @@
+     }
+ #if defined(AK_OS_VISIONOS)
+     MutexLocker locker(registry_mutex());
++    m_submitter = Layout::RustFFI::stage_thread_current_submitter();
+     if (!registry().contains_slow(this))
+         registry().append(this);
+ #endif
+@@ -86,7 +90,15 @@
+     if (!event_loop.is_alive())
+         return;
+     m_delivery_queued = true;
++#if defined(AK_OS_VISIONOS)
++    // NB: Runs on the completion's own thread, whose completion may be gone by then (forget_this_thread()).
++    event_loop->deferred_invoke([] {
++        if (auto* completion = s_this_thread_completion)
++            completion->deliver();
++    });
++#else
+     event_loop->deferred_invoke([this] { deliver(); });
++#endif
+     // A post from another thread does not wake the loop by itself.
+     event_loop->wake();
+ }
+--- a/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.h
++++ b/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.h
+@@ -37,12 +37,11 @@
+ 
+ #if defined(AK_OS_VISIONOS)
+     // On visionOS every WebContent is a thread of the app's one process, each with an event loop of its own, while the
+-    // Render and Paint threads that finish frames are one per process and cannot tell whose frame finished. So each
+-    // WebContent thread has a completion of its own, and a finished frame is posted to every one; a delivery that finds
+-    // no frame of its own finished does nothing.
+-    static void post_to_every_event_loop();
++    // Render and Paint threads that finish frames are one per process. So each WebContent thread has a completion of
++    // its own, and a finished frame is posted to the one of the thread that submitted it (the stage thread names it).
++    static void post_to_submitter(u64 submitter);
+ 
+-    // The thread's own completion goes, once its agent is shut down and nothing more is delivered on the thread.
++    // The thread's completion stops taking posts and goes; a delivery already queued on the thread then does nothing.
+     static void forget_this_thread();
+ #endif
+ 
+@@ -50,6 +49,9 @@
+     void deliver();
+ 
+     Mutex m_mutex;
++#if defined(AK_OS_VISIONOS)
++    u64 m_submitter { 0 };
++#endif
+     RefPtr<Core::WeakEventLoopReference> m_event_loop;
+     Function<void()> m_deliver;
+     bool m_delivery_queued { false };
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
+@@ -24,6 +24,7 @@
+ #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
+ #include <LibWeb/HTML/Window.h>
+ #include <LibWeb/HTML/Worker.h>
++#include <LibWeb/HTML/DedicatedWorkerThreadLink.h>
+ #include <LibWeb/HTML/WorkerAgentParent.h>
+ #include <LibWeb/HTML/WorkerGlobalScope.h>
+ #include <LibWeb/HighResolutionTime/TimeOrigin.h>
+@@ -218,14 +219,19 @@
+ }
+ 
+ #if defined(AK_OS_VISIONOS)
+-void WorkerAgentParent::terminate_all_of_this_thread()
++Vector<NonnullRefPtr<DedicatedWorkerThreadLink>> WorkerAgentParent::terminate_all_of_this_thread()
+ {
+     // NB: Terminating one takes it out of the map.
+     Vector<GC::Ref<WorkerAgentParent>> parents;
+-    for (auto& parent : worker_agent_parents())
++    Vector<NonnullRefPtr<DedicatedWorkerThreadLink>> links;
++    for (auto& parent : worker_agent_parents()) {
+         parents.append(parent.value);
++        if (parent.value->m_dedicated_worker_thread_link)
++            links.append(*parent.value->m_dedicated_worker_thread_link);
++    }
+     for (auto& parent : parents)
+         parent->terminate();
++    return links;
+ }
+ #endif
+ 
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.h
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.h
+@@ -40,7 +40,8 @@
+ #if defined(AK_OS_VISIONOS)
+     // Ends every worker that the calling thread's agent started. A WebContent is a thread of the app on visionOS, and
+     // its workers do not end with a process when its tab closes.
+-    static WEB_API void terminate_all_of_this_thread();
++    // Answers the links of the dedicated workers it terminated, whose threads end on their own afterwards.
++    static WEB_API Vector<NonnullRefPtr<DedicatedWorkerThreadLink>> terminate_all_of_this_thread();
+ #endif
+ 
+ protected:
+--- a/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
++++ b/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
+@@ -17,6 +17,7 @@
+ #include <LibWeb/HTML/EventNames.h>
+ #include <LibWeb/HTML/MessageEvent.h>
+ #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Loader/ResourceLoader.h>
+ #include <LibWeb/WebRTC/RTCDataChannel.h>
+ #include <LibWeb/WebRTC/RTCPeerConnection.h>
+@@ -34,8 +35,19 @@
+ 
+ WebRTCAgent& WebRTCAgent::the()
+ {
+-    static AK_PER_SERVICE_THREAD auto& s_agent = *new WebRTCAgent;
++#if defined(AK_OS_VISIONOS)
++    // NB: Per WebContent thread, where every WebContent is a thread of the app. The agent roots peer connections and
++    //     data channels of its thread's heap, so it goes before that heap does, which refuses to go with a root left.
++    static thread_local WebRTCAgent* s_agent { nullptr };
++    if (!s_agent) {
++        s_agent = new WebRTCAgent;
++        Bindings::before_this_agent_shuts_down([] { delete exchange(s_agent, nullptr); });
++    }
++    return *s_agent;
++#else
++    static auto& s_agent = *new WebRTCAgent;
+     return s_agent;
++#endif
+ }
+ 
+ bool WebRTCAgent::is_ready()
+--- a/Libraries/LibWebView/CanonicalNavigable.cpp
++++ b/Libraries/LibWebView/CanonicalNavigable.cpp
+@@ -381,8 +381,16 @@
+ 
+     // 12. If navigationCOOP's value is "same-origin-plus-COEP", then set newBrowsingContext's group's cross-origin
+     //     isolation mode to either "logical" or "concrete". The choice of which is implementation-defined.
++    // NB: On visionOS every tab's WebContent is a thread of the app's one process, so no page is isolated from another
++    //     site's data in memory, and the isolation can only be logical: SharedArrayBuffer and fine timers would make
++    //     a Spectre gadget of every other tab.
++#if defined(AK_OS_VISIONOS)
++    if (navigation_coop.value == Web::HTML::OpenerPolicyValue::SameOriginPlusCOEP)
++        new_browsing_context.browsing_context->group()->set_cross_origin_isolation_mode(Web::HTML::CrossOriginIsolationMode::Logical);
++#else
+     if (navigation_coop.value == Web::HTML::OpenerPolicyValue::SameOriginPlusCOEP)
+         new_browsing_context.browsing_context->group()->set_cross_origin_isolation_mode(Web::HTML::CrossOriginIsolationMode::Concrete);
++#endif
+ 
+     // 13. Let sandboxFlags be a clone of navigationParams's final sandboxing flag set.
+     // FIXME: 14. If sandboxFlags is not empty, then:
+--- a/Services/ImageDecoder/main.cpp
++++ b/Services/ImageDecoder/main.cpp
+@@ -51,7 +51,13 @@
+     if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInitiated); result.is_error())
+         warnln("Could not set main thread QoS: {}", result.error());
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: On the stack: on visionOS this is a thread of the app that ends when its last client goes, and the loop's weak
++    //     references have to be revoked with it (see WebContent's main.cpp).
++    Core::EventLoop event_loop;
++#else
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
++#endif
+ 
+     if (!disable_sandbox)
+         TRY(ImageDecoder::apply_sandbox(mach_server_name));
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -9,6 +9,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/AnyOf.h>
+ #include <AK/Debug.h>
+ #include <AK/JsonArray.h>
+ #include <AK/JsonObject.h>
+@@ -20,6 +21,7 @@
+ #include <AK/Utf16StringBuilder.h>
+ #include <LibCompositing/FontServiceClient.h>
+ #include <LibAudio/ClientConnection.h>
++#include <LibCore/ElapsedTimer.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibCore/Process.h>
+ #include <LibCore/StatsLog.h>
+@@ -84,6 +86,7 @@
+ #include <LibWeb/HTML/SessionHistoryEntry.h>
+ #include <LibWeb/HTML/Storage.h>
+ #include <LibWeb/HTML/Window.h>
++#include <LibWeb/HTML/DedicatedWorkerThreadLink.h>
+ #include <LibWeb/HTML/WorkerAgentParent.h>
+ #include <LibWeb/Layout/Node.h>
+ #include <LibWeb/Layout/Viewport.h>
+@@ -125,7 +128,7 @@
+ #include <LibWeb/WebRTC/WebRTCAgent.h>
+ 
+ #if defined(AK_OS_VISIONOS)
+-#    include <pthread.h>
++#    include <unistd.h>
+ 
+ extern "C" void paint_stage_forget_this_host();
+ #endif
+@@ -168,13 +171,15 @@
+ #endif
+ }
+ 
+-void ConnectionFromClient::end_after_losing_client()
++void ConnectionFromClient::lose_client_during_sync_request()
+ {
+ #if defined(AK_OS_VISIONOS)
+-    // NB: Deep in a page's script there is no way back to the event loop, and the app must go on. The thread ends here,
+-    //     and what its agent holds stays: rare, as the Hub closes a tab's connection only once the tab is gone.
++    // NB: The script that asked runs on with the empty answer only until the interrupt is noticed, and the loop then
++    //     ends, which runs the same shutdown as a closed tab: the agent, its heap, its workers and its clock all go.
+     warnln("WebContent lost its client while waiting on it; ending this WebContent's thread");
+-    pthread_exit(nullptr);
++    if (JS::VM::exists_on_this_thread())
++        JS::VM::the().request_interrupt();
++    Core::EventLoop::current().quit(0);
+ #else
+     Core::Process::terminate_immediately(0);
+ #endif
+@@ -192,8 +197,16 @@
+         (void)m_input_event_queue.dequeue();
+     if (m_compositor_connection)
+         m_compositor_connection->on_compositor_lost = nullptr;
+-    // NB: The tab's workers are threads of the app too, which nothing else ends. Their parents reach the pages.
+-    Web::HTML::WorkerAgentParent::terminate_all_of_this_thread();
++    // NB: The tab's workers are threads of the app too, which nothing else ends. Their parents reach the pages. Each
++    //     worker's thread is waited for (a while), so that none is left running script of a tab that has gone; one
++    //     stuck past that ends on its own later, and what it posts here then is dropped with this thread's loop.
++    auto worker_links = Web::HTML::WorkerAgentParent::terminate_all_of_this_thread();
++    Core::ElapsedTimer waited;
++    waited.start();
++    while (any_of(worker_links, [](auto& link) { return !link->has_worker_thread_ended(); }) && waited.elapsed_milliseconds() < 2000)
++        usleep(2000);
++    // NB: No finished frame is delivered here from now on; one already queued finds no completion and does nothing.
++    Web::HTML::FrameCompletion::forget_this_thread();
+     // NB: The pages' cells go with the heap. Their navigables destroy their compositor contexts as they are finalized,
+     //     through the page host's compositor host, the render clock and the compositor connection, which go after.
+     m_page_host->release_pages_for_shutdown();
+@@ -207,7 +220,6 @@
+     MediaClient::Client::set_transport_factory(nullptr);
+     Audio::ClientConnection::set_transport_factory(nullptr);
+     Web::WebRTC::WebRTCAgent::set_transport_factory(nullptr);
+-    Web::HTML::FrameCompletion::forget_this_thread();
+     m_compositor_connection = nullptr;
+     transport().flush();
+ }
+@@ -1635,7 +1647,8 @@
+     auto response = send_sync_but_allow_failure<Messages::WebContentClient::ConnectToStorageArea>(page_id, storage_endpoint, environment_id);
+     if (!response) {
+         dbgln("WebContent client disconnected during ConnectToStorageArea. Exiting peacefully.");
+-        end_after_losing_client();
++        lose_client_during_sync_request();
++        return {};
+     }
+     return { response->area_id(), response->take_keys(), response->take_values(), response->usage() };
+ }
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -70,8 +70,10 @@
+     void shut_down_window_agent();
+ #endif
+ 
+-    // The UI process is gone while this process waits on it. On visionOS that ends this WebContent's thread, not the app.
+-    [[noreturn]] static void end_after_losing_client();
++    // The UI process is gone while this process waits on it. Elsewhere the process ends here. On visionOS the
++    // WebContent is a thread of the app: the page's script is interrupted and the thread's event loop told to end, so
++    // that it unwinds to its loop and shuts down as for a closed tab; the caller answers its own caller with nothing.
++    static void lose_client_during_sync_request();
+ 
+     void request_file(Web::PageId page_id, Web::FileRequest);
+     void request_file_for_webdriver(Web::PageId page_id, u64 command_id, Web::FileRequest);
+--- a/Services/WebContent/main.cpp
++++ b/Services/WebContent/main.cpp
+@@ -356,7 +356,14 @@
+     (void)install_crash_signal_handlers;
+ #endif
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: On the stack, as a worker's is (Worker/WorkerThread.cpp): the thread ends when the tab closes, and a loop
++    //     that goes with it revokes its weak references, so that what another thread posts to it afterwards (a worker's
++    //     close, a finished frame) is dropped rather than written into a freed queue or a closed wake pipe.
++    Core::EventLoop event_loop;
++#else
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
++#endif
+     auto process_state = TRY(initialize_process(arguments));
+ #if defined(AK_OS_VISIONOS)
+     // NB: On visionOS this runs on a thread of the app, which ends when the tab closes, so what the agent holds goes
+--- a/Services/WebContent/PageClient.cpp
++++ b/Services/WebContent/PageClient.cpp
+@@ -1700,7 +1700,8 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestCookie>(m_id, environment_id, url, source);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidRequestCookie. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return {};
+     }
+     return response->take_cookie();
+ }
+@@ -1710,7 +1711,8 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidSetCookie>(m_id, environment_id, url, cookie, source);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidSetCookie. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return;
+     }
+ }
+ 
+@@ -1784,7 +1786,8 @@
+     auto response = test_connection->send_sync_but_allow_failure<Messages::WebContentTestClient::DidSimulateWorkerRequestServerConnectionLoss>(m_id);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidSimulateWorkerRequestServerConnectionLoss. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return;
+     }
+ }
+ 
+@@ -1807,7 +1810,8 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidIsKnownHstsHost>(domain);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidIsKnownHstsHost. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return false;
+     }
+     return response->result();
+ }
+@@ -1817,7 +1821,8 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestStorageUsage>(m_id, environment_id);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidRequestStorageUsage. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return 0;
+     }
+     return response->usage();
+ }
+@@ -1864,7 +1869,8 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestNewWebView>(m_id, activate_tab, hints, current_navigable_id, name, no_opener == Web::HTML::TokenizedFeature::NoOpener::Yes, move(current_document_base_url));
+     if (!response) {
+         dbgln("WebContent client disconnected during DidRequestNewWebView. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return {};
+     }
+ 
+     if (!response->new_page_id().has_value())
+@@ -2458,7 +2464,8 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::StartWorkerAgent>(m_id, move(request));
+     if (!response) {
+         dbgln("WebContent client disconnected during StartWorkerAgent. Exiting peacefully.");
+-        ConnectionFromClient::end_after_losing_client();
++        ConnectionFromClient::lose_client_during_sync_request();
++        return {};
+     }
+ 
+     // NB: The UI process notices a transport that nobody takes up, and tells the owners that their worker is gone.
+--- a/Services/WebContent/Worker/DedicatedWorkerThreadLink.h
++++ b/Services/WebContent/Worker/DedicatedWorkerThreadLink.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <AK/Atomic.h>
+ #include <AK/Function.h>
+ #include <AK/Mutex.h>
+ #include <AK/NonnullRefPtr.h>
+@@ -42,6 +43,11 @@
+ 
+     virtual void terminate() override;
+ 
++#if defined(AK_OS_VISIONOS)
++    virtual bool has_worker_thread_ended() const override { return m_worker_thread_ended.load(); }
++    void did_end_worker_thread() { m_worker_thread_ended.store(true); }
++#endif
++
+     virtual void rtc_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record) override;
+     virtual void rtc_transform_teardown(u64 transform_id) override;
+     virtual void rtc_transform_encoded_audio_frame(u64 transform_id, ByteBuffer payload, u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number) override;
+@@ -55,6 +61,9 @@
+ 
+     Web::HTML::WorkerAgentOwnerToken m_owner_token { 0 };
+     NonnullRefPtr<Core::WeakEventLoopReference> m_owner_event_loop;
++#if defined(AK_OS_VISIONOS)
++    Atomic<bool> m_worker_thread_ended { false };
++#endif
+ 
+     Mutex m_mutex;
+     RefPtr<Core::WeakEventLoopReference> m_worker_event_loop;
+--- a/Services/WebContent/Worker/WorkerHost.cpp
++++ b/Services/WebContent/Worker/WorkerHost.cpp
+@@ -236,8 +236,15 @@
+             // NB: This chooses "concrete", as the UI process does for a browsing context group, for a worker that has a
+             //     process to itself. The response comes too late to move a worker, and a process with anything else in it
+             //     cannot give this worker what "concrete" stands for.
++            // NB: On visionOS a worker is a thread of the app's one process with every tab in it, so never "concrete".
++#if defined(AK_OS_VISIONOS)
++            (void)has_process_to_itself;
+             if (Web::HTML::is_compatible_with_cross_origin_isolation(worker_global_scope->policy_container()->embedder_policy.value) && is_shared)
++                inside_settings->set_agent_cluster_cross_origin_isolation_mode(Web::HTML::CrossOriginIsolationMode::Logical);
++#else
++            if (Web::HTML::is_compatible_with_cross_origin_isolation(worker_global_scope->policy_container()->embedder_policy.value) && is_shared)
+                 inside_settings->set_agent_cluster_cross_origin_isolation_mode(has_process_to_itself ? Web::HTML::CrossOriginIsolationMode::Concrete : Web::HTML::CrossOriginIsolationMode::Logical);
++#endif
+ 
+             // 6. If the result of checking a global object's embedder policy with worker global scope, outside settings,
+             //    and response is false, then set response to a network error.
+--- a/Services/WebContent/Worker/WorkerThread.cpp
++++ b/Services/WebContent/Worker/WorkerThread.cpp
+@@ -54,6 +54,10 @@
+         --s_worker_thread_count;
+         if (dedicated_worker_thread_link)
+             dedicated_worker_thread_link->report_death_to_owner();
++#if defined(AK_OS_VISIONOS)
++        if (dedicated_worker_thread_link)
++            dedicated_worker_thread_link->did_end_worker_thread();
++#endif
+         return 1;
+     }
+ 
+@@ -90,6 +94,10 @@
+ 
+     --s_worker_thread_count;
+     client->shut_down_agent();
++#if defined(AK_OS_VISIONOS)
++    if (dedicated_worker_thread_link)
++        dedicated_worker_thread_link->did_end_worker_thread();
++#endif
+     return exit_code;
+ }
+ 

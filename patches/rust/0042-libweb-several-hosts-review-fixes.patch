@@ -1,0 +1,191 @@
+--- a/Libraries/LibWeb/Rust/src/css/parser/stylesheet_cache.rs
++++ b/Libraries/LibWeb/Rust/src/css/parser/stylesheet_cache.rs
+@@ -399,8 +399,12 @@
+         sheet.cache_metadata.as_ref().is_some_and(|metadata| {
+             // NB: Only the upgrade and what the process keeps hold a parse no document holds.
+             let only_kept = metadata.kept.load(Ordering::Relaxed) && Arc::strong_count(sheet) == 2;
++            // NB: On visionOS every tab's WebContent is a thread of one process, so a parse another site's document
++            //     still holds would tell a page, by how fast its sheet parses, what other tabs have loaded. Every entry
++            //     is kept to its own site there.
++            let partitioned = only_kept || cfg!(target_os = "visionos");
+             metadata.key.matches(key, metadata.dependencies)
+-                && (!only_kept || metadata.partition.load(Ordering::Relaxed) == partition.0)
++                && (!partitioned || metadata.partition.load(Ordering::Relaxed) == partition.0)
+         })
+     })
+ }
+@@ -445,6 +449,13 @@
+         hasher.hash_one((hash, 2_u8, lengths)),
+         hasher.hash_one((hash, 3_u8, base_url, lengths)),
+     ];
++    // NB: Waiting on another site's parse in flight would tell as much as finding it; on visionOS a site waits only
++    //     on its own (see find()).
++    let in_flight_key = if cfg!(target_os = "visionos") {
++        hasher.hash_one((hash, partition.0))
++    } else {
++        hash
++    };
+     let shared = SharedCache::the();
+     let cached = {
+         let mut cache = shared.lock();
+@@ -457,7 +468,7 @@
+             }
+             // The parse in flight may publish under a context-dependent hash that this key doesn't match; the
+             // lookup above misses again then, and this worker parses for itself.
+-            if cache.in_flight.insert(hash) {
++            if cache.in_flight.insert(in_flight_key) {
+                 break None;
+             }
+             cache = shared.parse_finished.wait(cache).unwrap();
+@@ -482,7 +493,7 @@
+     }
+ 
+     // Never hold the cache lock while parsing. Workers parsing different sheets run independently.
+-    let in_flight = InFlightParse { hash };
++    let in_flight = InFlightParse { hash: in_flight_key };
+     let dependency_scope = ParseDependencyScope::new();
+     let mut sheet = parse();
+     let dependencies = dependency_scope.dependencies();
+--- a/Libraries/LibWeb/Rust/src/paint_stage.rs
++++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
+@@ -246,8 +246,6 @@
+ struct PaintStage {
+     /// The poster of each host thread's connection to the compositor.
+     posters: std::collections::HashMap<HostId, HostPoster>,
+-    /// The host that handed over a poster last, whose poster presents a context that no host has claimed.
+-    latest_host: Option<HostId>,
+     /// The host thread of each context, whose poster presents its frames.
+     context_hosts: std::collections::HashMap<CompositorContextId, HostId>,
+     /// A clock tick that runs as a context is destroyed can still hand the Paint thread a frame of it after it was
+@@ -266,7 +264,6 @@
+                         sent_display_list_chunks: std::collections::HashMap::new(),
+                     },
+                 );
+-                self.latest_host = Some(host);
+             }
+             None => {
+                 self.posters.remove(&host);
+@@ -274,16 +271,16 @@
+         }
+     }
+ 
++    /// The host thread a context was made on. A context no host has claimed has its frames dropped: in a process with
++    /// several host threads, the poster another one handed over last would send them on another WebContent's
++    /// connection. Every context is claimed as the compositor host makes it, before any frame of it is handed out.
+     fn host_of_context(&self, context_id: CompositorContextId) -> Option<HostId> {
+-        self.context_hosts.get(&context_id).copied().or(self.latest_host)
++        self.context_hosts.get(&context_id).copied()
+     }
+ 
+     fn forget_host(&mut self, host: HostId) {
+         self.posters.remove(&host);
+         self.context_hosts.retain(|_, context_host| *context_host != host);
+-        if self.latest_host == Some(host) {
+-            self.latest_host = None;
+-        }
+     }
+ }
+ 
+--- a/Libraries/LibWeb/Rust/src/stage_thread.rs
++++ b/Libraries/LibWeb/Rust/src/stage_thread.rs
+@@ -25,7 +25,7 @@
+ use std::marker::PhantomData;
+ use std::panic::AssertUnwindSafe;
+ use std::ptr::NonNull;
+-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+ use std::thread::Thread;
+ use std::time::{Duration, Instant};
+@@ -115,13 +115,29 @@
+     let _ = THREAD_SETUP.set(setup);
+ }
+ 
+-static FLIGHT_FINISHED: OnceLock<extern "C" fn()> = OnceLock::new();
++static FLIGHT_FINISHED: OnceLock<extern "C" fn(u64)> = OnceLock::new();
+ 
+ /// Makes a stage thread call `finished` each time a job submitted to it finishes, on that thread, so that the thread
+-/// that submitted the job takes its answer in. Call it before any job is submitted; the first callback installed stays.
++/// that submitted the job takes its answer in. It is told which thread that is, as `stage_thread_current_submitter`
++/// answers on it: a process may host documents on more than one thread, as the visionOS app does with a WebContent
++/// thread per tab, and only the one that submitted needs waking. Call it before any job is submitted; the first
++/// callback installed stays.
+ #[unsafe(no_mangle)]
+-pub extern "C" fn stage_thread_set_flight_finished(finished: extern "C" fn()) {
++pub extern "C" fn stage_thread_set_flight_finished(finished: extern "C" fn(u64)) {
+     let _ = FLIGHT_FINISHED.set(finished);
++}
++
++static NEXT_SUBMITTER: AtomicU64 = AtomicU64::new(1);
++
++thread_local! {
++    static SUBMITTER: u64 = NEXT_SUBMITTER.fetch_add(1, Ordering::Relaxed);
++}
++
++/// The calling thread, as the submitter of the jobs it hands to stage threads: what the flight-finished callback is
++/// told.
++#[unsafe(no_mangle)]
++pub extern "C" fn stage_thread_current_submitter() -> u64 {
++    SUBMITTER.with(|submitter| *submitter)
+ }
+ 
+ // Building and laying out boxes recurse once per tree level. The 8 MiB Linux and macOS give a process's main thread
+@@ -532,7 +548,7 @@
+         shared.note_ran(header.unfinished.take());
+         flight.land(answer);
+         if let Some(finished) = FLIGHT_FINISHED.get() {
+-            finished();
++            finished(flight.submitter);
+         }
+     }
+ }
+@@ -652,6 +668,8 @@
+ 
+ /// What a submitted job shares with the thread that submitted it.
+ struct Flight<R> {
++    /// The thread that submitted the job, which is told when it finishes.
++    submitter: u64,
+     /// Whether the job has finished, and its answer has landed.
+     finished: AtomicBool,
+     stop: StopWord,
+@@ -694,6 +712,7 @@
+     /// A flight whose job has yet to answer.
+     fn pending() -> Arc<Self> {
+         Arc::new(Self {
++            submitter: stage_thread_current_submitter(),
+             finished: AtomicBool::new(false),
+             stop: StopWord::default(),
+             landing: Mutex::default(),
+@@ -703,6 +722,7 @@
+     /// A flight whose job has already answered `answer`.
+     fn landed(answer: R) -> Arc<Self> {
+         Arc::new(Self {
++            submitter: stage_thread_current_submitter(),
+             finished: AtomicBool::new(true),
+             stop: StopWord::default(),
+             landing: Mutex::new(Landing {
+@@ -809,7 +829,7 @@
+     /// it would be of a landing: what waits behind the flight on its event loop goes on only once that wakes.
+     pub(crate) fn reclaim(&self) -> Option<FlightJob<R>> {
+         let job = self.reclaimable.as_ref()?.reclaim()?;
+-        note_flight_finished();
++        note_flight_finished(self.flight.submitter);
+         Some(job)
+     }
+ 
+@@ -868,12 +888,12 @@
+ /// Lands `answer` in `flight`, and has the thread that submitted the job take it in, as a submitted job's.
+ fn land_relayed<R>(flight: &Flight<R>, answer: std::thread::Result<R>) {
+     flight.land(answer);
+-    note_flight_finished();
++    note_flight_finished(flight.submitter);
+ }
+ 
+-fn note_flight_finished() {
++fn note_flight_finished(submitter: u64) {
+     if let Some(finished) = FLIGHT_FINISHED.get() {
+-        finished();
++        finished(submitter);
+     }
+ }
+ 

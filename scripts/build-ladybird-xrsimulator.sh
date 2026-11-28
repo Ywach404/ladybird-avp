@@ -12,8 +12,9 @@
 #   JOBS=n limits ninja's parallelism (default: ninja's own).
 #   TSAN=1 builds with ThreadSanitizer (upstream's ENABLE_THREAD_SANITIZER,
 #   which also turns on the Rust crates' thread-sanitizer annotations) into
-#   build/ladybird-xrsimulator-tsan, from the same source copy. Simulator
-#   only. The dependency tree stays uninstrumented.
+#   build/ladybird-xrsimulator-tsan, from the same source copy; ASAN=1 with
+#   AddressSanitizer into build/ladybird-xrsimulator-asan. Simulator only.
+#   The dependency tree stays uninstrumented.
 #   PLATFORM=xrsimulator (the default) or xros (the device). The device
 #   build has its own dependency tree, source copy and build tree
 #   (build/vcpkg_installed-xros, build/ladybird-src-xros,
@@ -61,10 +62,18 @@ case $PLATFORM in
 esac
 OUT=$ROOT/build/ladybird-$PLATFORM
 SANITIZER_FLAGS=
+if [ "${TSAN:-0}" = 1 ] && [ "${ASAN:-0}" = 1 ]; then
+    echo "error: TSAN=1 and ASAN=1 do not go together" >&2; exit 1
+fi
 if [ "${TSAN:-0}" = 1 ]; then
     [ "$PLATFORM" = xrsimulator ] || { echo "error: TSAN=1 is for the simulator" >&2; exit 1; }
     OUT=$ROOT/build/ladybird-$PLATFORM-tsan
     SANITIZER_FLAGS=-DENABLE_THREAD_SANITIZER=ON
+fi
+if [ "${ASAN:-0}" = 1 ]; then
+    [ "$PLATFORM" = xrsimulator ] || { echo "error: ASAN=1 is for the simulator" >&2; exit 1; }
+    OUT=$ROOT/build/ladybird-$PLATFORM-asan
+    SANITIZER_FLAGS=-DENABLE_ADDRESS_SANITIZER=ON
 fi
 VCPKG_DIR=$ROOT/build/vcpkg
 INSTALLED=$ROOT/build/vcpkg_installed-$PLATFORM
@@ -141,7 +150,7 @@ if [ ! -f "$SRC/.patch-stamp" ] || [ "$(cat "$SRC/.patch-stamp")" != "$PIN $stam
     # git archive stamps every file with the commit time; a new tree gets a
     # clean build so no object outlives the source it came from, in every
     # tree built from this copy.
-    rm -rf "$ROOT/build/ladybird-$PLATFORM" "$ROOT/build/ladybird-$PLATFORM-tsan"
+    rm -rf "$ROOT/build/ladybird-$PLATFORM" "$ROOT/build/ladybird-$PLATFORM-tsan" "$ROOT/build/ladybird-$PLATFORM-asan"
 fi
 
 # 4. Configure. vcpkg's toolchain in classic mode over the existing install
