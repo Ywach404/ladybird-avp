@@ -18,6 +18,7 @@
 
 #include <AK/Format.h>
 #include <AK/LexicalPath.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
 #include <Hub/Application.h>
 #include <LibCore/EventLoop.h>
@@ -256,6 +257,33 @@ void deliver_newest_frame_on_main_thread()
     CGImageRelease(frame.image);
 }
 
+// What a page throws is the page's text: cut short, with anything that could start a line of its own escaped, and at
+// most one line a second, so that a page cannot fill the log or write lines that look like the app's.
+void log_script_throw(u64 tag, StringView text)
+{
+    static double s_last_logged_ms = -1e9;
+    static int s_suppressed = 0;
+    auto now = static_cast<double>(launch_clock().elapsed_milliseconds());
+    if (now - s_last_logged_ms < 1000) {
+        ++s_suppressed;
+        return;
+    }
+    s_last_logged_ms = now;
+    StringBuilder builder;
+    size_t count = 0;
+    for (auto byte : text.bytes()) {
+        if (count++ >= 200) {
+            builder.append("... (cut)"sv);
+            break;
+        }
+        if (byte < 0x20 || byte == 0x7f)
+            builder.appendff("\\x{:02x}", byte);
+        else
+            builder.append(static_cast<char>(byte));
+    }
+    warnln("[ui] script {} threw ({} more not logged): {}", tag, exchange(s_suppressed, 0), builder.string_view());
+}
+
 class VisionWebView final : public WebView::HeadlessWebView {
 public:
     static NonnullOwnPtr<VisionWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
@@ -474,7 +502,7 @@ private:
             auto prefix_length = parts[0].length() + parts[1].length() + 2;
             NSString* payload = parts[1] == "ok"sv ? to_ns_string(text.bytes_as_string_view().substring_view(prefix_length)) : nil;
             if (!payload)
-                warnln("[ui] script {} threw: {}", *tag, text.bytes_as_string_view().substring_view(prefix_length));
+                log_script_throw(*tag, text.bytes_as_string_view().substring_view(prefix_length));
             u64 script_tag = *tag;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [LBEngine.shared finishScript:script_tag result:payload];

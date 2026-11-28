@@ -53,8 +53,35 @@ enum UIScript {
         }
     }
 
+    // A launch from the run scripts sets this to a secret of the run, and every line written here starts with it, so
+    // that the scripts believe only those lines: anything else in the log, a page's console output among it, could say
+    // "[check] PASS" too.
+    private static let logNonce = ProcessInfo.processInfo.environment["LADYBIRD_AVP_LOG_NONCE"].flatMap { $0.isEmpty ? nil : $0 }
+
+    /// Writes one line to the log. Lines often carry what a page chose (a title, an address, an answer), so the line
+    /// is cut to a bounded length and anything that could start a line of its own, or move the terminal, is escaped.
     static func log(_ line: String) {
-        FileHandle.standardError.write(Data((line + "\n").utf8))
+        let prefix = logNonce.map { "\($0) " } ?? ""
+        FileHandle.standardError.write(Data((prefix + sanitized(line) + "\n").utf8))
+    }
+
+    static func sanitized(_ text: String, limit: Int = 1000) -> String {
+        var result = ""
+        var count = 0
+        for scalar in text.unicodeScalars {
+            if count >= limit {
+                result += "... (cut)"
+                break
+            }
+            let value = scalar.value
+            if value < 0x20 || value == 0x7f || (0x80...0x9f).contains(value) || value == 0x2028 || value == 0x2029 {
+                result += String(format: "\\u{%x}", value)
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+            count += 1
+        }
+        return result
     }
 
     private static func run(_ command: String, browser: Browser) async {
