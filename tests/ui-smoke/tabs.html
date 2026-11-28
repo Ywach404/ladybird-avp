@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tabs</title>
+<!--
+  The tabs check (tabs.uiscript): each window shows this page with a fragment of its own, which colors it and names it
+  in the title, so that a window showing another window's page fails a check. Places, in points:
+
+    _blank link    x 20..400, y 20..60   (opens #blank in a new window)
+    window.open    x 20..400, y 80..120  (opens #opened in a new window)
+-->
+<style>
+  body { margin: 0; font: 20px Helvetica, sans-serif; height: 2000px; }
+  .at { position: absolute; box-sizing: border-box; left: 20px; width: 380px; height: 40px; display: block; }
+</style>
+</head>
+<body>
+<a class="at" style="top:20px" href="tabs.html#blank" target="_blank">open #blank with target=_blank</a>
+<button class="at" style="top:80px" onclick="window.open('tabs.html#opened')">open #opened with window.open</button>
+<script>
+const colors = { "": "#cfe8ff", "#blank": "#c8f0c8", "#opened": "#ffe0b0" };
+function show() {
+  document.body.style.background = colors[location.hash] ?? "#eee";
+  document.title = "tabs " + (location.hash || "#first");
+}
+show();
+addEventListener("hashchange", show);
+</script>
+</body>
+</html>

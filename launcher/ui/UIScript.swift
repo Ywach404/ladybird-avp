@@ -37,6 +37,15 @@
 //   check-target-count <n> asks the page for targets and checks that n views are shown
 //   check-target-count-at-least <n>  the same, at least n
 //   check-preview-settled  checks that no pinch preview scales the frame on screen
+//
+// Tabs, each a window of its own; the commands above act on the script's current tab, the first window at the start:
+//   tab <n>                makes the n-th open tab (in the order the windows opened) the current one
+//   check-tabs <n>         waits up to 10 s for n tabs to be open, then checks it
+//   close-tab              closes the current tab's window; the first open tab becomes the current one
+//   check-web-content <n>  waits up to 10 s for n WebContent threads to run, then checks it
+//   use                    what using the current tab's window does (a tap, or the window coming to the front)
+//   memory-guard <mb>      sets the memory guard's limit and runs it once now; logs the tab it unloaded, if any
+//   check-unloaded <bool>  checks whether the current tab is unloaded
 
 import Foundation
 import ImageIO
@@ -44,17 +53,86 @@ import UniformTypeIdentifiers
 
 @MainActor
 enum UIScript {
+    static var isScripted: Bool {
+        !(ProcessInfo.processInfo.environment["LADYBIRD_AVP_UI_SCRIPT"] ?? "").isEmpty
+    }
+
+    private static var hasStarted = false
+    /// The tab the commands act on.
+    private static var current: Browser?
+
+    /// Runs the launch's script once, from the first window that asks, which starts as its current tab.
     static func runIfRequested(browser: Browser) {
-        guard let script = ProcessInfo.processInfo.environment["LADYBIRD_AVP_UI_SCRIPT"], !script.isEmpty else { return }
+        guard let script = ProcessInfo.processInfo.environment["LADYBIRD_AVP_UI_SCRIPT"], !script.isEmpty, !hasStarted else { return }
+        hasStarted = true
+        current = browser
         Task { @MainActor in
             for command in script.split(separator: ";") {
                 let trimmed = command.trimmingCharacters(in: .whitespaces)
                 if trimmed.isEmpty { continue }
                 log("[script] \(trimmed)")
+                if await runTabCommand(trimmed) { continue }
+                guard let browser = current else {
+                    log("[script] no tab is open")
+                    continue
+                }
                 await run(trimmed, browser: browser)
             }
             log("[script] done")
         }
+    }
+
+    /// The commands about tabs, which choose the tab the others act on. Answers whether the command was one of them.
+    private static func runTabCommand(_ command: String) async -> Bool {
+        let words = command.split(separator: " ").map(String.init)
+        guard let name = words.first else { return false }
+        let argument = words.count > 1 ? words[1] : ""
+        let number = Int(argument)
+        let tabs = Tabs.shared
+        switch name {
+        case "tab":
+            guard let number, tabs.browsers.indices.contains(number) else {
+                check("tab \(argument)", false, detail: "\(tabs.browsers.count) tabs open")
+                return true
+            }
+            current = tabs.browsers[number]
+            log("[script] current tab \(number): view \(tabs.browsers[number].engine.identifier), \(tabs.browsers[number].url)")
+        case "check-tabs":
+            let expected = number ?? -1
+            for _ in 0..<100 where tabs.browsers.count != expected {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            check("tabs-\(expected)", tabs.browsers.count == expected, detail: "\(tabs.browsers.count) open")
+        case "close-tab":
+            guard let browser = current else { return true }
+            browser.closeWindow?()
+            for _ in 0..<50 where tabs.browsers.contains(where: { $0 === browser }) {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            current = tabs.browsers.first
+        case "check-web-content":
+            let expected = number ?? -1
+            for _ in 0..<100 where LBEngine.webContentThreadCount != expected {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            check("web-content-\(expected)", LBEngine.webContentThreadCount == expected, detail: "\(LBEngine.webContentThreadCount) WebContent threads")
+        case "use":
+            current?.userDidInteract()
+        case "memory-guard":
+            if let limit = Double(argument), limit > 0 {
+                tabs.limitMegabytes = limit
+            }
+            let victim = tabs.checkMemory()
+            log(String(format: "[script] memory guard at %.0f MB, footprint %.0f MB: %@", tabs.limitMegabytes, LBEngine.footprintMegabytes,
+                       victim.map { "unloaded view \($0.engine.identifier)" } ?? "nothing unloaded"))
+        case "check-unloaded":
+            let expected = argument == "true"
+            let actual = current?.isUnloaded ?? false
+            check("unloaded-\(argument)", actual == expected, detail: "the tab is \(actual ? "" : "not ")unloaded")
+        default:
+            return false
+        }
+        return true
     }
 
     // A launch from the run scripts sets this to a secret of the run, and every line written here starts with it, so

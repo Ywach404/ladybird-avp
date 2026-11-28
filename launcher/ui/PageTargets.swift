@@ -43,7 +43,7 @@ final class PageTargetTracker {
     /// The most bytes an answer may have; 200 boxes take about 8 KB.
     static let maximumAnswerBytes = 32 * 1024
 
-    private let engine: LBEngine
+    private let engine: LBEngineView
     private let pixelsPerPoint: () -> Double
     private let viewSize: () -> CGSize
     private let apply: ([PageTarget]) -> Void
@@ -66,7 +66,7 @@ final class PageTargetTracker {
 
     private(set) var lastReport: PageTargetReport?
 
-    init(engine: LBEngine, pixelsPerPoint: @escaping () -> Double, viewSize: @escaping () -> CGSize, apply: @escaping ([PageTarget]) -> Void) {
+    init(engine: LBEngineView, pixelsPerPoint: @escaping () -> Double, viewSize: @escaping () -> CGSize, apply: @escaping ([PageTarget]) -> Void) {
         self.engine = engine
         self.pixelsPerPoint = pixelsPerPoint
         self.viewSize = viewSize

@@ -1,5 +1,5 @@
 # The L2 checks on tests/ui-smoke/index.html: typing, the page's dialogs, a select, a worker, a target=_blank link
-# and a scroll, as DEVLOG's L2 sessions ran them.
+# (a window of its own since L3, closed again) and a scroll, as DEVLOG's L2 sessions ran them.
 #
 #   START_URL=bundle:ui-smoke/index.html UI_SCRIPT_FILE=tests/ui-smoke/index.uiscript WAIT_S=90 \
 #       scripts/browser-xrsimulator.sh index
@@ -34,8 +34,14 @@ click 220 160
 wait 1500
 check worker-answered document.title === 'ui smoke: worker answered 42'
 click 600 100
+check-tabs 2
+tab 1
 wait 1500
-check blank-link-in-tab location.hash === '#blank-opened'
+wait-load
+check blank-link-in-own-window location.hash === '#blank-opened'
+close-tab
+check-tabs 1
+tab 0
 scroll 1200
 wait 800
 check scrolled Math.round(scrollY) === 1200

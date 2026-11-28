@@ -43,6 +43,7 @@
 #include <LibWebView/Utilities.h>
 
 #include <dispatch/dispatch.h>
+#include <os/proc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -60,14 +61,21 @@
 
 @interface LBEngineView ()
 - (instancetype)initWithIdentifier:(NSInteger)identifier;
+- (void)openWindowFromPage:(NSString*)url;
 - (void)finishScript:(u64)tag result:(nullable NSString*)result;
 - (void)abandonScripts;
 @property (nonatomic) BOOL usesEngineDelegate;
 @property (nonatomic) BOOL isDestroyed;
+@property (nonatomic, readonly) double lastWidth;
+@property (nonatomic, readonly) double lastHeight;
+@property (nonatomic, readonly) double lastScale;
+@property (nonatomic, readwrite) BOOL isStarted;
+@property (nonatomic, readwrite) BOOL isUnloaded;
 @end
 
 @interface LBEngine ()
 - (nullable id<LBEngineDelegate>)delegateForView:(u64)identifier;
+- (void)requestHubViewFor:(LBEngineView*)view url:(NSString*)url;
 - (void)finishScript:(u64)tag ofView:(u64)viewIdentifier result:(nullable NSString*)result;
 @end
 
@@ -555,13 +563,21 @@ private:
         on_new_web_view = [this](Web::HTML::ActivateTab, Web::HTML::WebViewHints, WebView::CanonicalTraversable& traversable) {
             auto child = HeadlessWebView::create_child(*this, traversable);
             auto* child_view = child.ptr();
-            child->on_url_change = [weak_this = make_weak_ptr<VisionWebView>(), child_view](URL::URL const& url) {
+            // The window UI opens the URL in a view and window of its own, with a WebContent of its own, so the opener
+            // does not reach it (as noopener would). A view whose delegate does not open windows loads it in place.
+            child->on_url_change = [weak_this = make_weak_ptr<VisionWebView>(), child_view, view_id = m_view_id](URL::URL const& url) {
                 if (url.scheme() == "about"sv || !weak_this)
                     return;
                 static LogRateLimit s_limit { .lines_per_second = 2 };
                 if (auto left_out = s_limit.allow(); left_out.has_value())
-                    warnln("[ui] a new window asked for {}; loading it in the tab ({} more not logged)", escaped_for_log(url.serialize().bytes_as_string_view(), 300), *left_out);
-                weak_this->load_from_browser_ui(url);
+                    warnln("[ui] view {}: a new window asked for {} ({} more not logged)", view_id, escaped_for_log(url.serialize().bytes_as_string_view(), 300), *left_out);
+                NSString* string = to_ns_string(url.serialize().bytes_as_string_view());
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (LBEngineView* view in LBEngine.shared.views) {
+                        if (static_cast<u64>(view.identifier) == view_id)
+                            [view openWindowFromPage:string];
+                    }
+                });
                 child_view->request_close();
             };
             return adopt_child_web_view(move(child)).handle();
@@ -801,6 +817,10 @@ ErrorOr<void> run_hub()
 }
 
 @implementation LBEngineView {
+    // The size the page was last given, for a restore after an unload.
+    double _width;
+    double _height;
+    double _scale;
     // Scripts sent to this view's page and not answered yet, by tag. Only the main thread touches these.
     u64 _nextScriptTag;
     NSMutableDictionary<NSNumber*, void (^)(NSString* _Nullable)>* _pendingScripts;
@@ -849,7 +869,70 @@ ErrorOr<void> run_hub()
 
 - (void)resizeToWidth:(double)width height:(double)height scale:(double)scale
 {
+    _width = width;
+    _height = height;
+    _scale = scale;
     [self post:[=](VisionWebView& view) { view.resize(width, height, scale); }];
+}
+
+- (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
+{
+    verify_main_thread();
+    if (_isStarted || _isDestroyed)
+        return;
+    _isStarted = YES;
+    _width = width;
+    _height = height;
+    _scale = scale;
+    [LBEngine.shared requestHubViewFor:self url:url];
+}
+
+- (void)unload
+{
+    verify_main_thread();
+    if (!_isStarted || _isUnloaded || _isDestroyed)
+        return;
+    _isUnloaded = YES;
+    [self abandonScripts];
+    auto view_id = static_cast<u64>(_identifier);
+    warnln("[ui] {:>6} ms  view {} unloaded", launch_clock().elapsed_milliseconds(), view_id);
+    post_to_hub([view_id] { destroy_view(view_id); });
+}
+
+- (void)restoreWithURL:(NSString*)url
+{
+    verify_main_thread();
+    if (!_isUnloaded || _isDestroyed)
+        return;
+    _isUnloaded = NO;
+    warnln("[ui] {:>6} ms  view {} restored", launch_clock().elapsed_milliseconds(), _identifier);
+    [LBEngine.shared requestHubViewFor:self url:url];
+}
+
+- (double)lastWidth
+{
+    return _width;
+}
+
+- (double)lastHeight
+{
+    return _height;
+}
+
+- (double)lastScale
+{
+    return _scale;
+}
+
+- (void)openWindowFromPage:(NSString*)url
+{
+    if (_isDestroyed || _isUnloaded)
+        return;
+    auto delegate = [LBEngine.shared delegateForView:static_cast<u64>(_identifier)];
+    if ([delegate respondsToSelector:@selector(engineRequestsNewWindowWithURL:)])
+        [delegate engineRequestsNewWindowWithURL:url];
+    else
+        [self loadInput:url];
 }
 
 - (void)clickAtX:(double)x y:(double)y
@@ -1040,15 +1123,43 @@ ErrorOr<void> run_hub()
     thread->detach();
 }
 
-- (LBEngineView*)makeViewWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
+- (LBEngineView*)makeViewWithDelegate:(id<LBEngineDelegate>)delegate
+{
+    verify_main_thread();
+    auto* view = [[LBEngineView alloc] initWithIdentifier:_nextViewIdentifier++];
+    view.delegate = delegate;
+    [_views addObject:view];
+    return view;
+}
+
+- (void)requestHubViewFor:(LBEngineView*)view url:(NSString*)url
 {
     [self startHubIfNeeded];
-    auto* view = [[LBEngineView alloc] initWithIdentifier:_nextViewIdentifier++];
-    [_views addObject:view];
-    ViewRequest request { static_cast<u64>(view.identifier), url.UTF8String, width, height, scale };
-    warnln("[ui] {:>6} ms  view {} requested: {}x{} points at scale {}", launch_clock().elapsed_milliseconds(), request.view_id, width, height, scale);
+    ViewRequest request { static_cast<u64>(view.identifier), url.UTF8String, view.lastWidth, view.lastHeight, view.lastScale };
+    warnln("[ui] {:>6} ms  view {} requested: {}x{} points at scale {}", launch_clock().elapsed_milliseconds(), request.view_id, request.width, request.height, request.scale);
     post_to_hub([request = move(request)] { create_view(request); });
+}
+
+- (LBEngineView*)makeViewWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
+{
+    auto* view = [self makeViewWithDelegate:nil];
+    [view startWithURL:url width:width height:height scale:scale];
     return view;
+}
+
++ (double)footprintMegabytes
+{
+    return footprint_megabytes();
+}
+
++ (double)availableMemoryMegabytes
+{
+    return static_cast<double>(os_proc_available_memory()) / (1024.0 * 1024.0);
+}
+
++ (NSInteger)webContentThreadCount
+{
+    return static_cast<NSInteger>(LadybirdAVP::running_service_count("WebContent"sv));
 }
 
 - (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale

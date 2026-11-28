@@ -64,6 +64,10 @@ NS_SWIFT_UI_ACTOR
 // The view's WebContent thread ended without the view being destroyed (it was lost). The view shows nothing more
 // until it loads a page again, which starts a new one.
 - (void)engineDidLoseWebContent;
+// The page opened a window (a target=_blank link, window.open()) that went to this URL. A delegate that answers this
+// opens it in a view and window of its own; without it, the URL loads in this view instead. The new view does not
+// reach its opener (as with noopener).
+- (void)engineRequestsNewWindowWithURL:(NSString*)url;
 @end
 
 // One page with a WebContent thread of its own. Made and destroyed through LBEngine; a view that was destroyed ignores
@@ -74,6 +78,16 @@ NS_SWIFT_UI_ACTOR
 // Unique for the life of the app, never reused.
 @property (nonatomic, readonly) NSInteger identifier;
 @property (nonatomic, weak, nullable) id<LBEngineDelegate> delegate;
+// Whether start has been called, and whether unload has ended its WebContent since.
+@property (nonatomic, readonly) BOOL isStarted;
+@property (nonatomic, readonly) BOOL isUnloaded;
+
+// Makes the view's page and WebContent thread and loads the URL; once only. The size is in points.
+- (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale NS_SWIFT_NAME(start(url:width:height:scale:));
+// Ends the view's WebContent thread to give its memory back, while the view object, its identifier and its delegate
+// stay; calls meanwhile are dropped. restore makes a new page and WebContent at the URL, at the view's last size.
+- (void)unload;
+- (void)restoreWithURL:(NSString*)url NS_SWIFT_NAME(restore(url:));
 
 // Text typed in the address bar: a URL, a host, or words to search for.
 - (void)loadInput:(NSString*)text;
@@ -129,6 +143,15 @@ NS_SWIFT_UI_ACTOR
 - (void)destroyView:(LBEngineView*)view;
 // Every view not yet destroyed, the first one included, in the order they were made.
 @property (nonatomic, readonly) NSArray<LBEngineView*>* views;
+// A view that is not started yet, which its owner starts once it knows its size (startWithURL:...).
+- (LBEngineView*)makeViewWithDelegate:(nullable id<LBEngineDelegate>)delegate NS_SWIFT_NAME(makeView(delegate:));
+
+// The process's footprint, as the system counts it against the app's memory limit, and what the system says the app
+// may still allocate before it reaches that limit (os_proc_available_memory), both in MB. Any thread.
+@property (class, nonatomic, readonly) double footprintMegabytes;
+@property (class, nonatomic, readonly) double availableMemoryMegabytes;
+// How many WebContent threads run now, from start to end. Any thread.
+@property (class, nonatomic, readonly) NSInteger webContentThreadCount;
 
 // The calls below drive the first view.
 

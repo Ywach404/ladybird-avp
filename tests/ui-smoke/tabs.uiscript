@@ -1,0 +1,73 @@
+# Tabs as windows (L3): three tabs and more through the ornament's button, a target=_blank link and window.open, each
+# showing its own page with a WebContent thread of its own; a closed tab's thread ends; zoom and targets stay in their
+# own window; the memory guard unloads a tab in the background and the tab comes back when used.
+#
+#   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/tabs.uiscript WAIT_S=200 \
+#       scripts/browser-xrsimulator.sh tabs
+wait 2500
+wait-load
+check-tabs 1
+check-web-content 1
+check first-page document.title === 'tabs #first'
+press New Tab
+check-tabs 2
+check-web-content 2
+tab 0
+click 200 40
+check-tabs 3
+check-web-content 3
+tab 0
+click 200 100
+check-tabs 4
+check-web-content 4
+wait 1500
+tab 0
+check first-still-first document.title === 'tabs #first'
+snapshot tab-first
+tab 1
+wait-load
+check new-tab-start-page location.pathname.endsWith('/start/start.html')
+snapshot tab-new
+tab 2
+wait-load
+check blank-in-own-window document.title === 'tabs #blank'
+snapshot tab-blank
+tab 3
+wait-load
+check opened-in-own-window document.title === 'tabs #opened'
+snapshot tab-opened
+tab 0
+check first-not-replaced document.title === 'tabs #first'
+zoom in
+wait 1000
+check zoomed-here Math.abs(devicePixelRatio - 2.2) < 0.01
+tab 2
+check not-zoomed-there Math.abs(devicePixelRatio - 2) < 0.01
+check-target-count 2
+tab 0
+check-target-count 2
+zoom reset
+wait 800
+tab 2
+check-target-count 2
+check still-not-zoomed Math.abs(devicePixelRatio - 2) < 0.01
+tab 1
+close-tab
+check-tabs 3
+check-web-content 3
+tab 0
+use
+memory-guard 50
+check-web-content 2
+tab 1
+check-unloaded true
+tab 0
+check-unloaded false
+tab 1
+use
+check-unloaded false
+check-web-content 3
+wait 1500
+wait-load
+check reloaded-own-page document.title === 'tabs #blank'
+memory-guard 100000

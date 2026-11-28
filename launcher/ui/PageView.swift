@@ -7,8 +7,11 @@ struct PageView: UIViewRepresentable {
     let browser: Browser
 
     func makeUIView(context: Context) -> PageUIView {
-        let view = PageUIView(engine: browser.engine)
+        let view = PageUIView(engine: browser.engine, startURL: browser.initialURL)
         browser.pageView = view
+        view.didInteract = { [weak browser] in
+            browser?.userDidInteract()
+        }
         view.didTakeKeyboard = { [weak browser] in
             browser?.isAddressFieldFocused = false
         }
@@ -29,7 +32,9 @@ struct PageView: UIViewRepresentable {
 // recognizer also sees the touches that land on its view's subviews: a tap on a link is the same tap as anywhere on
 // the page, and a drag that starts on one still scrolls.
 final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
-    private let engine: LBEngine
+    private let engine: LBEngineView
+    // The page the view opens with once it knows its size: its window's own.
+    private let startURL: String
     private var hasStarted = false
     private var pendingResize: DispatchWorkItem?
     private var lastPanTranslation = CGPoint.zero
@@ -59,8 +64,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // The zoom the frame on screen was drawn at.
     private var shownFrameLevel = 1.0
 
-    init(engine: LBEngine) {
+    init(engine: LBEngineView, startURL: String) {
         self.engine = engine
+        self.startURL = startURL
         super.init(frame: .zero)
         backgroundColor = .white
         clipsToBounds = true
@@ -106,7 +112,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         guard size.width >= 1, size.height >= 1 else { return }
         if !hasStarted {
             hasStarted = true
-            engine.start(url: Browser.startURL, width: size.width, height: size.height, scale: pixelsPerPoint)
+            engine.start(url: startURL, width: size.width, height: size.height, scale: pixelsPerPoint)
             return
         }
         // A window being resized lays out on every step; the page is told once the size settles for a moment.
@@ -205,8 +211,11 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     var isKeyboardTakenElsewhere = false
     // Called when the page takes the keyboard back, so that the address field gives up its focus too.
     var didTakeKeyboard: (() -> Void)?
+    /// A tap, a drag or a pinch on the page: what makes its window the one in use, for the memory guard (Tabs.swift).
+    var didInteract: (() -> Void)?
 
     @objc private func didTap(_ recognizer: UITapGestureRecognizer) {
+        didInteract?()
         tap(at: recognizer.location(in: self))
     }
 
@@ -247,6 +256,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func didPan(_ recognizer: UIPanGestureRecognizer) {
+        if recognizer.state == .began {
+            didInteract?()
+        }
         let location = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
@@ -361,6 +373,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func didPinch(_ recognizer: UIPinchGestureRecognizer) {
+        if recognizer.state == .began {
+            didInteract?()
+        }
         switch recognizer.state {
         case .began:
             beginPinch(at: recognizer.location(in: self))

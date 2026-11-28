@@ -1,4 +1,5 @@
-// ladybird-avp: the browser's state, as the engine reports it.
+// ladybird-avp: one tab's state, as the engine reports it. Each tab is a window of its own (App.swift), with a view
+// of its own in the engine (LBEngineView) and so a WebContent thread of its own.
 
 import Foundation
 import Observation
@@ -32,7 +33,21 @@ final class Browser: NSObject, LBEngineDelegate {
     // Frames go straight to the page view rather than through observed state, so that a frame does not make SwiftUI
     // look at the window again.
     @ObservationIgnored weak var pageView: PageUIView?
-    @ObservationIgnored let engine = LBEngine.shared
+    /// This tab's page in the engine. The page view starts it once it knows its size.
+    @ObservationIgnored private(set) lazy var engine: LBEngineView = LBEngine.shared.makeView(delegate: self)
+
+    /// The window this tab is, as SwiftUI restores it.
+    let tab: TabID
+    /// The page the tab opens with: what opened it, the address it showed when the app last ran, or the start page.
+    let initialURL: String
+    /// Whether the memory guard ended this tab's WebContent; the page comes back when the window is used again.
+    private(set) var isUnloaded = false
+    /// When the window was last used, for the memory guard's choice of a tab to unload.
+    @ObservationIgnored private(set) var lastUsed = Date()
+
+    // What the window's environment does, set by the window: open another tab's window, and close this one.
+    @ObservationIgnored var openWindow: ((String?) -> Void)?
+    @ObservationIgnored var closeWindow: (() -> Void)?
 
     // The page the browser opens with: the start page in the bundle, unless the launch names another, as a URL or as
     // "bundle:<path>" for a page inside the app (the smoke pages), whose absolute path only the app knows.
@@ -47,9 +62,50 @@ final class Browser: NSObject, LBEngineDelegate {
             ?? "https://example.com/"
     }
 
-    override init() {
+    init(tab: TabID) {
+        self.tab = tab
+        // A scripted launch starts where its script expects, not where the last run's window was.
+        initialURL = tab.url ?? (UIScript.isScripted ? nil : Tabs.savedURL(of: tab)) ?? Self.startURL
         super.init()
-        engine.delegate = self
+    }
+
+    /// The window is closing: its view and WebContent go, and its address is not reopened next time.
+    func close() {
+        LBEngine.shared.destroyView(engine)
+        Tabs.forgetSavedURL(of: tab)
+    }
+
+    /// A tap, a drag or a pinch in the window, or the window coming to the front: the tab is in use, and comes back
+    /// if the memory guard unloaded it.
+    func userDidInteract() {
+        lastUsed = Date()
+        if isUnloaded {
+            isUnloaded = false
+            UIScript.log("[ui] tab \(engine.identifier) used again; reloading \(url)")
+            engine.restore(url: url.isEmpty ? initialURL : url)
+        }
+    }
+
+    /// Ends the tab's WebContent to give its memory back; the window keeps its last frame and its address.
+    func unload() {
+        guard engine.isStarted, !isUnloaded else { return }
+        isUnloaded = true
+        dialog = nil
+        selectOptions = nil
+        engine.unload()
+    }
+
+    func openNewTab() {
+        openWindow?(nil)
+    }
+
+    func engineRequestsNewWindow(withURL url: String) {
+        guard let openWindow else {
+            engine.loadInput(url)
+            return
+        }
+        UIScript.log("[ui] tab \(engine.identifier) opens a window for \(url)")
+        openWindow(url)
     }
 
     func engineDidPresentFrame(_ frame: CGImage, scale: Double) {
@@ -58,6 +114,7 @@ final class Browser: NSObject, LBEngineDelegate {
 
     func engineDidChangeURL(_ url: String) {
         self.url = url
+        Tabs.saveURL(url, of: tab)
         pageView?.pageDidNavigate()
     }
 
@@ -201,8 +258,13 @@ final class Browser: NSObject, LBEngineDelegate {
         BrowserControl(label: "Zoom In", systemImage: "plus.magnifyingglass", isEnabled: zoomLevel < 5, perform: zoomIn)
     }
 
+    /// Opens another tab, in a window of its own, at the start page.
+    var newTabControl: BrowserControl {
+        BrowserControl(label: "New Tab", systemImage: "plus.square.on.square", isEnabled: openWindow != nil, perform: openNewTab)
+    }
+
     var controls: [BrowserControl] {
-        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl]
+        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl, newTabControl]
     }
 
     func choose(_ identifier: Int) {

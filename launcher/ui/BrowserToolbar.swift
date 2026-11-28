@@ -15,6 +15,7 @@ struct BrowserToolbar: View {
             navigationButtons
             addressField
             zoomButtons
+            ControlButton(control: browser.newTabControl)
         }
         .padding(12)
         .glassBackgroundEffect(in: .capsule)
