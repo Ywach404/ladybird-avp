@@ -52,7 +52,7 @@ status=0
 SIMCTL_CHILD_TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 history_size=4" \
     xcrun simctl spawn "$UDID" "$APP/ladybird-avp" --multi-view-smoke "$RENDERS" "$ROOT/tests/multi-view" "$CYCLES" "${CYCLE_PAGE:-heavy.html}" > "$LOG" 2>&1 || status=$?
 
-grep -E '^\[smoke\]|^\[memory\]|VERIFICATION FAILED|ASSERTION FAILED|panicked at|WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer' "$LOG" || true
+grep -E '^\[smoke\]|^\[memory\]|^\[teardown\]|VERIFICATION FAILED|ASSERTION FAILED|panicked at|WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer' "$LOG" || true
 races=$(grep -c 'WARNING: ThreadSanitizer' "$LOG" || true)
 echo "exit $status; ThreadSanitizer reports: $races; log $LOG"
 ls "$RENDERS"/multi-view-*.png 2>/dev/null || true
