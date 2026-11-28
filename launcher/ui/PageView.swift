@@ -6,18 +6,11 @@ import UIKit
 struct PageView: UIViewRepresentable {
     let browser: Browser
 
+    // The tab's own view, made once by the tab: a tab that moves to another window brings it, so its page goes on
+    // showing without a reload (Browser.pageView).
     func makeUIView(context: Context) -> PageUIView {
-        let view = PageUIView(engine: browser.engine, startURL: browser.initialURL)
-        browser.pageView = view
-        view.didInteract = { [weak browser] in
-            browser?.userDidInteract()
-        }
-        view.didTakeKeyboard = { [weak browser] in
-            browser?.isAddressFieldFocused = false
-        }
-        view.confirmTapOnFocusedField = { [weak browser] in
-            browser?.takeKeyboardIfTapLandedOnFocusedField()
-        }
+        let view = browser.pageView!
+        view.removeFromSuperview()
         return view
     }
 

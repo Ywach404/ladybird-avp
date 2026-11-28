@@ -603,6 +603,18 @@ private:
                 [LBEngine.shared finishScript:script_tag ofView:view_id_for_blocks result:payload];
             });
         };
+        on_favicon_change = [view_id_for_blocks](Optional<Gfx::Bitmap const&> favicon) {
+            CGImageRef image = favicon.has_value() ? copy_frame(*favicon, favicon->size()) : nullptr;
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
+                if ([delegate respondsToSelector:@selector(engineDidChangeFavicon:)])
+                    [delegate engineDidChangeFavicon:image];
+            });
+            // NB: The block above holds its own reference until it has run.
+            if (image)
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    CGImageRelease(image);
+                });
+        };
         // A page leaving with unsaved work is let go: there is no prompt for it yet.
         on_request_before_unload = [](String const&, Function<void(bool)> on_complete) { on_complete(true); };
         // No file picker yet; an empty choice, rather than a page that waits for one forever.
@@ -922,6 +934,12 @@ ErrorOr<void> run_hub()
 - (double)lastScale
 {
     return _scale;
+}
+
+- (void)setVisible:(BOOL)visible
+{
+    auto state = visible ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden;
+    [self post:[state](VisionWebView& view) { view.set_system_visibility_state(state); }];
 }
 
 - (void)openWindowFromPage:(NSString*)url

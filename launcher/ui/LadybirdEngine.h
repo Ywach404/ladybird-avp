@@ -68,6 +68,8 @@ NS_SWIFT_UI_ACTOR
 // opens it in a view and window of its own; without it, the URL loads in this view instead. The new view does not
 // reach its opener (as with noopener).
 - (void)engineRequestsNewWindowWithURL:(NSString*)url;
+// The page's icon, or nil when the page has none (the tab shows a placeholder).
+- (void)engineDidChangeFavicon:(nullable CGImageRef)favicon;
 @end
 
 // One page with a WebContent thread of its own. Made and destroyed through LBEngine; a view that was destroyed ignores
@@ -88,6 +90,9 @@ NS_SWIFT_UI_ACTOR
 // stay; calls meanwhile are dropped. restore makes a new page and WebContent at the URL, at the view's last size.
 - (void)unload;
 - (void)restoreWithURL:(NSString*)url NS_SWIFT_NAME(restore(url:));
+// Whether the page is on screen: a tab in the background is hidden, as a desktop browser's is, so its page stops its
+// rendering updates and reads document.visibilityState as "hidden".
+- (void)setVisible:(BOOL)visible NS_SWIFT_NAME(setVisible(_:));
 
 // Text typed in the address bar: a URL, a host, or words to search for.
 - (void)loadInput:(NSString*)text;

@@ -1,73 +1,98 @@
-# Tabs as windows (L3): three tabs and more through the ornament's button, a target=_blank link and window.open, each
-# showing its own page with a WebContent thread of its own; a closed tab's thread ends; zoom and targets stay in their
-# own window; the memory guard unloads a tab in the background and the tab comes back when used.
+# Tabs and windows (L3): tabs through the tab bar's button, a target=_blank link and window.open, each with a
+# WebContent thread of its own and its own page, zoom and scroll; a background tab closed; a tab moved to a window of
+# its own without a reload; the memory guard over tabs (its limit lowered for one run, then raised again so that its
+# periodic check unloads nothing more); a New Window; a window with several tabs closed.
 #
-#   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/tabs.uiscript WAIT_S=200 \
+#   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/tabs.uiscript WAIT_S=300 \
 #       scripts/browser-xrsimulator.sh tabs
 wait 2500
 wait-load
+check-windows 1
 check-tabs 1
 check-web-content 1
 check first-page document.title === 'tabs #first'
 press New Tab
 check-tabs 2
 check-web-content 2
-tab 0
+check-window-tabs 2
+tab 1
+check-selected
+wait-load
+check new-tab-start-page location.pathname.endsWith('/start/start.html')
+select-tab 0
+check-selected
 click 200 40
 check-tabs 3
 check-web-content 3
-tab 0
+select-tab 1
+wait 1000
+wait-load
+check blank-in-a-tab document.title === 'tabs #blank'
+snapshot tab-blank
+select-tab 0
 click 200 100
 check-tabs 4
 check-web-content 4
-wait 1500
-tab 0
-check first-still-first document.title === 'tabs #first'
-snapshot tab-first
-tab 1
+check-window-tabs 4
+select-tab 1
+wait 1000
 wait-load
-check new-tab-start-page location.pathname.endsWith('/start/start.html')
-snapshot tab-new
-tab 2
-wait-load
-check blank-in-own-window document.title === 'tabs #blank'
-snapshot tab-blank
-tab 3
-wait-load
-check opened-in-own-window document.title === 'tabs #opened'
+check opened-in-a-tab document.title === 'tabs #opened'
 snapshot tab-opened
-tab 0
+select-tab 0
 check first-not-replaced document.title === 'tabs #first'
 zoom in
 wait 1000
 check zoomed-here Math.abs(devicePixelRatio - 2.2) < 0.01
-tab 2
-check not-zoomed-there Math.abs(devicePixelRatio - 2) < 0.01
+js window.scrollTo(0, 500); return String(scrollY)
+select-tab 2
+check blank-not-zoomed Math.abs(devicePixelRatio - 2) < 0.01
+check blank-not-scrolled scrollY === 0
 check-target-count 2
-tab 0
-check-target-count 2
+select-tab 0
+check still-zoomed Math.abs(devicePixelRatio - 2.2) < 0.01
+check still-scrolled Math.round(scrollY) === 500
+snapshot tab-first-zoomed
 zoom reset
 wait 800
-tab 2
-check-target-count 2
-check still-not-zoomed Math.abs(devicePixelRatio - 2) < 0.01
-tab 1
+tab 3
+check new-tab-in-background location.pathname.endsWith('/start/start.html')
 close-tab
 check-tabs 3
 check-web-content 3
-tab 0
+check-window-tabs 3
+window 0
+select-tab 2
+js window.marker = 42; return 'marked'
+move-to-new-window
+check-windows 2
+check-tabs 3
+check-web-content 3
+check-window-tabs 1
+check-selected
+check moved-without-reload window.marker === 42 && document.title === 'tabs #blank'
+snapshot tab-moved
+window 0
+check-window-tabs 2
+select-tab 0
 use
 memory-guard 50
+memory-guard 100000
 check-web-content 2
 tab 1
 check-unloaded true
-tab 0
-check-unloaded false
-tab 1
-use
+select-tab 1
 check-unloaded false
 check-web-content 3
 wait 1500
 wait-load
-check reloaded-own-page document.title === 'tabs #blank'
-memory-guard 100000
+check reloaded-own-page document.title === 'tabs #opened'
+press New Window
+check-windows 3
+check-web-content 4
+window 0
+check-window-tabs 2
+close-window
+check-windows 2
+check-tabs 2
+check-web-content 2

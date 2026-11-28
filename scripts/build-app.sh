@@ -125,6 +125,19 @@ cat > "$APP/Info.plist" <<EOF
 	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>$BUNDLE_ID.tab</string>
+			<key>UTTypeDescription</key>
+			<string>Browser tab</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
 EOF

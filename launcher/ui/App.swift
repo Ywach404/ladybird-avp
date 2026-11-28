@@ -3,8 +3,8 @@
 // The C++ entry point (launcher/app_main.cpp) decides between the render smoke test and this, and calls
 // ladybird_avp_ui_main() for the browser; the app's own main is therefore not @main.
 //
-// Every tab is a window of its own, opened with the tab's identity as its value, so that the system can reopen the
-// windows of the last run with theirs (Tabs.swift keeps each one's address).
+// A window holds several tabs (Tabs.swift). Each window is opened with a value: its identity, the page an opener asked
+// for, or a tab moving into it, which is also what dragging a tab out of the tab bar hands the system to make a window.
 
 import SwiftUI
 
@@ -16,53 +16,65 @@ public func ladybirdUIMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMut
 
 struct BrowserApp: App {
     var body: some Scene {
-        WindowGroup(id: TabWindow.sceneID, for: TabID.self) { $tab in
-            TabWindow(tab: tab)
+        WindowGroup(id: TabWindow.sceneID, for: WindowID.self) { $value in
+            TabWindow(value: value)
         } defaultValue: {
-            TabID()
+            WindowID()
         }
-        .defaultSize(width: 1280, height: 860)
+        .defaultSize(width: 1280, height: Self.defaultHeight)
+    }
+
+    // A launch may ask for a lower window, so that the simulator's fixed view shows the ornament above it in a
+    // screenshot (LADYBIRD_AVP_WINDOW_HEIGHT, in points).
+    private static var defaultHeight: Double {
+        ProcessInfo.processInfo.environment["LADYBIRD_AVP_WINDOW_HEIGHT"].flatMap(Double.init).map { min(max($0, 300), 2000) } ?? 860
     }
 }
 
-/// One tab's window: its page, its ornament, and what ties the tab's life to the window's.
+/// One window: its tabs, the one it shows, and what ties the tabs' lives to the window's.
 struct TabWindow: View {
-    static let sceneID = "tab"
+    static let sceneID = "window"
 
-    let tab: TabID
-    @State private var browser: Browser
+    let value: WindowID
+    @State private var model: TabWindowModel?
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.scenePhase) private var scenePhase
 
-    init(tab: TabID) {
-        self.tab = tab
-        _browser = State(initialValue: Browser(tab: tab))
-    }
-
     var body: some View {
-        BrowserWindow(browser: browser)
-            .onAppear {
-                browser.openWindow = { url in
-                    Tabs.shared.willOpenWindow()
-                    openWindow(id: Self.sceneID, value: TabID(url: url))
-                }
-                let tab = tab
-                browser.closeWindow = {
-                    dismissWindow(id: Self.sceneID, value: tab)
-                }
-                if !Tabs.shared.add(browser) {
-                    dismissWindow(id: Self.sceneID, value: tab)
-                }
+        Group {
+            if let model {
+                BrowserWindow(window: model)
+            } else {
+                Color.clear
             }
-            .onDisappear {
-                // Closing the window closes the tab: its view goes, and with it its WebContent thread.
-                Tabs.shared.remove(browser)
+        }
+        .onAppear {
+            guard model == nil else { return }
+            let value = value
+            guard let made = Tabs.shared.makeWindow(for: value) else {
+                dismissWindow(id: Self.sceneID, value: value)
+                return
             }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    browser.userDidInteract()
-                }
+            made.openWindow = { newValue in
+                Tabs.shared.willOpenWindow()
+                openWindow(id: Self.sceneID, value: newValue)
             }
+            made.dismiss = {
+                dismissWindow(id: Self.sceneID, value: value)
+            }
+            model = made
+        }
+        .onDisappear {
+            // Closing the window closes its tabs: their views go, and with them their WebContent threads.
+            if let model {
+                Tabs.shared.remove(model)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                model?.selected?.userDidInteract()
+            }
+        }
     }
 }

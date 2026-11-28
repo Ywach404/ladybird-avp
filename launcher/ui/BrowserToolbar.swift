@@ -7,7 +7,6 @@ import SwiftUI
 
 struct BrowserToolbar: View {
     @Bindable var browser: Browser
-    @State private var address = ""
     @FocusState private var isAddressFocused: Bool
 
     var body: some View {
@@ -15,13 +14,14 @@ struct BrowserToolbar: View {
             navigationButtons
             addressField
             zoomButtons
-            ControlButton(control: browser.newTabControl)
+            ControlButton(control: browser.newWindowControl)
         }
         .padding(12)
         .glassBackgroundEffect(in: .capsule)
-        .onChange(of: browser.url, initial: true) { _, url in
-            if !isAddressFocused {
-                address = url
+        .onChange(of: browser.url, initial: true) { old, url in
+            // A tab coming to the front keeps what was typed in it; a navigation shows the new address.
+            if !isAddressFocused && (old != url || browser.addressText.isEmpty) {
+                browser.addressText = url
             }
         }
         .onAppear {
@@ -50,7 +50,8 @@ struct BrowserToolbar: View {
     }
 
     private var addressField: some View {
-        TextField("Search or enter address", text: $address)
+        // NB: The text is the tab's, so what was typed and not yet sent stays with its tab across a switch.
+        TextField("Search or enter address", text: $browser.addressText)
             .textFieldStyle(.roundedBorder)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
@@ -58,7 +59,7 @@ struct BrowserToolbar: View {
             .submitLabel(.go)
             .focused($isAddressFocused)
             .onSubmit {
-                browser.open(address)
+                browser.open(browser.addressText)
             }
             .frame(minWidth: 360, idealWidth: 620, maxWidth: 720)
             .accessibilityLabel("Address")
@@ -79,7 +80,7 @@ struct BrowserToolbar: View {
     }
 }
 
-private struct ControlButton: View {
+struct ControlButton: View {
     let control: BrowserControl
 
     var body: some View {

@@ -38,10 +38,17 @@
 //   check-target-count-at-least <n>  the same, at least n
 //   check-preview-settled  checks that no pinch preview scales the frame on screen
 //
-// Tabs, each a window of its own; the commands above act on the script's current tab, the first window at the start:
-//   tab <n>                makes the n-th open tab (in the order the windows opened) the current one
-//   check-tabs <n>         waits up to 10 s for n tabs to be open, then checks it
-//   close-tab              closes the current tab's window; the first open tab becomes the current one
+// Windows and their tabs; the commands above act on the script's current tab, the first window's at the start:
+//   tab <n>                makes the n-th open tab of all windows (window by window, in tab bar order) the current one
+//   check-tabs <n>         waits up to 10 s for n tabs to be open in all windows, then checks it
+//   window <n>             makes the tab the n-th window (in the order they opened) shows the current one
+//   check-windows <n>      waits up to 10 s for n windows to be open, then checks it
+//   check-window-tabs <n>  checks that the current tab's window holds n tabs
+//   select-tab <n>         brings the n-th tab of the current tab's window to the front, and makes it the current one
+//   check-selected         checks that the current tab is the one its window shows
+//   close-tab              closes the current tab; the tab its window shows then, or the first open one, is current
+//   close-window           closes the current tab's window, with every tab in it
+//   move-to-new-window     the tab menu's Move to New Window for the current tab, which stays the current one
 //   check-web-content <n>  waits up to 10 s for n WebContent threads to run, then checks it
 //   use                    what using the current tab's window does (a tap, or the window coming to the front)
 //   memory-guard <mb>      sets the memory guard's limit and runs it once now; logs the tab it unloaded, if any
@@ -104,12 +111,54 @@ enum UIScript {
             }
             check("tabs-\(expected)", tabs.browsers.count == expected, detail: "\(tabs.browsers.count) open")
         case "close-tab":
-            guard let browser = current else { return true }
-            browser.closeWindow?()
+            guard let browser = current, let window = browser.window else { return true }
+            window.close(browser)
             for _ in 0..<50 where tabs.browsers.contains(where: { $0 === browser }) {
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            current = tabs.browsers.first
+            current = window.selected ?? tabs.browsers.first
+        case "window":
+            guard let number, tabs.windows.indices.contains(number), let selected = tabs.windows[number].selected else {
+                check("window \(argument)", false, detail: "\(tabs.windows.count) windows open")
+                return true
+            }
+            current = selected
+            log("[script] current window \(number), its tab view \(selected.engine.identifier), \(selected.url)")
+        case "check-windows":
+            let expected = number ?? -1
+            for _ in 0..<100 where tabs.windows.count != expected {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            check("windows-\(expected)", tabs.windows.count == expected, detail: "\(tabs.windows.count) open")
+        case "check-window-tabs":
+            let count = current?.window?.tabs.count ?? -1
+            check("window-tabs-\(argument)", count == (number ?? -2), detail: "\(count) tabs in the window")
+        case "select-tab":
+            guard let window = current?.window, let number, window.tabs.indices.contains(number) else {
+                check("select-tab \(argument)", false, detail: "\(current?.window?.tabs.count ?? 0) tabs in the window")
+                return true
+            }
+            window.select(window.tabs[number])
+            current = window.tabs[number]
+            log("[script] selected tab \(number) of its window: view \(window.tabs[number].engine.identifier), \(window.tabs[number].url)")
+        case "check-selected":
+            check("selected", current?.isSelected == true, detail: current?.isSelected == true ? "in front" : "not in front")
+        case "close-window":
+            guard let window = current?.window else { return true }
+            let before = tabs.windows.count
+            window.dismiss()
+            for _ in 0..<50 where tabs.windows.count == before {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            current = tabs.windows.first?.selected
+        case "move-to-new-window":
+            guard let browser = current, let window = browser.window else { return true }
+            let before = tabs.windows.count
+            window.moveToNewWindow(browser)
+            for _ in 0..<100 where tabs.windows.count == before {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            log("[script] moved; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
         case "check-web-content":
             let expected = number ?? -1
             for _ in 0..<100 where LBEngine.webContentThreadCount != expected {

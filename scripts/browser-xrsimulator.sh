@@ -22,6 +22,8 @@
 #                                  script, until it logs done or this runs out).
 #   SKIP_BUILD=1                   use the app already built.
 #   LADYBIRD_AVP_SCALE=n           pixels per point instead of the window's.
+#   WINDOW_HEIGHT=n                the window's height in points (default 860), lower to
+#                                  get the ornament into the simulator's screenshot.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -59,6 +61,7 @@ SIMCTL_CHILD_LADYBIRD_AVP_START_URL=${START_URL:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_UI_SCRIPT=${UI_SCRIPT:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SHOW_TARGETS=${SHOW_TARGETS:-} \
+SIMCTL_CHILD_LADYBIRD_AVP_WINDOW_HEIGHT=${WINDOW_HEIGHT:-} \
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" > /dev/null
 # A crash marker counts only at the start of a line, where AK's verification
 # and assertion failures, unexpected errors and Rust panics print it. A page's
