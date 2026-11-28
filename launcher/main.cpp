@@ -15,6 +15,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Time.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <Hub/Application.h>
 #include <LibCore/ElapsedTimer.h>
@@ -260,6 +261,12 @@ ErrorOr<int> run(int argc, char** argv)
                 warnln("[launcher] screenshot failed: {}", error);
                 event_loop.quit(1);
             });
+    };
+
+    // The page's title reaches the log, so a script can check what the page's JavaScript computed (the smoke page
+    // puts the clock there) without reading the PNG.
+    view->on_title_change = [](Utf16String const& title) {
+        warnln("[page] title: {}", title);
     };
 
     RefPtr<Core::Timer> settle_timer;

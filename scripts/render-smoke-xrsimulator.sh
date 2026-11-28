@@ -8,7 +8,9 @@
 # Ladybird's resources in build/render-smoke/share/Lagom (where LibWebView
 # looks for them, relative to the executable), and runs it with simctl spawn
 # on a booted Apple Vision Pro simulator. The PNGs land in renders/
-# (gitignored); a render is checked by eye.
+# (gitignored); a render is checked by eye. One thing is checked by script:
+# the local page puts the current year in its title, the launcher logs it,
+# and a year before 2026 (a clock reading zero) fails the run.
 #
 # Usage: scripts/render-smoke-xrsimulator.sh [simulator-udid]
 #   NETWORK_URL=<url>  the network page (default https://example.com/);
@@ -67,9 +69,21 @@ render() {
         rm -f "$png"
         status=0
         xcrun simctl spawn "$UDID" "$STAGE/bin/ladybird-avp-render" "$url" "$png" --timeout-s 30 > "$log" 2>&1 || status=$?
-        if [ "$status" -eq 0 ] && [ -s "$png" ]; then
+        clock=ok
+        if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$name" = local-file ]; then
+            # The local page writes its clock into its title, which the launcher logs. A clock that reads zero
+            # renders as 1970, so anything before 2026 fails the run.
+            year=$(sed -n 's/^\[page\] title: render smoke clock year=\([0-9]*\).*/\1/p' "$log" | tail -1)
+            if [ -z "$year" ] || [ "$year" -lt 2026 ]; then
+                clock=bad
+            fi
+            grep '^\[page\] title: render smoke clock' "$log" | tail -1 | sed "s/^/$name run $i: /"
+        fi
+        if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$clock" = ok ]; then
             pass=$((pass + 1))
             grep '^\[timing\]' "$log" | sed "s/^/$name run $i: /"
+        elif [ "$clock" = bad ]; then
+            echo "$name run $i: FAILED, the page's clock reads year '${year:-none}' (expected 2026 or later), see $log"
         else
             echo "$name run $i: FAILED (exit $status), see $log"
             grep -E 'VERIFICATION FAILED|error|ASSERT' "$log" | head -5

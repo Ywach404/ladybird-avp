@@ -50,7 +50,12 @@
     item.textContent = word;
     list.appendChild(item);
   }
-  document.getElementById("footer").textContent = "footer rewritten by script at " + new Date(0).toISOString();
+  // The current time, not a fixed one: a clock that reads zero or 1970 must show up here.
+  // The title carries it to the launcher's log, where the smoke script checks the year.
+  const now = new Date();
+  document.getElementById("footer").textContent = "footer rewritten by script at " + now.toISOString();
+  document.title = "render smoke clock year=" + now.getUTCFullYear() + " now=" + Date.now()
+    + " timeOrigin=" + performance.timeOrigin + " perf=" + performance.now();
 </script>
 </body>
 </html>
