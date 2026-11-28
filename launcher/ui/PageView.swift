@@ -37,7 +37,11 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private let frameLayer = CALayer()
 
     private var targetViews: [UIView] = []
-    private(set) lazy var targets = PageTargetTracker(engine: engine, pixelsPerPoint: { [unowned self] in self.pixelsPerPoint }) { [unowned self] targets in
+    private(set) lazy var targets = PageTargetTracker(
+        engine: engine,
+        pixelsPerPoint: { [unowned self] in self.pixelsPerPoint },
+        viewSize: { [unowned self] in self.bounds.size }
+    ) { [unowned self] targets in
         self.showTargets(targets)
     }
     // A launch may outline the targets, so that a screenshot shows where the hover effects are.
@@ -131,9 +135,27 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     func pageDidNavigate() {
         targets.discardTargets()
+        // A history.pushState changes the address and may draw nothing new, so the page is asked again here too.
+        targets.pageDidChange()
+    }
+
+    // While a pan, its momentum or a pinch moves the page, the views keep their places but light up nothing, since
+    // the page under them has moved; one of them may be under the touch, so they are not removed until it is over.
+    private func setTargetsLit(_ isLit: Bool) {
+        for view in targetViews {
+            view.hoverStyle?.isEnabled = isLit
+            view.layer.borderWidth = outlinesTargets && isLit ? 2 : 0
+        }
     }
 
     private func showTargets(_ targets: [PageTarget]) {
+        // The tracker never hands over more than its cap; a pool that grew for a dense page shrinks back here.
+        if targetViews.count > max(targets.count, 32) {
+            for view in targetViews[max(targets.count, 32)...] {
+                view.removeFromSuperview()
+            }
+            targetViews.removeLast(targetViews.count - max(targets.count, 32))
+        }
         while targetViews.count < targets.count {
             let view = UIView()
             view.backgroundColor = .clear
@@ -158,6 +180,8 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             view.isHidden = false
         }
     }
+
+    var targetViewPoolSize: Int { targetViews.count }
 
     /// The target views on screen now, in the order the page listed them.
     var shownTargetFrames: [CGRect] {

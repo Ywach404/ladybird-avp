@@ -31,9 +31,20 @@ struct PageTargetReport {
 final class PageTargetTracker {
     /// The most boxes kept: enough for a dense page of links, few enough that the views stay cheap.
     static let maximumTargets = 200
+    /// The most candidates one run looks at, so that a page of a hundred thousand links costs what a long page does.
+    /// On such a page the elements past this many in document order go unlit.
+    static let maximumCandidates = 3000
+    /// How long one run may spend on hit tests (whether a box is under something else), and in all, in the page's
+    /// milliseconds; the interpreter runs it on the page's own thread, so a run that takes long stalls the page.
+    static let occlusionBudgetMilliseconds = 40
+    static let runBudgetMilliseconds = 80
+
+    /// The most bytes an answer may have; 200 boxes take about 8 KB.
+    static let maximumAnswerBytes = 32 * 1024
 
     private let engine: LBEngine
     private let pixelsPerPoint: () -> Double
+    private let viewSize: () -> CGSize
     private let apply: ([PageTarget]) -> Void
 
     private var isRequestInFlight = false
@@ -54,17 +65,27 @@ final class PageTargetTracker {
 
     private(set) var lastReport: PageTargetReport?
 
-    init(engine: LBEngine, pixelsPerPoint: @escaping () -> Double, apply: @escaping ([PageTarget]) -> Void) {
+    init(engine: LBEngine, pixelsPerPoint: @escaping () -> Double, viewSize: @escaping () -> CGSize, apply: @escaping ([PageTarget]) -> Void) {
         self.engine = engine
         self.pixelsPerPoint = pixelsPerPoint
+        self.viewSize = viewSize
         self.apply = apply
     }
+
+    // After an answer that never came (the page was busy past the engine's timeout) or did not read, the page is not
+    // asked again for a while, longer each time, so that runs do not queue up behind a page that is stuck.
+    private var backoff: TimeInterval = 0
+    private var backoffUntil = Date.distantPast
 
     /// A new frame was shown: something on the page may have moved. The page is asked once things settle for a
     /// moment, and at least once a second while it never does (an animation), so that a busy page is not asked at
     /// its frame rate; the script runs in the JavaScript interpreter on the page's own thread.
     func pageDidChange() {
         guard !isSuspended else { return }
+        if Date() < backoffUntil {
+            isStale = true
+            return
+        }
         let now = Date()
         if firstUnansweredChange == nil {
             firstUnansweredChange = now
@@ -80,6 +101,11 @@ final class PageTargetTracker {
     /// its way is for the old page.
     func discardTargets() {
         generation += 1
+        // An answer to a run dropped by a navigation may never come; the next page is asked afresh.
+        isRequestInFlight = false
+        isStale = false
+        backoff = 0
+        backoffUntil = .distantPast
         trailingWork?.cancel()
         firstUnansweredChange = nil
         lastReport = nil
@@ -105,9 +131,27 @@ final class PageTargetTracker {
     }
 
     private func finishRefresh(result: String?, asked: Int, completion: ((PageTargetReport?) -> Void)?) {
+        guard asked == generation else {
+            completion?(nil)
+            return
+        }
         isRequestInFlight = false
         let report = result.flatMap { decode($0) }
-        if asked == generation && !isSuspended, let report {
+        if report == nil {
+            // What the page showed before may have moved since; an answer that cannot be believed lights nothing.
+            lastReport = nil
+            apply([])
+            backoff = min(max(backoff * 2, 2), 60)
+            backoffUntil = Date().addingTimeInterval(backoff)
+            DispatchQueue.main.asyncAfter(deadline: .now() + backoff + 0.01) { [weak self] in
+                guard let self, self.isStale else { return }
+                self.pageDidChange()
+            }
+        } else {
+            backoff = 0
+            backoffUntil = .distantPast
+        }
+        if !isSuspended, let report {
             lastReport = report
             apply(report.targets)
             if report.elementCount != lastLoggedCount {
@@ -115,32 +159,64 @@ final class PageTargetTracker {
                 UIScript.log("[targets] \(report.elementCount) elements, \(report.targets.count) boxes, page took \(String(format: "%.1f", report.pageMilliseconds)) ms")
             }
         }
-        completion?(asked == generation ? report : nil)
-        if isStale {
+        completion?(report)
+        if isStale && report != nil {
             pageDidChange()
         }
     }
 
     private struct Answer: Decodable {
-        var n: Int
+        var n: Double
         var ms: Double
         var r: [[Double]]
     }
 
+    // The collector runs in the page's realm, where the page can replace anything it calls (JSON.stringify,
+    // Math.round, querySelectorAll), so its answer is as trustworthy as the page: every number is checked here, and an
+    // answer of the wrong shape is dropped whole rather than partly believed.
     private func decode(_ json: String) -> PageTargetReport? {
-        guard let answer = try? JSONDecoder().decode(Answer.self, from: Data(json.utf8)) else {
-            UIScript.log("[targets] unreadable answer: \(json.prefix(200))")
+        guard json.utf8.count <= Self.maximumAnswerBytes,
+              let answer = try? JSONDecoder().decode(Answer.self, from: Data(json.utf8)) else {
+            UIScript.log("[targets] dropped an answer that does not read (\(json.utf8.count) bytes)")
             return nil
         }
         let scale = pixelsPerPoint()
-        let targets = answer.r.compactMap { box -> PageTarget? in
-            guard box.count == 6 else { return nil }
-            let frame = CGRect(x: box[0] / scale, y: box[1] / scale, width: box[2] / scale, height: box[3] / scale)
-            // A link's text has no corners of its own; the highlight still reads better rounded a little.
-            let radius = max(box[4] / scale, 6)
-            return PageTarget(frame: frame, cornerRadius: min(radius, frame.height / 2), element: Int(box[5]))
+        let size = viewSize()
+        // A box may hang off the view by this much, as a box cut by the viewport's edge does after rounding.
+        let margin = 64.0
+        guard scale > 0, size.width > 0, size.height > 0,
+              let elementCount = Self.integer(answer.n, in: 0...Self.maximumTargets),
+              answer.ms.isFinite, answer.ms >= 0 else {
+            UIScript.log("[targets] dropped an answer of the wrong shape")
+            return nil
         }
-        return PageTargetReport(targets: targets, elementCount: answer.n, pageMilliseconds: answer.ms)
+        var targets: [PageTarget] = []
+        for box in answer.r.prefix(Self.maximumTargets) {
+            guard box.count == 6, box.allSatisfy(\.isFinite) else { return dropped("a box of the wrong shape") }
+            let frame = CGRect(x: box[0] / scale, y: box[1] / scale, width: box[2] / scale, height: box[3] / scale)
+            guard frame.minX >= -margin, frame.minY >= -margin,
+                  frame.width > 0, frame.height > 0,
+                  frame.maxX <= size.width + margin, frame.maxY <= size.height + margin,
+                  box[4] >= 0,
+                  let element = Self.integer(box[5], in: 0...(Self.maximumTargets - 1)) else {
+                return dropped("a box outside the view")
+            }
+            // A link's text has no corners of its own; the highlight still reads better rounded a little.
+            let radius = min(max(box[4] / scale, 6), frame.height / 2, frame.width / 2)
+            targets.append(PageTarget(frame: frame, cornerRadius: radius, element: element))
+        }
+        return PageTargetReport(targets: targets, elementCount: elementCount, pageMilliseconds: min(answer.ms, 1e6))
+    }
+
+    private func dropped(_ reason: String) -> PageTargetReport? {
+        UIScript.log("[targets] dropped an answer with \(reason)")
+        return nil
+    }
+
+    /// A whole number in the range, or nil: never a trap on a forged 1e300 or NaN.
+    static func integer(_ value: Double, in range: ClosedRange<Int>) -> Int? {
+        guard let integer = Int(exactly: value.rounded()), range.contains(integer) else { return nil }
+        return integer
     }
 
     // The collector, as a function body. It names elements a user acts on (links, controls, things given a click
@@ -158,9 +234,10 @@ final class PageTargetTracker {
         const zoom = viewport ? viewport.scale : 1;
         const width = window.innerWidth, height = window.innerHeight;
         const boxes = [];
-        let elements = 0;
+        let elements = 0, examined = 0;
         for (const element of document.querySelectorAll(selector)) {
-            if (boxes.length >= \(maximumTargets)) break;
+            if (boxes.length >= \(maximumTargets) || ++examined > \(maximumCandidates)) break;
+            if (performance.now() - started > \(runBudgetMilliseconds)) break;
             if (element.disabled) continue;
             let radius = -1, found = false;
             for (const rect of element.getClientRects()) {
@@ -168,8 +245,11 @@ final class PageTargetTracker {
                 if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= width || rect.top >= height) continue;
                 const left = Math.max(rect.left, 0), top = Math.max(rect.top, 0);
                 const right = Math.min(rect.right, width), bottom = Math.min(rect.bottom, height);
-                const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
-                if (!hit || (hit !== element && !element.contains(hit))) continue;
+                // A hit test costs in proportion to the page; past the budget the boxes are kept unchecked.
+                if (performance.now() - started < \(occlusionBudgetMilliseconds)) {
+                    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+                    if (!hit || (hit !== element && !element.contains(hit))) continue;
+                }
                 if (radius < 0) radius = element.localName === 'a' ? 0 : (parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0);
                 const scale = ratio * zoom;
                 boxes.push([Math.round((left - offsetX) * scale), Math.round((top - offsetY) * scale), Math.round((right - left) * scale), Math.round((bottom - top) * scale), Math.round(radius * scale), elements]);

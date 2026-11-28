@@ -61,9 +61,14 @@ final class Browser: NSObject, LBEngineDelegate {
     }
 
     func engineDidChangeLoading(_ isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
+        let didFinish = self.isLoading && !isLoading
         self.isLoading = isLoading
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
+        // A load that ends may leave targets a run dropped during the navigation never found.
+        if didFinish {
+            pageView?.targets.pageDidChange()
+        }
     }
 
     func engineDidChangeZoomLevel(_ zoomLevel: Double) {
