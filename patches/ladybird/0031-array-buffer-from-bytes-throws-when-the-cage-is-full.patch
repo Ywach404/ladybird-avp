@@ -6,7 +6,7 @@ rather than abort:
 - Response and Request arrayBuffer() and bytes(), and Blob arrayBuffer(),
   bytes() and text(), reject their promise with it;
 - Blob stream() and a body extracted from bytes error the stream with it,
-  which a read rejects with;
+  which a read rejects with, and the body's stream is then not closed;
 - a binary WebSocket message fails the connection (error and close
   events, code 1009) rather than lose the message silently, as the
   specification has no failure there;
@@ -63,19 +63,22 @@ rather than abort:
  }
 --- a/Libraries/LibWeb/Fetch/BodyInit.cpp
 +++ b/Libraries/LibWeb/Fetch/BodyInit.cpp
-@@ -180,10 +180,16 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
+@@ -179,15 +179,24 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
+ 
          // Whenever one or more bytes are available and stream is not errored, enqueue the result of creating a
          // Uint8Array from the available bytes into stream.
++        // NB: The bytes go into the primitive storage cage, which the whole process shares and a page can fill. The
++        //     specification has no failure here, so a stream without room for its chunk errors with the RangeError,
++        //     which a read of it rejects with, and is not closed.
++        bool chunk_failed = false;
          if (!bytes.is_empty() && !stream->is_errored()) {
-+            // NB: The bytes go into the primitive storage cage, which the whole process shares and a page can fill.
-+            //     The specification has no failure here, so a stream without room for its chunk errors with the
-+            //     RangeError, which a read of it rejects with.
              auto array_buffer = JS::ArrayBuffer::create(realm, move(bytes));
 -            auto chunk = JS::Uint8Array::create(realm, array_buffer->byte_length(), *array_buffer);
 -
 -            stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
 +            if (array_buffer.is_error()) {
 +                stream->error(array_buffer.error_value());
++                chunk_failed = true;
 +            } else {
 +                auto chunk = JS::Uint8Array::create(realm, array_buffer.value()->byte_length(), *array_buffer.value());
 +                stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
@@ -83,6 +86,12 @@ rather than abort:
          }
  
          // When running action is done, close stream.
+-        stream->close();
++        if (!chunk_failed)
++            stream->close();
+     }
+ 
+     // 13. Let body be a body whose stream is stream, source is source, and length is length.
 --- a/Libraries/LibWeb/FileAPI/Blob.cpp
 +++ b/Libraries/LibWeb/FileAPI/Blob.cpp
 @@ -154,7 +154,11 @@ static GC::Ref<Streams::ReadableStream> get_stream(JS::Realm& realm, ReadonlyByt
