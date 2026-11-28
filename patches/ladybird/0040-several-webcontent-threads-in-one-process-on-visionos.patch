@@ -219,7 +219,7 @@
      return *vm;
 --- a/Libraries/LibWeb/Bindings/MainThreadVM.h
 +++ b/Libraries/LibWeb/Bindings/MainThreadVM.h
-@@ -65,6 +65,33 @@
+@@ -65,6 +65,48 @@
  // How many agents other than the window agent are alive in this process, on any thread.
  WEB_API size_t worker_agent_count();
  
@@ -234,6 +234,21 @@
 +// While the window agent's VM is destroyed, the agent is gone but the cells of its heap are finalized, and some of them
 +// still reach the event loop, whose cell lives until the heap's memory goes.
 +WEB_API HTML::EventLoop* event_loop_of_window_agent_being_shut_down();
++#endif
++
++#if defined(AK_OS_VISIONOS)
++// Empties a container of weak pointers that the calling thread keeps for its agent, before the agent's heap goes: a
++// weak pointer that outlives its heap keeps the heap's block of weak pointers, which the heap then leaks.
++template<typename Container>
++void clear_before_this_agent_shuts_down(Container& container, bool& registered)
++{
++    if (exchange(registered, true))
++        return;
++    before_this_agent_shuts_down([&container, &registered] {
++        container.clear();
++        registered = false;
++    });
++}
 +#endif
 +
 +// A root that lives as long as the agent of the thread that first asks for it: as long as the process, where a window
@@ -526,13 +541,25 @@
      u32 m_throw_on_dynamic_markup_insertion_counter { 0 };
 --- a/Libraries/LibWeb/DOM/Element.cpp
 +++ b/Libraries/LibWeb/DOM/Element.cpp
-@@ -7200,7 +7200,8 @@
+@@ -27,6 +27,7 @@
+ #include <LibUnicode/CharacterTypes.h>
+ #include <LibUnicode/Locale.h>
+ #include <LibWeb/Bindings/CSS.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/Sanitizer.h>
+ #include <LibWeb/Bindings/Window.h>
+ #include <LibWeb/Bindings/Wrappable.h>
+@@ -7200,7 +7201,12 @@
  
  static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_element_array_caches()
  {
 -    static NeverDestroyed<GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>> caches;
 +    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>> caches;
++#if defined(AK_OS_VISIONOS)
++    static thread_local bool s_clear_registered = false;
++    Bindings::clear_before_this_agent_shuts_down(*caches, s_clear_registered);
++#endif
      return *caches;
  }
  
@@ -546,7 +573,7 @@
  #include <LibWeb/Bindings/Node.h>
  #include <LibWeb/Bindings/Sanitizer.h>
  #include <LibWeb/CSS/ComputedValues.h>
-@@ -156,15 +157,34 @@
+@@ -156,15 +157,40 @@
      u32 next_free { 0 };
  };
  
@@ -563,6 +590,12 @@
  {
 +    if (!s_node_directory) {
 +        s_node_directory = new Vector<NodeDirectorySlot> { NodeDirectorySlot {} };
++        // NB: A weak pointer that outlives its heap keeps the heap's block of weak pointers, which the heap then leaks.
++        //     The nodes free their slots as they are finalized, but not every node is.
++        Bindings::before_this_agent_shuts_down([] {
++            for (auto& slot : *s_node_directory)
++                slot.node = nullptr;
++        });
 +        Bindings::after_this_agent_shut_down([] {
 +            delete exchange(s_node_directory, nullptr);
 +            s_oldest_free_node_directory_slot = 0;
@@ -585,7 +618,7 @@
  
  static u32 allocate_node_directory_slot(Node& node)
  {
-@@ -508,7 +528,8 @@
+@@ -508,7 +534,8 @@
      return const_cast<ParentNode*>(as_if<ParentNode>(node.root()));
  }
  
@@ -699,37 +732,73 @@
      if (timer->is_active() && s_next_discard_of_idle_frames <= deadline)
 --- a/Libraries/LibWeb/HTML/CustomElements/CustomElementAlgorithms.cpp
 +++ b/Libraries/LibWeb/HTML/CustomElements/CustomElementAlgorithms.cpp
-@@ -42,7 +42,8 @@
+@@ -12,6 +12,7 @@
+ #include <LibJS/Runtime/FunctionObject.h>
+ #include <LibJS/Runtime/PrimitiveString.h>
+ #include <LibJS/Runtime/VM.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/PlatformObject.h>
+ #include <LibWeb/Bindings/Wrappable.h>
+ #include <LibWeb/Bindings/WrapperWorld.h>
+@@ -42,7 +43,12 @@
  
  static Vector<CustomElementDefinitionPrototypeCacheEntry>& custom_element_definition_prototype_cache()
  {
 -    static NeverDestroyed<Vector<CustomElementDefinitionPrototypeCacheEntry>> cache;
 +    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<Vector<CustomElementDefinitionPrototypeCacheEntry>> cache;
++#if defined(AK_OS_VISIONOS)
++    static thread_local bool s_clear_registered = false;
++    Bindings::clear_before_this_agent_shuts_down(*cache, s_clear_registered);
++#endif
      return *cache;
  }
  
 --- a/Libraries/LibWeb/HTML/CustomElements/CustomStateSet.cpp
 +++ b/Libraries/LibWeb/HTML/CustomElements/CustomStateSet.cpp
-@@ -61,7 +61,8 @@
+@@ -8,6 +8,7 @@
+ #include <LibGC/Heap.h>
+ #include <LibJS/Runtime/PrimitiveString.h>
+ #include <LibJS/Runtime/Set.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/WrapperWorld.h>
+ #include <LibWeb/CSS/Invalidation/CustomElementInvalidator.h>
+ #include <LibWeb/DOM/Element.h>
+@@ -61,7 +62,12 @@
  
  static WrapperWorldWeakValueCacheMap<HTML::CustomStateSet const, JS::Set>& custom_state_set_caches()
  {
 -    static NeverDestroyed<WrapperWorldWeakValueCacheMap<HTML::CustomStateSet const, JS::Set>> caches;
 +    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<WrapperWorldWeakValueCacheMap<HTML::CustomStateSet const, JS::Set>> caches;
++#if defined(AK_OS_VISIONOS)
++    static thread_local bool s_clear_registered = false;
++    Bindings::clear_before_this_agent_shuts_down(*caches, s_clear_registered);
++#endif
      return *caches;
  }
  
 --- a/Libraries/LibWeb/HTML/ElementInternals.cpp
 +++ b/Libraries/LibWeb/HTML/ElementInternals.cpp
-@@ -394,7 +394,8 @@
+@@ -10,6 +10,7 @@
+ #include <LibJS/Runtime/Array.h>
+ #include <LibWeb/Bindings/ElementInternals.h>
+ #include <LibWeb/Bindings/Intrinsics.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/WrapperWorld.h>
+ #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
+ #include <LibWeb/DOM/Document.h>
+@@ -394,7 +395,12 @@
  
  static GC::WeakHashMap<HTML::ElementInternals, PerElementInternalsReflectedArrayCache>& reflected_element_array_caches()
  {
 -    static NeverDestroyed<GC::WeakHashMap<HTML::ElementInternals, PerElementInternalsReflectedArrayCache>> caches;
 +    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashMap<HTML::ElementInternals, PerElementInternalsReflectedArrayCache>> caches;
++#if defined(AK_OS_VISIONOS)
++    static thread_local bool s_clear_registered = false;
++    Bindings::clear_before_this_agent_shuts_down(*caches, s_clear_registered);
++#endif
      return *caches;
  }
  
@@ -1135,13 +1204,25 @@
  {
 --- a/Libraries/LibWeb/HTML/Window.cpp
 +++ b/Libraries/LibWeb/HTML/Window.cpp
-@@ -266,7 +266,8 @@
+@@ -24,6 +24,7 @@
+ #include <LibURL/RustIntegration.h>
+ #include <LibWeb/Bindings/IdleRequest.h>
+ #include <LibWeb/Bindings/Intrinsics.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/PlatformObject.h>
+ #include <LibWeb/Bindings/PrincipalHostDefined.h>
+ #include <LibWeb/Bindings/Window.h>
+@@ -266,7 +267,12 @@
  
  static GC::WeakHashSet<Window>& all_windows()
  {
 -    static NeverDestroyed<GC::WeakHashSet<Window>> windows;
 +    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashSet<Window>> windows;
++#if defined(AK_OS_VISIONOS)
++    static thread_local bool s_clear_registered = false;
++    Bindings::clear_before_this_agent_shuts_down(*windows, s_clear_registered);
++#endif
      return *windows;
  }
  
@@ -1297,17 +1378,29 @@
  #include <AK/NeverDestroyed.h>
  #include <AK/ScopeGuard.h>
  #include <LibAudio/RecordStream.h>
-@@ -50,7 +51,8 @@
+@@ -14,6 +15,7 @@
+ #include <LibJS/Runtime/ExternalMemory.h>
+ #include <LibMedia/Sinks/AudioOutputFactory.h>
+ #include <LibMediaClient/RemotePlaybackManager.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/ComputedValues.h>
+ #include <LibWeb/Compositor/CompositorHost.h>
+ #include <LibWeb/DOM/Document.h>
+@@ -50,7 +52,12 @@
  
  static GC::Ref<SVGDecodedImageData::SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host_page)
  {
 -    static NeverDestroyed<GC::WeakHashMap<Page, SVGDecodedImageData::SVGPageClient>> page_clients;
 +    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
 +    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashMap<Page, SVGDecodedImageData::SVGPageClient>> page_clients;
++#if defined(AK_OS_VISIONOS)
++    static thread_local bool s_clear_registered = false;
++    Bindings::clear_before_this_agent_shuts_down(*page_clients, s_clear_registered);
++#endif
      if (auto* page_client = page_clients->get(host_page))
          return *page_client;
  
-@@ -203,7 +205,8 @@
+@@ -203,7 +210,8 @@
  
  u64 SVGDecodedImageData::next_vector_content_identity()
  {

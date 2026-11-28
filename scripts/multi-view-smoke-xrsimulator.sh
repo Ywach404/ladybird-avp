@@ -15,6 +15,7 @@
 # Usage: scripts/multi-view-smoke-xrsimulator.sh [simulator-udid]
 #   SKIP_BUILD=1   use the app already built.
 #   CYCLES=n       create and destroy cycles (default 10).
+#   CYCLE_PAGE=p   the page each cycle opens: heavy.html (default) or colors.html.
 #   TSAN=1         the app built with ThreadSanitizer (TSAN=1 scripts/build-app.sh,
 #                  into build/app-xrsimulator-tsan); its reports go to the log.
 #
@@ -49,7 +50,7 @@ status=0
 # TSan's report, if any, goes to the log beside the test's own lines; halt_on_error=0 keeps the run going so that
 # every report is seen, and the run fails at the end if there was one.
 SIMCTL_CHILD_TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 history_size=4" \
-    xcrun simctl spawn "$UDID" "$APP/ladybird-avp" --multi-view-smoke "$RENDERS" "$ROOT/tests/multi-view" "$CYCLES" > "$LOG" 2>&1 || status=$?
+    xcrun simctl spawn "$UDID" "$APP/ladybird-avp" --multi-view-smoke "$RENDERS" "$ROOT/tests/multi-view" "$CYCLES" "${CYCLE_PAGE:-heavy.html}" > "$LOG" 2>&1 || status=$?
 
 grep -E '^\[smoke\]|^\[memory\]|VERIFICATION FAILED|ASSERTION FAILED|panicked at|WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer' "$LOG" || true
 races=$(grep -c 'WARNING: ThreadSanitizer' "$LOG" || true)

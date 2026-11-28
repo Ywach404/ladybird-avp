@@ -10,7 +10,8 @@
  * Each page fills its background with a color of its own, which the test reads back from the corner of each view's
  * frame: a frame that showed another view's page fails the run, whatever the PNGs look like.
  *
- * Usage (scripts/multi-view-smoke-xrsimulator.sh): ladybird-avp --multi-view-smoke <out-dir> <pages-dir> [cycles]
+ * Usage (scripts/multi-view-smoke-xrsimulator.sh): ladybird-avp --multi-view-smoke <out-dir> <pages-dir> [cycles [page]]
+ * where page is the one each cycle opens: heavy.html (the default) or colors.html.
  * writes <out-dir>/multi-view-<name>.png, and logs to stderr.
  */
 
@@ -26,6 +27,7 @@
 #import <ImageIO/ImageIO.h>
 
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <unistd.h>
 
 #include <functional>
@@ -43,6 +45,24 @@ double footprint_megabytes()
     if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
         return -1;
     return static_cast<double>(info.phys_footprint) / (1024.0 * 1024.0);
+}
+
+// What the system's malloc holds and how many threads the process has, beside the footprint: a WebContent thread that
+// does not end shows in the count.
+std::string memory_breakdown()
+{
+    malloc_statistics_t statistics {};
+    malloc_zone_statistics(nullptr, &statistics);
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t thread_count = 0;
+    if (task_threads(mach_task_self(), &threads, &thread_count) == KERN_SUCCESS) {
+        for (mach_msg_type_number_t i = 0; i < thread_count; ++i)
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), thread_count * sizeof(thread_act_t));
+    }
+    char line[200];
+    snprintf(line, sizeof(line), "system malloc %.1f MB, %u threads", statistics.size_in_use / (1024.0 * 1024.0), thread_count);
+    return line;
 }
 
 size_t web_content_threads()
@@ -101,6 +121,7 @@ RGB pixel_of(CGImageRef image, size_t x, size_t y)
 @property (nonatomic) int framesAtTitle;
 @property (nonatomic) BOOL lostWebContent;
 - (CGImageRef)latestFrame;
+- (void)forgetFrame;
 @end
 
 @implementation SmokeView {
@@ -116,6 +137,13 @@ RGB pixel_of(CGImageRef image, size_t x, size_t y)
 - (CGImageRef)latestFrame
 {
     return _latestFrame;
+}
+
+- (void)forgetFrame
+{
+    if (_latestFrame)
+        CGImageRelease(_latestFrame);
+    _latestFrame = nullptr;
 }
 
 - (BOOL)hasLoaded
@@ -199,6 +227,7 @@ struct Smoke {
     std::string out_dir;
     std::string pages_dir;
     int cycles { 10 };
+    NSString* cycle_page { @"heavy.html" };
     int failures { 0 };
 
     void fail(std::string const& what)
@@ -223,6 +252,8 @@ struct Smoke {
     {
         warnln("[smoke] {:>6} ms  destroying view {} ({})", launch_clock().elapsed_milliseconds(), smoke_view.view.identifier, smoke_view.name.UTF8String);
         [LBEngine.shared destroyView:smoke_view.view];
+        // NB: The test's own copy of the view's last frame would otherwise count against the footprint it measures.
+        [smoke_view forgetFrame];
     }
 
     // Writes the view's newest frame, and checks that its corner shows the color of its own page.
@@ -335,21 +366,40 @@ struct Smoke {
 
         std::vector<double> after_cycle;
         for (int cycle = 1; cycle <= cycles; ++cycle) {
-            auto* view = open([NSString stringWithFormat:@"cycle-%d", cycle], @"heavy.html", @"multi C heavy", green);
-            wait_for_load({ view }, 60);
-            auto with_view = footprint_megabytes();
-            close(view);
-            wait_for_web_content_threads(0, 30);
-            settle(1);
-            auto after = footprint_megabytes();
-            after_cycle.push_back(after);
-            warnln("[memory] cycle {}: with the view {:.1} MB, after it closed {:.1} MB", cycle, with_view, after);
+            // NB: A pool per cycle, so that nothing the test itself made in a cycle outlives it.
+            @autoreleasepool {
+                bool const heavy = [cycle_page isEqualToString:@"heavy.html"];
+                auto* view = open([NSString stringWithFormat:@"cycle-%d", cycle], cycle_page, heavy ? @"multi C heavy" : @"multi B colors", heavy ? green : red);
+                wait_for_load({ view }, 60);
+                auto with_view = footprint_megabytes();
+                close(view);
+                wait_for_web_content_threads(0, 30);
+                settle(1);
+                auto after = footprint_megabytes();
+                after_cycle.push_back(after);
+                warnln("[memory] cycle {}: with the view {:.1} MB, after it closed {:.1} MB ({})", cycle, with_view, after, memory_breakdown().c_str());
+            }
         }
         if (!after_cycle.empty()) {
             auto first = after_cycle.front();
             auto last = after_cycle.back();
             warnln("[memory] {} cycles: no views {:.1} MB, after the first {:.1} MB, after the last {:.1} MB, {:.2} MB per cycle from the first to the last",
                 cycles, with_no_view, first, last, cycles > 1 ? (last - first) / (cycles - 1) : 0.0);
+
+            // LibGC keeps the blocks a heap gave up for a while before their pages go back to the system, and only a
+            // collection in some heap sends them back. So the same footprint again once that has happened: after a
+            // wait longer than that while, and a light view that collects once.
+            settle(8);
+            @autoreleasepool {
+                auto* view = open(@"after-idle", @"colors.html", @"multi B colors", red);
+                wait_for_load({ view }, 60);
+                close(view);
+                wait_for_web_content_threads(0, 30);
+            }
+            settle(2);
+            auto after_idle = footprint_megabytes();
+            warnln("[memory] after an idle wait and one light view: {:.1} MB, {:.2} MB per cycle above the first ({})",
+                after_idle, cycles > 1 ? (after_idle - first) / (cycles - 1) : 0.0, memory_breakdown().c_str());
         }
 
         // 5. What one more view costs: one, two and three of them on the heavy page.
@@ -388,6 +438,8 @@ extern "C" int ladybird_avp_multi_view_smoke(int argc, char** argv)
     smoke.pages_dir = argv[3];
     if (argc > 4)
         smoke.cycles = atoi(argv[4]);
+    if (argc > 5)
+        smoke.cycle_page = [NSString stringWithUTF8String:argv[5]];
     int result = 0;
     @autoreleasepool {
         result = smoke.run();

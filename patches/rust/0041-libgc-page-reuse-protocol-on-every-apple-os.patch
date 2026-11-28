@@ -1,0 +1,62 @@
+--- a/Libraries/LibGC/Rust/src/os.rs
++++ b/Libraries/LibGC/Rust/src/os.rs
+@@ -14,10 +14,11 @@
+ mod platform {
+     use core::ptr::NonNull;
+ 
+-    // Tags the heap's memory on macOS, as Core::System does, so that tools like vmmap show it apart from malloc.
+-    #[cfg(target_os = "macos")]
++    // Tags the heap's memory on macOS, as Core::System does, so that tools like vmmap show it apart from malloc. Every
++    // Apple OS has the tags; the visionOS port runs on one.
++    #[cfg(target_vendor = "apple")]
+     const MEMORY_TAG: i32 = 241 << 24;
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(target_vendor = "apple"))]
+     const MEMORY_TAG: i32 = -1;
+ 
+     pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
+@@ -112,15 +113,17 @@
+         if !is_whole_pages(address, size) {
+             return;
+         }
+-        // NB: macOS has a paired protocol for this, which its accounting of resident memory understands.
+-        #[cfg(target_os = "macos")]
++        // NB: macOS has a paired protocol for this, which its accounting of resident memory understands. So has every
++        //     Apple OS: on visionOS, MADV_DONTNEED leaves the pages in the app's footprint, and a closed tab's blocks
++        //     stayed counted against the app's memory limit.
++        #[cfg(target_vendor = "apple")]
+         madvise(address, size, libc::MADV_FREE_REUSABLE, "madvise(MADV_FREE_REUSABLE)");
+         // NB: MADV_FREE keeps the pages mapped until the kernel needs them, so a block reused before then takes no
+         //     page fault.
+         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+         madvise(address, size, libc::MADV_FREE, "madvise(MADV_FREE)");
+         #[cfg(not(any(
+-            target_os = "macos",
++            target_vendor = "apple",
+             target_os = "linux",
+             target_os = "android",
+             target_os = "freebsd"
+@@ -149,9 +152,9 @@
+     ///
+     /// The range must be committed memory that was discarded, or that mark_reusable() was called on.
+     pub unsafe fn reuse(address: NonNull<u8>, size: usize) {
+-        #[cfg(target_os = "macos")]
++        #[cfg(target_vendor = "apple")]
+         madvise(address, size, libc::MADV_FREE_REUSE, "madvise(MADV_FREE_REUSE)");
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(not(target_vendor = "apple"))]
+         let _ = (address, size);
+     }
+ 
+@@ -160,9 +163,9 @@
+     /// The range must be committed memory that holds nothing yet.
+     pub unsafe fn mark_reusable(address: NonNull<u8>, size: usize) {
+         // NB: So that reuse() pairs with this when the blocks of a new chunk are handed out.
+-        #[cfg(target_os = "macos")]
++        #[cfg(target_vendor = "apple")]
+         madvise(address, size, libc::MADV_FREE_REUSABLE, "madvise(MADV_FREE_REUSABLE)");
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(not(target_vendor = "apple"))]
+         let _ = (address, size);
+     }
+ }
