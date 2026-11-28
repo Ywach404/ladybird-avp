@@ -1,0 +1,17 @@
+diff -ru a/ports/openssl/unix/portfile.cmake b/ports/openssl/unix/portfile.cmake
+--- a/ports/openssl/unix/portfile.cmake
++++ b/ports/openssl/unix/portfile.cmake
+@@ -77,6 +77,13 @@
+     endif()
+     # disable that makes linkage error (e.g. require stderr usage)
+     list(APPEND CONFIGURE_OPTIONS no-ui)
++elseif(VCPKG_TARGET_IS_VISIONOS)
++    # OpenSSL has no visionOS configuration. darwin64-arm64 is the plain
++    # Apple arm64 one (Mach-O, the ios64 perlasm flavour, no SDK lookup of
++    # its own), and the triplet's --target triple and sysroot pick visionOS.
++    set(OPENSSL_ARCH darwin64-arm64)
++    # As for iOS: the UI method needs a terminal.
++    list(APPEND CONFIGURE_OPTIONS no-ui)
+ elseif(VCPKG_TARGET_IS_TVOS OR VCPKG_TARGET_IS_WATCHOS)
+     set(OPENSSL_ARCH iphoneos-cross)
+     # disable that makes linkage error (e.g. require stderr usage)

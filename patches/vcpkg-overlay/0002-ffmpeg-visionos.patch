@@ -1,0 +1,19 @@
+diff -ru a/Meta/CMake/vcpkg/overlay-ports/ffmpeg/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/ffmpeg/portfile.cmake
+--- a/Meta/CMake/vcpkg/overlay-ports/ffmpeg/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/ffmpeg/portfile.cmake
+@@ -60,6 +60,15 @@
+     string(APPEND OPTIONS " --target-os=darwin --enable-appkit --enable-avfoundation --enable-coreimage --enable-audiotoolbox --enable-videotoolbox")
+ elseif(VCPKG_TARGET_IS_IOS)
+     string(APPEND OPTIONS " --enable-avfoundation --enable-coreimage --enable-videotoolbox")
++elseif(VCPKG_TARGET_IS_VISIONOS)
++    # visionOS: darwin, with none of the macOS framework integrations.
++    # FFmpeg's videotoolbox hwaccel sets kCVPixelBufferOpenGLESCompatibilityKey
++    # under TARGET_OS_IPHONE, which visionOS marks unavailable, and Ladybird
++    # does not use it anyway: LibMediaCodecs drives VideoToolbox itself and
++    # uses FFmpeg for software decoding. The triplet's flags already carry
++    # --target=<triple> and -isysroot, which configure takes from CFLAGS and
++    # LDFLAGS, so nothing like the iOS block below is needed.
++    string(APPEND OPTIONS " --target-os=darwin")
+ elseif(VCPKG_CMAKE_SYSTEM_NAME STREQUAL "Android")
+     string(APPEND OPTIONS " --target-os=android --enable-jni --enable-mediacodec")
+ elseif(VCPKG_CMAKE_SYSTEM_NAME STREQUAL "QNX")

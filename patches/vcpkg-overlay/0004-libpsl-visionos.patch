@@ -1,0 +1,21 @@
+diff -ru a/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake
+--- a/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/libpsl/portfile.cmake
+@@ -27,6 +27,17 @@
+     message(FATAL_ERROR "At least one of libidn2 and libicu should be selected.")
+ endif()
+ 
++if(VCPKG_TARGET_IS_VISIONOS)
++    # meson.build compiles and runs a small program with the build machine's
++    # compiler to stamp the copyright date. In a cross build vcpkg passes a
++    # native file that names no compiler or archiver, so name the Mac's own;
++    # meson merges it over vcpkg's.
++    set(libpsl_native "${CURRENT_BUILDTREES_DIR}/meson-native-build-machine.ini")
++    file(WRITE "${libpsl_native}" "[binaries]\nc = '/usr/bin/cc'\nar = '/usr/bin/ar'\n")
++    set(VCPKG_MESON_NATIVE_FILE_RELEASE "${libpsl_native}")
++    set(VCPKG_MESON_NATIVE_FILE_DEBUG "${libpsl_native}")
++endif()
++
+ vcpkg_configure_meson(
+     SOURCE_PATH "${SOURCE_PATH}"
+     OPTIONS

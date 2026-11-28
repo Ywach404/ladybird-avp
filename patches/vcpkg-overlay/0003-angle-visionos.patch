@@ -1,0 +1,73 @@
+diff -ru a/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/CMakeLists.txt b/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/CMakeLists.txt
+--- a/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/CMakeLists.txt
++++ b/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/CMakeLists.txt
+@@ -81,7 +81,10 @@
+ # VCPKG EDIT: modified block
+ if (APPLE)
+     set(is_apple TRUE)
+-    if (IOS)
++    # visionOS is an iOS-family target to ANGLE: its sources check
++    # ANGLE_PLATFORM_VISIONOS inside the iOS paths, and the gni files only
++    # know is_mac and is_ios. CMake sets IOS for iOS alone.
++    if (IOS OR CMAKE_SYSTEM_NAME STREQUAL "visionOS")
+         set(is_ios TRUE)
+         if (USE_OPENGL)
+             set(angle_enable_eagl TRUE)
+diff -ru a/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake b/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake
+--- a/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/angle/cmake-buildsystem/PlatformMac.cmake
+@@ -1,5 +1,20 @@
+ find_package(ZLIB REQUIRED)
+ 
++if(is_ios)
++    # iOS family (visionOS here): no IOKit or Quartz umbrella, and the GPU
++    # info comes from SystemInfo_ios rather than the IOKit registry walk.
++    list(APPEND ANGLE_SOURCES
++        ${libangle_gpu_info_util_ios_sources}
++        ${libangle_gpu_info_util_sources}
++    )
++
++    list(APPEND ANGLEGLESv2_LIBRARIES
++        "-framework CoreGraphics"
++        "-framework Foundation"
++        "-framework IOSurface"
++        "-framework QuartzCore"
++    )
++else()
+ list(APPEND ANGLE_SOURCES
+     ${libangle_gpu_info_util_mac_sources}
+     ${libangle_gpu_info_util_sources}
+@@ -13,6 +28,7 @@
+     "-framework IOSurface"
+     "-framework Quartz"
+ )
++endif()
+ 
+ # Metal backend
+ if(USE_METAL)
+diff -ru a/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake
+--- a/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/angle/portfile.cmake
+@@ -23,7 +23,9 @@
+   if (NOT VCPKG_TARGET_IS_MINGW)
+     set(ANGLE_USE_D3D11_COMPOSITOR_NATIVE_WINDOW "ON")
+   endif()
+-elseif (VCPKG_TARGET_IS_OSX)
++elseif (VCPKG_TARGET_IS_OSX OR VCPKG_TARGET_IS_VISIONOS)
++  # visionOS takes the Apple port; PlatformMac.cmake picks the iOS-family
++  # sources for it, as ANGLE's gn build does for target_os="ios".
+   set(ANGLE_BUILDSYSTEM_PORT "Mac")
+ elseif (VCPKG_TARGET_IS_LINUX)
+   set(ANGLE_BUILDSYSTEM_PORT "Linux")
+diff -ru a/Meta/CMake/vcpkg/overlay-ports/angle/vcpkg.json b/Meta/CMake/vcpkg/overlay-ports/angle/vcpkg.json
+--- a/Meta/CMake/vcpkg/overlay-ports/angle/vcpkg.json
++++ b/Meta/CMake/vcpkg/overlay-ports/angle/vcpkg.json
+@@ -28,7 +28,7 @@
+   "features": {
+     "metal": {
+       "description": "Metal support for angle",
+-      "supports": "osx | ios"
++      "supports": "osx | ios | visionos"
+     }
+   }
+ }

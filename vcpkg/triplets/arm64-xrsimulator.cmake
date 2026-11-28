@@ -40,3 +40,9 @@ set(ENV{PKG_CONFIG_LIBDIR} "/var/empty")
 
 # The spike only needs release libraries; a debug pass doubles every build.
 set(VCPKG_BUILD_TYPE release)
+
+# CMake builds every executable as an app bundle on Apple's embedded
+# platforms, and ports that also build command line tools (libwebp's
+# img2webp and webpmux) then fail at configure: "install TARGETS given no
+# BUNDLE DESTINATION". Plain executables are what a port's tools are.
+set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DCMAKE_MACOSX_BUNDLE=OFF)

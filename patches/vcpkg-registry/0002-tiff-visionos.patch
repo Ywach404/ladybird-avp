@@ -1,0 +1,18 @@
+diff -ru a/ports/tiff/portfile.cmake b/ports/tiff/portfile.cmake
+--- a/ports/tiff/portfile.cmake
++++ b/ports/tiff/portfile.cmake
+@@ -31,6 +31,14 @@
+         zstd    CMAKE_REQUIRE_FIND_PACKAGE_ZSTD
+ )
+ 
++# libtiff 4.7.2 builds an Apple framework by default on every Apple platform
++# but macOS, so on visionOS the static archive landed in lib/tiff.framework
++# and the installed libtiff-4.pc (-ltiff) pointed at nothing. A plain
++# library is what vcpkg's layout expects.
++if(VCPKG_TARGET_IS_VISIONOS)
++    list(APPEND FEATURE_OPTIONS -Dtiff-framework=OFF)
++endif()
++
+ vcpkg_cmake_configure(
+     SOURCE_PATH "${SOURCE_PATH}"
+     OPTIONS
