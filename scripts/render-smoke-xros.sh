@@ -48,12 +48,17 @@ echo "device $DEVICE"
 # A locked headset (not worn) accepts an install but blocks every launch for
 # minutes and then fails with CoreDeviceError 3, "connection was
 # invalidated", so a launch is not attempted, or retried, until it is
-# unlocked.
-lock_state=$(xcrun devicectl device info lockState --device "$DEVICE" 2>&1 || true)
-if printf '%s\n' "$lock_state" | grep -q 'passcodeRequired: true'; then
-    echo "the headset is locked: put it on and unlock it" >&2
-    exit 1
-fi
+# unlocked. It is checked before the install and before every launch call,
+# since the headset can lock again mid-run when it is taken off. A lock state
+# that cannot be read is not taken as locked.
+stop_if_locked() {
+    lock_state=$(xcrun devicectl device info lockState --device "$DEVICE" 2>&1 || true)
+    if printf '%s\n' "$lock_state" | grep -q 'passcodeRequired: true'; then
+        echo "the headset is locked: put it on and unlock it" >&2
+        exit 1
+    fi
+}
+stop_if_locked
 start=$(date +%s)
 xcrun devicectl device install app --device "$DEVICE" "$APP" > "$STAGE/install.log" 2>&1 \
     || { cat "$STAGE/install.log"; exit 1; }
@@ -77,11 +82,12 @@ render() {
     # The launch call itself has once blocked for minutes before the process
     # ran (cause not known), so the render's wait starts once it returns.
     # A launch call from this script has failed with CoreDeviceError 3,
-    # "connection was invalidated", where the same command by hand worked
-    # (cause not known), so a failed launch call is retried a few times.
+    # "connection was invalidated"; a locked headset caused it (stop_if_locked
+    # ends the run then), and other failures are retried a few times.
     launch_start=$(date +%s)
     run=$name-$(date +%s)-$$
     attempt=1
+    stop_if_locked
     until xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
             --environment-variables "{\"LADYBIRD_AVP_RUN\": \"$run\"}" "$BUNDLE_ID" "$name" "$page" --timeout-s 60 "$@" \
             > "$STAGE/$name-launch.log" 2>&1; do
@@ -92,6 +98,7 @@ render() {
         fi
         attempt=$((attempt + 1))
         sleep 3
+        stop_if_locked
     done
     started=$(date +%s)
     echo "$name: launched (the launch call took $(( started - launch_start )) s)"
