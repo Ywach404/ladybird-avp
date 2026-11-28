@@ -51,3 +51,15 @@ target_link_libraries(ladybird-avp-render PRIVATE hubservice hubipc LibWebView L
 # One of the template executables carries the library warning set, which flags the globals in the service mains that
 # their own executables are compiled without it for.
 target_compile_options(ladybird-avp-render PRIVATE -Wno-exit-time-destructors)
+
+# The same launcher as an app's executable, for the headset (scripts/render-smoke-xros.sh puts it in a bundle). An app
+# is launched, not run with a command line, so app_main.cpp maps a launch onto the launcher's arguments and paths the
+# app can use, then calls the launcher's main(), renamed for this target (render_main_for_app.cpp). Every other setting
+# is copied from the launcher target, so the two cannot drift.
+add_executable(ladybird-avp-render-app app_main.cpp render_main_for_app.cpp ${service_mains} ${service_sandboxes})
+foreach (property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
+    get_target_property(values ladybird-avp-render ${property})
+    if (values)
+        set_property(TARGET ladybird-avp-render-app PROPERTY ${property} ${values})
+    endif()
+endforeach()
