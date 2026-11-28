@@ -1,0 +1,21 @@
+--- a/AK/kmalloc.cpp
++++ b/AK/kmalloc.cpp
+@@ -27,7 +27,8 @@
+ 
+ #ifdef AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED
+ 
+-#    ifdef AK_OS_MACOS
++// NB: Every Apple OS keeps malloc's interface where macOS does, which a sanitizer build for visionOS reaches.
++#    ifdef AK_OS_MACH
+ #        include <malloc/malloc.h>
+ #    else
+ #        include <malloc.h>
+@@ -73,7 +74,7 @@
+ 
+ size_t ak_kmalloc_usable_size(void const* ptr)
+ {
+-#    ifdef AK_OS_MACOS
++#    ifdef AK_OS_MACH
+     return malloc_size(ptr);
+ #    else
+     return malloc_usable_size(const_cast<void*>(ptr));

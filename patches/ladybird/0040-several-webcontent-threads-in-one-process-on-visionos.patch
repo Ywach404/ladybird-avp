@@ -1864,3 +1864,28 @@
      void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state);
      Optional<PageClient&> page(Web::PageId page_id);
      PageClient& create_page(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> pending_root_navigable_id = {});
+--- a/Libraries/LibWeb/HTML/AutoplaySettings.cpp
++++ b/Libraries/LibWeb/HTML/AutoplaySettings.cpp
+@@ -17,7 +17,8 @@
+ 
+ AutoplaySettings& AutoplaySettings::the()
+ {
+-    static auto& settings = *new AutoplaySettings;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app and each is sent its own.
++    static AK_PER_SERVICE_THREAD auto& settings = *new AutoplaySettings;
+     return settings;
+ }
+ 
+--- a/Libraries/LibWeb/CSS/StyleValues/StyleValue.h
++++ b/Libraries/LibWeb/CSS/StyleValues/StyleValue.h
+@@ -252,7 +252,9 @@
+     template<typename T>
+     static T const* make_immortal(T const* value)
+     {
+-        value->m_ref_count = IMMORTAL_REF_COUNT;
++        // NB: A value that is immortal already may be shared with other threads, which read its count; it is left alone.
++        if (value->m_ref_count != IMMORTAL_REF_COUNT)
++            value->m_ref_count = IMMORTAL_REF_COUNT;
+         return value;
+     }
+ 
