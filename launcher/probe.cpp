@@ -124,7 +124,11 @@ ByteString open_result(ByteString const& path)
     if (fd < 0)
         return ByteString::formatted("open: {}", strerror(errno));
     struct stat st { };
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0) {
+        auto error = ByteString::formatted("fstat: {}", strerror(errno));
+        close(fd);
+        return error;
+    }
     char byte = 0;
     auto n = read(fd, &byte, 1);
     close(fd);
