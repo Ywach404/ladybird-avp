@@ -204,8 +204,15 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         tap(at: recognizer.location(in: self))
     }
 
+    // When the user last tapped the page. The engine reports a field taking focus a little after the click that
+    // focused it, so a report that soon after a tap is the user's doing, and may take the keyboard from the address
+    // field; one at any other time is the page's.
+    private var lastTap = Date.distantPast
+    var wasTappedRecently: Bool { Date().timeIntervalSince(lastTap) < 1 }
+
     /// A tap where the user looked and pinched: a click there, and the keyboard again if it lands in the focused field.
     func tap(at point: CGPoint) {
+        lastTap = Date()
         stopMomentum()
         click(at: point)
         // A tap on the field that already has focus changes nothing the engine reports, so the keyboard, dismissed

@@ -79,6 +79,13 @@ final class Browser: NSObject, LBEngineDelegate {
 
     func engineDidChangeTextInputActive(_ isActive: Bool) {
         isTextInputActive = isActive
+        // A page that focuses one of its fields by script (input.focus(), autofocus) does not take the keyboard from
+        // the address field the user is typing in; a tap on the page's field does (PageUIView.tap(at:)).
+        if isActive && isAddressFieldFocused && pageView?.wasTappedRecently != true {
+            pageView?.isTextInputActive = true
+            UIScript.log("[ui] keyboard: the page focused a field; the address field keeps the keyboard")
+            return
+        }
         pageView?.setKeyboardShown(isActive)
     }
 
