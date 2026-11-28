@@ -1,0 +1,17 @@
+LibJS: assemble the interpreter as Mach-O on every Apple OS.
+
+build.rs took Mach-O for macos and ios only, so visionOS got ELF assembly,
+which Apple's assembler rejects. Test the vendor instead.
+
+--- a/Libraries/LibJS/Rust/build.rs
++++ b/Libraries/LibJS/Rust/build.rs
+@@ -85,7 +85,8 @@
+         "aarch64" => flapc::Architecture::Aarch64,
+         other => panic!("the interpreter does not support {other}"),
+     };
+-    let is_apple = os == "macos" || os == "ios";
++    // Every Apple OS, visionOS among them, takes Mach-O objects and the Apple CPUs' features.
++    let is_apple = env::var("CARGO_CFG_TARGET_VENDOR").is_ok_and(|vendor| vendor == "apple");
+     let object_format = match os.as_str() {
+         _ if is_apple => flapc::ObjectFormat::MachO,
+         "windows" => flapc::ObjectFormat::Coff,

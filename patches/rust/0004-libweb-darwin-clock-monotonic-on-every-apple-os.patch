@@ -1,0 +1,20 @@
+LibWeb: Darwin's CLOCK_MONOTONIC on every Apple OS.
+
+Off macOS the hover clock used 1, which is no clock on Darwin; on visionOS
+clock_gettime failed and the clock read zero. Compiles either way.
+
+--- a/Libraries/LibWeb/Rust/src/render_state/clock/hover.rs
++++ b/Libraries/LibWeb/Rust/src/render_state/clock/hover.rs
+@@ -689,9 +689,10 @@
+     unsafe extern "C" {
+         safe fn clock_gettime(clock: i32, time: &mut Timespec) -> i32;
+     }
+-    #[cfg(target_os = "macos")]
++    // NB: Darwin's value, on every Apple OS; 1 is no clock there, and the call would fail.
++    #[cfg(target_vendor = "apple")]
+     const CLOCK_MONOTONIC: i32 = 6;
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(target_vendor = "apple"))]
+     const CLOCK_MONOTONIC: i32 = 1;
+     let mut time = Timespec {
+         seconds: 0,

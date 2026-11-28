@@ -1,0 +1,28 @@
+AK: read the thread's stack bounds on every Apple OS.
+
+Only macOS read them with pthread_get_stackaddr_np(); on visionOS the
+lookup returned None and stack limits fell back to a guess of a mebibyte
+below the caller. Compiles either way; every service of this port runs on
+a thread, so the real bounds matter.
+
+--- a/AK/Rust/src/stack.rs
++++ b/AK/Rust/src/stack.rs
+@@ -108,7 +108,8 @@
+     }
+ }
+ 
+-#[cfg(target_os = "macos")]
++// NB: Every Apple OS has these, visionOS among them.
++#[cfg(target_vendor = "apple")]
+ #[allow(clippy::unnecessary_wraps)] // The other platforms' versions can fail.
+ fn thread_stack_lowest_address() -> Option<usize> {
+     // SAFETY: These only read the stack of the calling thread.
+@@ -138,7 +139,7 @@
+     Some(low_limit + stack_guarantee as usize)
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
++#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+ fn thread_stack_lowest_address() -> Option<usize> {
+     None
+ }

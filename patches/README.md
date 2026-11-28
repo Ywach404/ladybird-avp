@@ -9,3 +9,7 @@ script exports each named port at the version Ladybird pins and applies the
 patch to that copy, so the patches also apply to `build/vcpkg` with
 `patch -p1`. A port upstream already overlays is patched under
 `vcpkg-overlay/` instead; the script refuses the other route.
+
+`rust/`: patches to upstream's Rust crates and `Meta/CMake/rust_crate.cmake`,
+applied by `scripts/build-rust-xrsimulator.sh` to a copy in `build/rust-src`.
+Findings and reasoning in `rust/NOTES.md`.

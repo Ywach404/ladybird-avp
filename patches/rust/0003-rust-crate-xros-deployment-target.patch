@@ -1,0 +1,18 @@
+rust_crate.cmake: pass XROS_DEPLOYMENT_TARGET for visionOS.
+
+rustc and the cc crate read the visionOS deployment target from it and
+ignore MACOSX_DEPLOYMENT_TARGET, so Rust objects came out at minos 1.0.
+
+--- a/Meta/CMake/rust_crate.cmake
++++ b/Meta/CMake/rust_crate.cmake
+@@ -435,6 +435,10 @@
+     endif()
+     if (APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+         list(APPEND cargo_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++        # rustc and the cc crate read the deployment target of visionOS from a variable of its own.
++        if (CMAKE_SYSTEM_NAME STREQUAL "visionOS")
++            list(APPEND cargo_env "XROS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++        endif()
+     endif()
+ 
+     set(cargo_common_flags

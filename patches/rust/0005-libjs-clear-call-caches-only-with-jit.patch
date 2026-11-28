@@ -1,0 +1,16 @@
+LibJS: compile clear_call_caches() only with the JIT.
+
+Its one caller is the JIT's profiling tier, so a build with the jit
+feature off fails -Dwarnings on dead code, on any platform.
+
+--- a/Libraries/LibJS/Rust/src/bytecode/executable.rs
++++ b/Libraries/LibJS/Rust/src/bytecode/executable.rs
+@@ -2045,6 +2045,8 @@
+         self.feedback().map_or(&[], ExecutableFeedback::call_caches)
+     }
+ 
++    // NB: Only the JIT's profiling tier clears them.
++    #[cfg(feature = "jit")]
+     fn clear_call_caches(&self) {
+         for cache in self.call_caches() {
+             cache.clear();
