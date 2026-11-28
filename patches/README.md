@@ -66,6 +66,9 @@ Wasm memories stop at a ceiling below it; rust 0030 takes interpreter
 feedback from that reserve and runs an executable without feedback when
 even that is full. Rust 0031 and ladybird 0031 make an ArrayBuffer made
 from bytes (fetch, Blob, XHR, FileReader, WebSocket, Web Crypto,
-`Uint8Array.fromBase64`) throw a RangeError instead of abort, and rust
-0032 does the same for Web Audio and IndexedDB binary keys. Reasoning,
-and what each API reports, in `docs/decisions.md`.
+`Uint8Array.fromBase64`) throw a RangeError instead of abort, fail a
+WebSocket connection whose message cannot be made, and give a document
+whose body cannot be read an error message and its load event; rust
+0032 does the same for Web Audio and IndexedDB binary keys (a request
+fails with an UnknownError). Reasoning, and what each API reports, in
+`docs/decisions.md`.
