@@ -3,6 +3,10 @@ the visionOS cage, 8 GiB - 1 (ladybird 0020), so a masked offset stays
 inside the reservation. Keyed on CARGO_CFG_TARGET_OS: the build script
 runs on the host.
 
+The mask is sound for the interpreter only: the JIT's caged accesses
+need the 32 GiB guard, so a visionOS build with the jit feature
+(ENABLE_JS_JIT=ON) fails to compile.
+
 --- a/Libraries/LibJS/Rust/build.rs
 +++ b/Libraries/LibJS/Rust/build.rs
 @@ -123,8 +123,13 @@
@@ -21,3 +25,17 @@ runs on the host.
          // Instrumented frames need more room before the stack is considered exhausted.
          vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
      };
+--- a/Libraries/LibJS/Rust/src/gc/primitive_storage.rs
++++ b/Libraries/LibJS/Rust/src/gc/primitive_storage.rs
+@@ -17,6 +17,11 @@
+     GCPrimitiveStorageLayout,
+ };
+ 
++// On visionOS the cage is 8 GiB with a 2 MiB guard and the offset mask is the cage's own (ladybird 0020), which is
++// sound for the interpreter's accesses only. The JIT's caged accesses form 32-bit indexes that need the 32 GiB guard.
++#[cfg(all(target_os = "visionos", feature = "jit"))]
++compile_error!("the JavaScript JIT needs the 32 GiB cage guard, which visionOS does not have: build with ENABLE_JS_JIT=OFF");
++
+ /// GC::PrimitiveStorage::invalid_offset, the offset of storage that does not exist.
+ pub const INVALID_OFFSET: usize = GC_PRIMITIVE_STORAGE_INVALID_OFFSET;
+ 

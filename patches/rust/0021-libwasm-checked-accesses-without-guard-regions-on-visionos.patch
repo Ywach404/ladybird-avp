@@ -12,6 +12,9 @@ there, and a failure to allocate it panics. A memory with no maximum
 reserves 1 GiB, so without a cap on all memories together eight of them
 filled the cage and the next compile anywhere ended the app.
 
+The Wasm JIT's compiled accesses rely on the guard region, so a
+visionOS build that would run compiled code fails to compile.
+
 --- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
 +++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
 @@ -29,7 +29,54 @@
@@ -133,3 +136,45 @@ filled the cage and the next compile anywhere ended the app.
          if !is_plain {
              if is_core_access {
                  self.rewrites.push(crate::quickening::checked_access(
+--- a/Libraries/LibWasm/Engine/src/runtime/jit.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+@@ -72,6 +72,24 @@
+         }
+     }
+ }
++
++/// Whether compiled code can trap on memory faults (see `redirect_fault()`) and have executable memory here.
++const COMPILED_CODE_CAN_RUN: bool = cfg!(any(
++    all(
++        any(target_os = "linux", target_os = "macos", windows),
++        target_arch = "x86_64"
++    ),
++    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64")
++));
++
++// On visionOS memories have no guard region and only the interpreter's checked accesses keep a page inside its memory
++// (see VISIONOS_MAX_RESERVED_PAGES in memory.rs). Compiled code relies on the guard region, so a build that would run
++// it there must not exist.
++#[cfg(target_os = "visionos")]
++const _: () = assert!(
++    !COMPILED_CODE_CAN_RUN,
++    "the Wasm JIT needs guard regions, which memories on visionOS do not have"
++);
+ 
+ pub fn options() -> Options {
+     static OPTIONS: OnceLock<Options> = OnceLock::new();
+@@ -119,13 +137,7 @@
+             }
+         }
+         // NB: Only where compiled code can trap on memory faults (see `redirect_fault()`) and have executable memory.
+-        options.enabled &= cfg!(any(
+-            all(
+-                any(target_os = "linux", target_os = "macos", windows),
+-                target_arch = "x86_64"
+-            ),
+-            all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64")
+-        ));
++        options.enabled &= COMPILED_CODE_CAN_RUN;
+         options.enabled &= super::interpreter::cpu_supports_jit();
+         options
+     })
