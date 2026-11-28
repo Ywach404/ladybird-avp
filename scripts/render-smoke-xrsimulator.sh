@@ -14,6 +14,10 @@
 # page's run also passes --probe (launcher/probe.cpp: the cage and font
 # fallback facts, in its log). A third page, tests/render-smoke/wasm.html,
 # runs WebAssembly checks and fails the run unless its title says they passed.
+# A fourth, tests/render-smoke/cage-full.html, fills the primitive storage
+# cage with ArrayBuffers and checks that compiling and the Web APIs that make
+# ArrayBuffers report errors rather than abort; it fails the run unless its
+# title says every check passed.
 #
 # Usage: scripts/render-smoke-xrsimulator.sh [simulator-udid]
 #   NETWORK_URL=<url>  the network page (default https://example.com/);
@@ -89,9 +93,16 @@ render() {
             grep '^\[page\] title: wasm smoke' "$log" | tail -1 | sed "s/^/$name run $i: /"
             grep -q '^\[page\] title: wasm smoke ok' "$log" || clock=bad-wasm
         fi
+        if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$name" = cage-full ]; then
+            # The full cage page names its verdict in its title, after its asynchronous checks.
+            grep '^\[page\] title: cage smoke' "$log" | tail -1 | sed "s/^/$name run $i: /"
+            grep -q '^\[page\] title: cage smoke ok' "$log" || clock=bad-cage
+        fi
         if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$clock" = ok ]; then
             pass=$((pass + 1))
             grep '^\[timing\]' "$log" | sed "s/^/$name run $i: /"
+        elif [ "$clock" = bad-cage ]; then
+            echo "$name run $i: FAILED, the full cage checks did not pass, see $log"
         elif [ "$clock" = bad-wasm ]; then
             echo "$name run $i: FAILED, the WebAssembly checks did not pass, see $log"
         elif [ "$clock" = bad ]; then
@@ -109,6 +120,8 @@ render() {
 ok=0
 render local-file "file://$ROOT/tests/render-smoke/index.html" --probe || ok=1
 render wasm "file://$ROOT/tests/render-smoke/wasm.html" || ok=1
+# Its checks run after the load (promises), so the screenshot waits for them.
+render cage-full "file://$ROOT/tests/render-smoke/cage-full.html" --settle-ms 5000 || ok=1
 if [ -n "$NETWORK_URL" ]; then
     host=$(printf '%s\n' "$NETWORK_URL" | sed -e 's|^[a-z]*://||' -e 's|[/:?#].*||' -e 's|\.|-|g')
     render "$host" "$NETWORK_URL" || ok=1

@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cage smoke not run</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #f4f1ea; color: #222; }
+  header { background: #1d3557; color: #f1faee; padding: 18px 28px; }
+  header h1 { margin: 0; font-size: 30px; }
+  #verdict { margin: 24px 28px 8px; font-size: 40px; font-weight: bold; color: #b00020; }
+  #verdict.ok { color: #2a7d2e; }
+  #fill { margin: 0 28px 8px; font-size: 18px; }
+  ul { margin: 0 28px; font-size: 16px; font-family: Courier; }
+  li.bad { color: #b00020; }
+</style>
+</head>
+<body>
+<header><h1>A full primitive storage cage</h1></header>
+<p id="verdict">CAGE CHECKS DID NOT RUN</p>
+<p id="fill"></p>
+<ul id="checks"></ul>
+<script>
+  // Every service of the app runs in one process, so one 8 GiB primitive storage cage holds the bytes of every
+  // ArrayBuffer, Wasm memory and SharedArrayBuffer of every page. This page fills it with ArrayBuffers until a
+  // RangeError, keeps them alive on window, and then checks that nothing the page can do aborts the app: new code still
+  // compiles and runs, and each Web API that makes an ArrayBuffer from bytes it holds reports an error the page can
+  // catch. Then it lets the buffers go and checks that the same calls succeed. The title carries the verdict, which
+  // the smoke scripts read.
+  const MiB = 1024 * 1024;
+  const checks = [];
+  function record(name, expected, got) {
+    checks.push({ name, expected: String(expected), got: String(got) });
+  }
+  function errorName(e) {
+    return (e && e.constructor && e.constructor.name) || String(e);
+  }
+  function check(name, expected, run) {
+    let got;
+    try { got = String(run()); } catch (e) { got = errorName(e); }
+    record(name, expected, got);
+  }
+  async function checkAsync(name, expected, run) {
+    let got;
+    try { got = String(await run()); } catch (e) { got = errorName(e); }
+    record(name, expected, got);
+  }
+
+  // Everything the checks need is made before the cage fills: strings and Blob bytes live outside the cage.
+  const payload = new Uint8Array(MiB);
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+  const blob = new Blob([payload]);
+  let binary = "";
+  for (let i = 0; i < payload.length; i += 8192) binary += String.fromCharCode.apply(null, payload.subarray(i, i + 8192));
+  const base64 = btoa(binary);
+  binary = null;
+  const text = "x".repeat(MiB);
+  const encoder = new TextEncoder();
+  const smallDigestInput = new Uint8Array([1, 2, 3]);
+
+  let sources = 0;
+  function newSource() {
+    // Different source each time, so the engine parses and compiles a new function rather than reuse one.
+    sources++;
+    return new Function("n", "let sum = " + sources + " - " + sources + "; for (let i = 0; i < n; i++) sum += i; return sum;");
+  }
+
+  function readWithFileReader(b) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try { resolve(reader.result.byteLength); } catch (e) { reject(e); }
+      };
+      // A read that fails fires error. Its error is a DOMException only for failures of the file itself, so for a
+      // RangeError it stays null.
+      reader.onerror = () => resolve("error event, error " + (reader.error ? reader.error.name : "null"));
+      reader.readAsArrayBuffer(b);
+    });
+  }
+
+  async function readStream(b) {
+    const reader = new Response(b).body.getReader();
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return total;
+      total += value.byteLength;
+    }
+  }
+
+  // The operations checked with the cage full and again once it is released. Each makes at least 1 MiB of cage
+  // storage, more than the 64 KiB a slab slot can hold, except the digest, which the small fill below covers.
+  const operations = [
+    ["Uint8Array.fromBase64", () => Uint8Array.fromBase64(base64).length, MiB],
+    ["TextEncoder.encode", () => encoder.encode(text).length, MiB],
+    ["IDBKeyRange binary key", () => IDBKeyRange.only(payload).lower.byteLength, MiB],
+    ["new ArrayBuffer", () => new ArrayBuffer(MiB).byteLength, MiB],
+  ];
+  const asyncOperations = [
+    ["Blob.arrayBuffer", async () => (await blob.arrayBuffer()).byteLength, MiB],
+    ["Blob.bytes", async () => (await blob.bytes()).length, MiB],
+    ["Response.arrayBuffer", async () => (await new Response(blob).arrayBuffer()).byteLength, MiB],
+    ["Response.bytes", async () => (await new Response(blob).bytes()).length, MiB],
+    ["Response body stream", async () => readStream(blob), MiB],
+    ["FileReader.readAsArrayBuffer", async () => readWithFileReader(blob), MiB],
+    ["crypto.subtle.digest", async () => (await crypto.subtle.digest("SHA-256", smallDigestInput)).byteLength, 32],
+  ];
+  // What the page sees with the cage full: the error each API reports when its ArrayBuffer cannot be made.
+  const errorsWhenFull = {
+    "Uint8Array.fromBase64": "RangeError",
+    "TextEncoder.encode": "RangeError",
+    "IDBKeyRange binary key": "RangeError",
+    "new ArrayBuffer": "RangeError",
+    "Blob.arrayBuffer": "RangeError",
+    "Blob.bytes": "RangeError",
+    "Response.arrayBuffer": "RangeError",
+    "Response.bytes": "RangeError",
+    "Response body stream": "RangeError",
+    "FileReader.readAsArrayBuffer": "error event, error null",
+    "crypto.subtle.digest": "RangeError",
+  };
+
+  window.hoard = [];
+  async function run() {
+    // 1. Fill the cage: large buffers first, then smaller ones into what is left, down to 128 KiB, which is still
+    //    larger than a slab slot and so takes a range of the cage of its own.
+    let filled = 0;
+    let stop = "no error";
+    for (const size of [256 * MiB, 16 * MiB, MiB, 128 * 1024]) {
+      try {
+        for (let i = 0; i < 100000; i++) { window.hoard.push(new ArrayBuffer(size)); filled += size; }
+      } catch (e) {
+        stop = errorName(e);
+      }
+    }
+    record("fill the cage with ArrayBuffers", "RangeError", stop);
+    // Then every small size class, 16 bytes to 64 KiB, until its slabs have no free slot and no new slab fits.
+    let smallStops = [];
+    for (let size = 16; size <= 65536; size *= 2) {
+      let stopped = "no error";
+      try {
+        for (let i = 0; i < 200000; i++) window.hoard.push(new ArrayBuffer(size));
+      } catch (e) {
+        stopped = errorName(e);
+      }
+      smallStops.push(stopped);
+    }
+    record("fill the 13 small size classes", "RangeError", [...new Set(smallStops)].join("+"));
+    document.getElementById("fill").textContent = "filled " + Math.round(filled / MiB) + " MiB in " + window.hoard.length + " ArrayBuffers";
+
+    // 2. With the cage full: new code compiles and runs, and every allocation reports an error the page can catch.
+    check("full: new Function compiles and runs", 45, () => newSource()(10));
+    check("full: eval of new source", 7, () => eval("(function (a, b) { return a + b; })(3, 4)"));
+    check("full: a new class", "ok", () => { class C { m() { return "ok"; } } return new C().m(); });
+    for (const [name, op] of operations)
+      check("full: " + name, errorsWhenFull[name], op);
+    for (const [name, op] of asyncOperations)
+      await checkAsync("full: " + name, errorsWhenFull[name], op);
+    check("full: new Function after the errors", 45, () => newSource()(10));
+
+    // 3. Let the buffers go: the same calls succeed, collecting the dead buffers first where they need to.
+    window.hoard = null;
+    for (const [name, op, size] of operations)
+      check("released: " + name, size, op);
+    for (const [name, op, size] of asyncOperations)
+      await checkAsync("released: " + name, size, op);
+    check("released: new Function", 45, () => newSource()(10));
+  }
+
+  const EXPECTED_CHECKS = 2 + 3 + 4 + 7 + 1 + 4 + 7 + 1;
+  run().catch(e => record("the checks themselves", "no error", errorName(e) + ": " + e)).then(() => {
+    const list = document.getElementById("checks");
+    let failed = 0;
+    for (const c of checks) {
+      const item = document.createElement("li");
+      const ok = c.got === c.expected;
+      if (!ok) { failed++; item.className = "bad"; }
+      item.textContent = (ok ? "ok   " : "FAIL ") + c.name + ": " + c.got + (ok ? "" : " (expected " + c.expected + ")");
+      list.appendChild(item);
+    }
+    const passed = failed === 0 && checks.length === EXPECTED_CHECKS;
+    const verdict = document.getElementById("verdict");
+    verdict.textContent = passed ? "CAGE FULL, NOTHING ABORTED: " + checks.length + " of " + checks.length + " checks"
+                                 : "CAGE CHECKS FAILED: " + failed + " of " + checks.length + " checks";
+    verdict.className = passed ? "ok" : "";
+    document.title = "cage smoke " + (passed ? "ok" : "FAILED") + " " + checks.map(c => c.name.replace(/ /g, "_") + ":" + c.got).join(" ");
+  });
+</script>
+</body>
+</html>
