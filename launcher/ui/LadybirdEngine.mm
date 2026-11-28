@@ -21,7 +21,9 @@
 #include <AK/Format.h>
 #include <AK/HashMap.h>
 #include <AK/LexicalPath.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
+#include <AK/Utf8View.h>
 #include <Hub/Application.h>
 #include <LibCore/EventLoop.h>
 #include <LibGfx/Bitmap.h>
@@ -32,6 +34,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/Page/InputEvent.h>
+#include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/PageBackingStores.h>
@@ -42,6 +45,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 
 #include <functional>
 #include <mutex>
@@ -56,12 +60,15 @@
 
 @interface LBEngineView ()
 - (instancetype)initWithIdentifier:(NSInteger)identifier;
+- (void)finishScript:(u64)tag result:(nullable NSString*)result;
+- (void)abandonScripts;
 @property (nonatomic) BOOL usesEngineDelegate;
 @property (nonatomic) BOOL isDestroyed;
 @end
 
 @interface LBEngine ()
 - (nullable id<LBEngineDelegate>)delegateForView:(u64)identifier;
+- (void)finishScript:(u64)tag ofView:(u64)viewIdentifier result:(nullable NSString*)result;
 @end
 
 @implementation LBSelectOption
@@ -296,6 +303,58 @@ void forget_frames_of_view(u64 view_id)
         CGImageRelease(image);
 }
 
+// Text a page chose (what a script threw, an address it went to), made safe for a line of the log: cut at a number of
+// code points, with control characters, C1 controls and the Unicode line separators escaped as the Swift side escapes
+// them (UIScript.sanitized), so that it can never start a line of its own.
+ByteString escaped_for_log(StringView text, size_t maximum_code_points)
+{
+    StringBuilder builder;
+    size_t count = 0;
+    for (auto code_point : Utf8View { text }) {
+        if (count++ >= maximum_code_points) {
+            builder.append("... (cut)"sv);
+            break;
+        }
+        if (code_point < 0x20 || code_point == 0x7f || (code_point >= 0x80 && code_point <= 0x9f) || code_point == 0x2028 || code_point == 0x2029)
+            builder.appendff("\\u{{{:x}}}", code_point);
+        else
+            builder.append_code_point(code_point);
+    }
+    return builder.to_byte_string();
+}
+
+// At most so many lines a second of one kind, with a count of those left out on the next line let through, so that a
+// page doing something in a loop (throwing, navigating, opening windows) cannot fill the log. Used on the Hub's thread
+// only; one limit for all views together, as they share one log.
+struct LogRateLimit {
+    int lines_per_second { 1 };
+    double window_start_ms { -1e9 };
+    int lines_in_window { 0 };
+    int suppressed { 0 };
+
+    // The count left out so far if this line may be logged, or nothing if it may not.
+    Optional<int> allow()
+    {
+        auto now = static_cast<double>(launch_clock().elapsed_milliseconds());
+        if (now - window_start_ms >= 1000) {
+            window_start_ms = now;
+            lines_in_window = 0;
+        }
+        if (lines_in_window++ >= lines_per_second) {
+            ++suppressed;
+            return {};
+        }
+        return exchange(suppressed, 0);
+    }
+};
+
+void log_script_throw(u64 view_id, u64 tag, StringView text)
+{
+    static LogRateLimit s_limit { .lines_per_second = 1 };
+    if (auto left_out = s_limit.allow(); left_out.has_value())
+        warnln("[ui] view {}: script {} threw ({} more not logged): {}", view_id, tag, *left_out, escaped_for_log(text, 200));
+}
+
 class VisionWebView final : public WebView::HeadlessWebView {
 public:
     static NonnullOwnPtr<VisionWebView> create(u64 view_id, Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio)
@@ -330,7 +389,7 @@ public:
         }
         auto url = WebView::sanitize_url(StringView { text.data(), text.size() }, engine, WebView::AppendTLD::No);
         if (!url.has_value()) {
-            warnln("[ui] not a URL: {}", StringView { text.data(), text.size() });
+            warnln("[ui] not a URL: {}", escaped_for_log(StringView { text.data(), text.size() }, 300));
             return;
         }
         load_from_browser_ui(*url);
@@ -407,6 +466,27 @@ public:
 
     void answer_select(Optional<u32> identifier) { select_dropdown_closed(identifier); }
 
+    // A pinch ends at a level of its own, which set_zoom() does not keep for the host the way zoom_in() and zoom_out()
+    // do; without it the next page of the same host would lay out at the old level again.
+    void set_zoom_for_host(double zoom_level)
+    {
+        set_zoom(zoom_level);
+        if (is_private() == WebView::IsPrivate::No)
+            WebView::Application::settings().set_zoom_for_host(current_host_for_settings(), this->zoom_level());
+    }
+
+    // The console's evaluation answers with whatever the script's completion value is and with nothing when it throws,
+    // and one answer looks like any other. So the body runs inside a function whose result is tagged, and a throw is
+    // caught and tagged too, which lets every answer find its question and none go missing. A function body rather
+    // than eval(), so that a page whose Content Security Policy forbids eval still answers.
+    void evaluate(u64 tag, std::string const& body)
+    {
+        auto source = ByteString::formatted(
+            "(() => {{ try {{ return \"{}\\x1fok\\x1f\" + String((() => {{\n{}\n}})()); }} catch (e) {{ return \"{}\\x1fthrew\\x1f\" + e; }} }})()",
+            tag, StringView { body.data(), body.size() }, tag);
+        js_console_input(MUST(String::from_utf8(source.view())));
+    }
+
     using HeadlessWebView::alert_closed;
     using HeadlessWebView::commit_text_from_input_method;
     using HeadlessWebView::confirm_closed;
@@ -435,7 +515,9 @@ private:
         };
         on_loading_state_change = [this](bool) { report_navigation_state(); };
         on_load_finish = [this](URL::URL const& url) {
-            warnln("[ui] {:>6} ms  view {}: load finished: {}", launch_clock().elapsed_milliseconds(), m_view_id, url);
+            static LogRateLimit s_limit { .lines_per_second = 5 };
+            if (auto left_out = s_limit.allow(); left_out.has_value())
+                warnln("[ui] {:>6} ms  view {}: load finished ({} more not logged): {}", launch_clock().elapsed_milliseconds(), m_view_id, *left_out, escaped_for_log(url.serialize().bytes_as_string_view(), 300));
             report_navigation_state();
         };
         on_input_method_state_change = [this, view_id_for_blocks] {
@@ -476,11 +558,34 @@ private:
             child->on_url_change = [weak_this = make_weak_ptr<VisionWebView>(), child_view](URL::URL const& url) {
                 if (url.scheme() == "about"sv || !weak_this)
                     return;
-                warnln("[ui] a new window asked for {}; loading it in the tab", url);
+                static LogRateLimit s_limit { .lines_per_second = 2 };
+                if (auto left_out = s_limit.allow(); left_out.has_value())
+                    warnln("[ui] a new window asked for {}; loading it in the tab ({} more not logged)", escaped_for_log(url.serialize().bytes_as_string_view(), 300), *left_out);
                 weak_this->load_from_browser_ui(url);
                 child_view->request_close();
             };
             return adopt_child_web_view(move(child)).handle();
+        };
+        // An answer is a string the page's own script could also print, so its tag is matched against the scripts this
+        // view sent: a page cannot complete another view's script with a forged one.
+        on_received_js_console_result = [view_id_for_blocks](WebView::DebuggerValue result) {
+            if (result.type != WebView::DebuggerValueType::String)
+                return;
+            auto text = result.text.to_utf8();
+            auto parts = text.bytes_as_string_view().split_view('\x1f', SplitBehavior::KeepEmpty);
+            if (parts.size() < 3)
+                return;
+            auto tag = parts[0].to_number<u64>();
+            if (!tag.has_value())
+                return;
+            auto prefix_length = parts[0].length() + parts[1].length() + 2;
+            NSString* payload = parts[1] == "ok"sv ? to_ns_string(text.bytes_as_string_view().substring_view(prefix_length)) : nil;
+            if (!payload)
+                log_script_throw(view_id_for_blocks, *tag, text.bytes_as_string_view().substring_view(prefix_length));
+            u64 script_tag = *tag;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [LBEngine.shared finishScript:script_tag ofView:view_id_for_blocks result:payload];
+            });
         };
         // A page leaving with unsaved work is let go: there is no prompt for it yet.
         on_request_before_unload = [](String const&, Function<void(bool)> on_complete) { on_complete(true); };
@@ -561,6 +666,15 @@ private:
         }
     }
 
+    virtual void update_zoom() override
+    {
+        ViewImplementation::update_zoom();
+        double level = zoom_level();
+        on_main_thread(m_view_id, ^(id<LBEngineDelegate> delegate) {
+            [delegate engineDidChangeZoomLevel:level];
+        });
+    }
+
     void report_navigation_state()
     {
         BOOL is_loading = this->is_loading();
@@ -591,6 +705,13 @@ private:
     u64 m_view_id { 0 };
     BOOL m_text_input_active { NO };
 };
+
+// Every entry point of LBEngine and LBEngineView is the main thread's (LadybirdEngine.h); a call from another thread
+// would race the state that only the main thread touches, so it stops here rather than corrupting it.
+void verify_main_thread()
+{
+    VERIFY(pthread_main_np());
+}
 
 void run_queued_work()
 {
@@ -679,7 +800,11 @@ ErrorOr<void> run_hub()
 
 }
 
-@implementation LBEngineView
+@implementation LBEngineView {
+    // Scripts sent to this view's page and not answered yet, by tag. Only the main thread touches these.
+    u64 _nextScriptTag;
+    NSMutableDictionary<NSNumber*, void (^)(NSString* _Nullable)>* _pendingScripts;
+}
 
 - (instancetype)initWithIdentifier:(NSInteger)identifier
 {
@@ -690,6 +815,7 @@ ErrorOr<void> run_hub()
 
 - (void)post:(std::function<void(VisionWebView&)>)work
 {
+    verify_main_thread();
     if (_isDestroyed)
         return;
     post_to_view(static_cast<u64>(_identifier), move(work));
@@ -781,6 +907,71 @@ ErrorOr<void> run_hub()
     [self post:[](VisionWebView& view) { view.answer_select({}); }];
 }
 
+- (void)zoomIn
+{
+    [self post:[](VisionWebView& view) { view.zoom_in(); }];
+}
+
+- (void)zoomOut
+{
+    [self post:[](VisionWebView& view) { view.zoom_out(); }];
+}
+
+- (void)resetZoom
+{
+    [self post:[](VisionWebView& view) { view.reset_zoom(); }];
+}
+
+- (void)setZoomLevel:(double)zoomLevel
+{
+    [self post:[zoomLevel](VisionWebView& view) { view.set_zoom_for_host(zoomLevel); }];
+}
+
+- (void)scrollViewportByX:(double)deltaX y:(double)deltaY
+{
+    [self post:[deltaX, deltaY](VisionWebView& view) { view.page().async_scroll_viewport_by(deltaX, deltaY); }];
+}
+
+- (void)evaluateFunctionBody:(NSString*)body completion:(void (^)(NSString* _Nullable))completion
+{
+    verify_main_thread();
+    if (_isDestroyed) {
+        completion(nil);
+        return;
+    }
+    if (!_pendingScripts)
+        _pendingScripts = [NSMutableDictionary dictionary];
+    u64 tag = ++_nextScriptTag;
+    _pendingScripts[@(tag)] = [completion copy];
+    std::string source = body.UTF8String;
+    [self post:[tag, source](VisionWebView& view) { view.evaluate(tag, source); }];
+    // An answer that never comes (the document was replaced before the script ran, or the page is stuck) still
+    // completes, so that a caller waiting for one is not stuck too.
+    __weak LBEngineView* weak_self = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [weak_self finishScript:tag result:nil];
+    });
+}
+
+- (void)finishScript:(u64)tag result:(NSString*)result
+{
+    verify_main_thread();
+    auto completion = _pendingScripts[@(tag)];
+    if (!completion)
+        return;
+    [_pendingScripts removeObjectForKey:@(tag)];
+    completion(result);
+}
+
+// A destroyed view's scripts get no answer; each caller hears nil.
+- (void)abandonScripts
+{
+    auto pending = _pendingScripts;
+    _pendingScripts = nil;
+    for (NSNumber* tag in pending)
+        pending[tag](nil);
+}
+
 @end
 
 @implementation LBEngine {
@@ -810,6 +1001,16 @@ ErrorOr<void> run_hub()
     return [_views copy];
 }
 
+- (void)finishScript:(u64)tag ofView:(u64)viewIdentifier result:(NSString*)result
+{
+    for (LBEngineView* view in _views) {
+        if (static_cast<u64>(view.identifier) == viewIdentifier) {
+            [view finishScript:tag result:result];
+            return;
+        }
+    }
+}
+
 - (nullable id<LBEngineDelegate>)delegateForView:(u64)identifier
 {
     for (LBEngineView* view in _views) {
@@ -821,6 +1022,7 @@ ErrorOr<void> run_hub()
 
 - (void)startHubIfNeeded
 {
+    verify_main_thread();
     if (_hubStarted)
         return;
     _hubStarted = YES;
@@ -866,9 +1068,11 @@ ErrorOr<void> run_hub()
 
 - (void)destroyView:(LBEngineView*)view
 {
+    verify_main_thread();
     if (view.isDestroyed)
         return;
     view.isDestroyed = YES;
+    [view abandonScripts];
     [_views removeObject:view];
     if (view == _firstView)
         _firstView = nil;
@@ -949,6 +1153,40 @@ ErrorOr<void> run_hub()
 - (void)dismissSelect
 {
     [_firstView dismissSelect];
+}
+
+- (void)zoomIn
+{
+    [_firstView zoomIn];
+}
+
+- (void)zoomOut
+{
+    [_firstView zoomOut];
+}
+
+- (void)resetZoom
+{
+    [_firstView resetZoom];
+}
+
+- (void)setZoomLevel:(double)zoomLevel
+{
+    [_firstView setZoomLevel:zoomLevel];
+}
+
+- (void)scrollViewportByX:(double)deltaX y:(double)deltaY
+{
+    [_firstView scrollViewportByX:deltaX y:deltaY];
+}
+
+- (void)evaluateFunctionBody:(NSString*)body completion:(void (^)(NSString* _Nullable))completion
+{
+    if (!_firstView) {
+        completion(nil);
+        return;
+    }
+    [_firstView evaluateFunctionBody:body completion:completion];
 }
 
 @end

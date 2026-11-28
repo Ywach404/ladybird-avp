@@ -17,6 +17,26 @@
 //   log <text>             a line in the log
 //   answer <ok|cancel>     the dialog the page opened
 //   choose <n>             the n-th choice of the open <select>
+//   tap <x> <y>            a tap as the recognizer sends it: a click, and the keyboard again in a focused field
+//   wait-load              until the page stops loading (10 s at most)
+//   js <body>              a function body run in the page; logs what it returns
+//   check <name> <expr>    logs "[check] PASS name" if the expression is true in the page, FAIL otherwise
+//   targets                asks the page for its targets now, and logs them
+//   check-targets <expr>   compares the target views with the boxes the page's expression lists, as
+//                          {"ratio": devicePixelRatio, "boxes": [[left, top, width, height], ...]} in CSS pixels
+//   tap-target <n>         a tap at the centre of the n-th target view on screen
+//   pinch <scale> [x y]    a two-handed pinch by scale about a point (default the view's centre)
+//   zoom <in|out|reset>    the ornament's zoom buttons' actions
+//   controls               logs the ornament's controls, by label
+//   press <label>          what the ornament's button with that label does, unless it is disabled
+//   address <text>         what the address field does on return; "#name" is this page's address with that fragment
+//   resign-keyboard        takes the keyboard from the page view, as the address field does when tapped
+//   focus-address          focuses the ornament's address field, as a tap on it does
+//   keyboard               logs whether the page view has the keyboard
+//   check-keyboard <who>   checks who has the keyboard: page or address
+//   check-target-count <n> asks the page for targets and checks that n views are shown
+//   check-target-count-at-least <n>  the same, at least n
+//   check-preview-settled  checks that no pinch preview scales the frame on screen
 
 import Foundation
 import ImageIO
@@ -37,25 +57,54 @@ enum UIScript {
         }
     }
 
+    // A launch from the run scripts sets this to a secret of the run, and every line written here starts with it, so
+    // that the scripts believe only those lines: anything else in the log, a page's console output among it, could say
+    // "[check] PASS" too.
+    private static let logNonce = ProcessInfo.processInfo.environment["LADYBIRD_AVP_LOG_NONCE"].flatMap { $0.isEmpty ? nil : $0 }
+
+    /// Writes one line to the log. Lines often carry what a page chose (a title, an address, an answer), so the line
+    /// is cut to a bounded length and anything that could start a line of its own, or move the terminal, is escaped.
     static func log(_ line: String) {
-        FileHandle.standardError.write(Data((line + "\n").utf8))
+        let prefix = logNonce.map { "\($0) " } ?? ""
+        FileHandle.standardError.write(Data((prefix + sanitized(line) + "\n").utf8))
+    }
+
+    static func sanitized(_ text: String, limit: Int = 1000) -> String {
+        var result = ""
+        var count = 0
+        for scalar in text.unicodeScalars {
+            if count >= limit {
+                result += "... (cut)"
+                break
+            }
+            let value = scalar.value
+            if value < 0x20 || value == 0x7f || (0x80...0x9f).contains(value) || value == 0x2028 || value == 0x2029 {
+                result += String(format: "\\u{%x}", value)
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+            count += 1
+        }
+        return result
     }
 
     private static func run(_ command: String, browser: Browser) async {
         var words = command.split(separator: " ", maxSplits: 1).map(String.init)
         let name = words.removeFirst()
         let rest = words.first ?? ""
-        let numbers = rest.split(separator: " ").compactMap { Double($0) }
+        // Finite numbers only, within a range no command needs more than: "nan", "inf" or 1e300 in a script would
+        // otherwise trap where a number becomes an Int.
+        let numbers = rest.split(separator: " ").compactMap { Double($0) }.filter { $0.isFinite && abs($0) <= 1e7 }
         let engine = browser.engine
         switch name {
         case "wait":
-            try? await Task.sleep(for: .milliseconds(Int(numbers.first ?? 0)))
+            try? await Task.sleep(for: .milliseconds(max(0, Int(numbers.first ?? 0))))
         case "click":
             guard numbers.count == 2 else { return log("[script] click needs x y") }
             browser.pageView?.click(at: CGPoint(x: numbers[0], y: numbers[1]))
         case "scroll":
             guard let dy = numbers.first else { return log("[script] scroll needs dy") }
-            let steps = max(1, Int(numbers.count > 1 ? numbers[1] : 10))
+            let steps = min(max(1, Int(numbers.count > 1 ? numbers[1] : 10)), 1000)
             let point = CGPoint(x: 200, y: 200)
             for _ in 0..<steps {
                 browser.pageView?.scroll(by: CGPoint(x: 0, y: dy / Double(steps)), at: point, phase: .changed)
@@ -107,12 +156,170 @@ enum UIScript {
                 return log("[script] no such choice")
             }
             browser.choose(options[index].identifier)
+        case "tap":
+            guard numbers.count == 2 else { return log("[script] tap needs x y") }
+            browser.pageView?.tap(at: CGPoint(x: numbers[0], y: numbers[1]))
+        case "wait-load":
+            for _ in 0..<100 where browser.isLoading {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        case "js":
+            let result = await evaluate(rest, browser: browser)
+            log("[script] js => \(result ?? "nil (threw or no answer)")")
+        case "check":
+            var parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return log("[script] check needs a name and an expression") }
+            let checkName = parts.removeFirst()
+            let result = await evaluate("return String(\(parts[0]));", browser: browser)
+            check(checkName, result == "true", detail: result ?? "nil")
+        case "targets":
+            await logTargets(browser: browser)
+        case "check-targets":
+            await checkTargets(expression: rest, browser: browser)
+        case "tap-target":
+            let frames = browser.pageView?.shownTargetFrames ?? []
+            guard let index = numbers.first.map(Int.init), frames.indices.contains(index) else {
+                return log("[script] no target \(rest); \(frames.count) shown")
+            }
+            let frame = frames[index]
+            log("[script] tapping target \(index) at \(describe(frame))")
+            browser.pageView?.tap(at: CGPoint(x: frame.midX, y: frame.midY))
+        case "pinch":
+            guard let view = browser.pageView, let scale = numbers.first else { return log("[script] pinch needs a scale") }
+            let focus = numbers.count >= 3 ? CGPoint(x: numbers[1], y: numbers[2]) : CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            view.beginPinch(at: focus)
+            for step in 1...10 {
+                view.changePinch(scale: 1 + (scale - 1) * Double(step) / 10)
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            view.endPinch(scale: scale)
+        case "zoom":
+            switch rest {
+            case "in": browser.zoomIn()
+            case "out": browser.zoomOut()
+            case "reset": browser.resetZoom()
+            default: log("[script] zoom in, out or reset")
+            }
+        case "controls":
+            log("[script] controls: \(browser.controls.map { "\($0.label)\($0.isEnabled ? "" : " (disabled)")" }.joined(separator: ", "))")
+        case "press":
+            guard let control = browser.controls.first(where: { $0.label == rest }) else {
+                return check("press \(rest)", false, detail: "no control with that label")
+            }
+            guard control.isEnabled else {
+                return check("press \(rest)", false, detail: "the control is disabled")
+            }
+            log("[script] pressed \(rest)")
+            control.perform()
+        case "address":
+            // The address field's own submit: the field itself is in the ornament, out of a script's reach.
+            // "#name" stands for the page's own address with that fragment, which a script cannot know beforehand.
+            let text = rest.hasPrefix("#") ? (browser.url.split(separator: "#", maxSplits: 1).first.map(String.init) ?? "") + rest : rest
+            log("[script] address: \(text)")
+            browser.open(text)
+        case "resign-keyboard":
+            // What the address field taking the keyboard does to the page view, short of the field itself.
+            browser.pageView?.resignFirstResponder()
+            logKeyboard(browser: browser)
+        case "focus-address":
+            // The ornament's own field, focused through its focus state, as a tap on it focuses it.
+            browser.addressFocusRequests += 1
+            try? await Task.sleep(for: .milliseconds(500))
+            logKeyboard(browser: browser)
+        case "keyboard":
+            logKeyboard(browser: browser)
+        case "check-keyboard":
+            // Who has the keyboard: "page" (the page view, with the address field unfocused) or "address".
+            let pageHasIt = browser.pageView?.isFirstResponder == true && !browser.isAddressFieldFocused
+            let holder = browser.isAddressFieldFocused ? "address" : (pageHasIt ? "page" : "nobody")
+            check("keyboard-with-\(rest)", holder == rest, detail: "the keyboard is with \(holder)")
+        case "check-preview-settled":
+            let showing = browser.pageView?.isShowingZoomPreview ?? true
+            check("preview-settled", !showing, detail: showing ? "the frame is still scaled" : "the frame is shown as drawn")
+        case "check-target-count-at-least":
+            _ = await freshTargets(browser: browser)
+            let shown = browser.pageView?.shownTargetFrames.count ?? -1
+            let expected = numbers.first.map(Int.init) ?? 1
+            check("target-count-at-least-\(expected)", shown >= expected, detail: "\(shown) views shown")
+        case "check-target-count":
+            // Asks the page again, then counts the views on screen.
+            _ = await freshTargets(browser: browser)
+            let shown = browser.pageView?.shownTargetFrames.count ?? -1
+            let expected = numbers.first.map(Int.init) ?? -1
+            check("target-count-\(expected)", shown == expected, detail: "\(shown) views shown, pool of \(browser.pageView?.targetViewPoolSize ?? -1)")
         default:
             log("[script] unknown command \(name)")
         }
     }
 
+    private static func logKeyboard(browser: Browser) {
+        let view = browser.pageView
+        log("[script] keyboard: page view first responder \(view?.isFirstResponder ?? false), its window key \(view?.window?.isKeyWindow ?? false)")
+    }
+
+    private static func evaluate(_ body: String, browser: Browser) async -> String? {
+        await withCheckedContinuation { continuation in
+            browser.engine.evaluate(functionBody: body) { continuation.resume(returning: $0) }
+        }
+    }
+
+    private static func check(_ name: String, _ passed: Bool, detail: String) {
+        log("[check] \(passed ? "PASS" : "FAIL") \(name): \(detail)")
+    }
+
+    private static func describe(_ rect: CGRect) -> String {
+        String(format: "%.0f,%.0f %.0fx%.0f", rect.minX, rect.minY, rect.width, rect.height)
+    }
+
+    private static func freshTargets(browser: Browser) async -> PageTargetReport? {
+        guard let view = browser.pageView else { return nil }
+        return await withCheckedContinuation { continuation in
+            view.targets.refresh { continuation.resume(returning: $0) }
+        }
+    }
+
+    private static func logTargets(browser: Browser) async {
+        guard let report = await freshTargets(browser: browser) else { return log("[script] targets: no answer") }
+        let shown = browser.pageView?.shownTargetFrames ?? []
+        log("[script] targets: \(report.elementCount) elements, \(report.targets.count) boxes, \(shown.count) views shown, page took \(String(format: "%.1f", report.pageMilliseconds)) ms")
+        for (index, frame) in shown.prefix(40).enumerated() {
+            let element = report.targets.indices.contains(index) ? "\(report.targets[index].element)" : "?"
+            log("[script]   target \(index): \(describe(frame)) element \(element)")
+        }
+    }
+
+    // The page lists the boxes it expects with its own code, which counts differently from the collector; every box
+    // must have a target view over its centre, and the two counts must agree.
+    private static func checkTargets(expression: String, browser: Browser) async {
+        struct Expected: Decodable {
+            var ratio: Double
+            var boxes: [[Double]]
+        }
+        guard let report = await freshTargets(browser: browser) else { return check("targets", false, detail: "no answer from the collector") }
+        guard let json = await evaluate("return JSON.stringify(\(expression));", browser: browser),
+              let expected = try? JSONDecoder().decode(Expected.self, from: Data(json.utf8)),
+              let view = browser.pageView else {
+            return check("targets", false, detail: "no answer from the page's own list")
+        }
+        let shown = view.shownTargetFrames
+        let pointsPerCSSPixel = expected.ratio / view.pixelsPerPoint
+        var missing: [String] = []
+        for box in expected.boxes where box.count == 4 {
+            let centre = CGPoint(x: (box[0] + box[2] / 2) * pointsPerCSSPixel, y: (box[1] + box[3] / 2) * pointsPerCSSPixel)
+            if !shown.contains(where: { $0.contains(centre) }) {
+                missing.append(String(format: "%.0f,%.0f", centre.x, centre.y))
+            }
+        }
+        log("[script] targets: collector \(report.elementCount) elements in \(shown.count) views; the page counts \(expected.boxes.count); zoom \(browser.zoomLevel), devicePixelRatio \(expected.ratio)")
+        check("targets", missing.isEmpty && report.elementCount == expected.boxes.count,
+              detail: "collector \(report.elementCount), page \(expected.boxes.count), centres without a view: \(missing.isEmpty ? "none" : missing.joined(separator: " "))")
+    }
+
     private static func snapshot(browser: Browser, name: String) {
+        // The name becomes a file name here and in the run scripts, which copy the file off by it.
+        guard !name.isEmpty, name.count <= 64, name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
+            return log("[script] refused the snapshot name \(name)")
+        }
         guard let frame = browser.pageView?.shownFrame else { return log("[script] no frame shown yet") }
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let url = documents.appendingPathComponent("\(name).png")

@@ -49,6 +49,20 @@ process, so memories fit in the cage and leave half of it to
 JavaScript. 0021 opens fonts that only CoreText can draw by name on
 visionOS, as on macOS (PingFang, the fallback for Han). Reasoning in `docs/decisions.md`.
 
+Rust 0050 rescales the Compositor's known scroll offsets when the device
+pixels per CSS pixel change, so a page zoom keeps each scroll's CSS
+position instead of jumping at the next scroll. Upstream code, not
+visionOS specific. Reasoning in `docs/decisions.md` (L3).
+
+0051 adds `scroll_viewport_by` to WebContent's IPC, so the visionOS app can
+keep a pinch's focus still by scrolling the top-level viewport, with no
+wheel event for the page's listeners or a nested scroller to take.
+Reasoning in `docs/decisions.md` (L3).
+
+0052 bounds what a page prints to the log on visionOS: newlines escaped,
+1000 bytes a message, 20 console or exception lines a second for all
+pages together. Reasoning in `docs/decisions.md` (L3).
+
 0040 and rust 0040 let several WebContent threads run pages at once, one
 per tab, and let a tab's WebContent end with its thread: LibWeb's
 per-process state per thread (`AK_PER_SERVICE_THREAD`), the window

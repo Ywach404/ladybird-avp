@@ -1,81 +1,44 @@
-// ladybird-avp: the browser window: an address bar over the page.
+// ladybird-avp: the browser window: the page, with its controls in an ornament.
 
 import SwiftUI
 
 struct BrowserWindow: View {
     @Bindable var browser: Browser
-    @State private var address = ""
     @State private var promptText = ""
-    @FocusState private var isAddressFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            PageView(browser: browser)
-        }
-        .onChange(of: browser.url) { _, url in
-            if !isAddressFocused {
-                address = url
+        // The page takes the whole window; the controls float above it in an ornament, as Safari's do. Above rather
+        // than below: the address is where a look at a browser starts, and below the window are the system's own
+        // window controls, which an ornament there would crowd.
+        PageView(browser: browser)
+            .ornament(attachmentAnchor: .scene(.top), contentAlignment: .bottom) {
+                BrowserToolbar(browser: browser)
+                    .padding(.bottom, 16)
             }
-        }
-        .alert(browser.title.isEmpty ? "This page says" : browser.title, isPresented: isShowingDialog, presenting: browser.dialog) { dialog in
-            switch dialog {
-            case .alert:
-                Button("OK") { browser.engine.answerAlert() }
-            case .confirm:
-                Button("Cancel", role: .cancel) { browser.engine.answerConfirm(false) }
-                Button("OK") { browser.engine.answerConfirm(true) }
-            case .prompt(_, let defaultText):
-                TextField("", text: $promptText)
-                    .onAppear { promptText = defaultText }
-                Button("Cancel", role: .cancel) { browser.engine.answerPrompt(nil) }
-                Button("OK") { browser.engine.answerPrompt(promptText) }
-            }
-        } message: { dialog in
-            Text(dialog.message)
-        }
-        .sheet(isPresented: isShowingSelect, onDismiss: browser.selectListDidClose) {
-            SelectList(options: browser.selectOptions ?? []) { identifier in
-                browser.choose(identifier)
-            }
-        }
-        .task {
-            UIScript.runIfRequested(browser: browser)
-        }
-    }
-
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            Button { browser.engine.goBack() } label: { Image(systemName: "chevron.backward") }
-                .disabled(!browser.canGoBack)
-            Button { browser.engine.goForward() } label: { Image(systemName: "chevron.forward") }
-                .disabled(!browser.canGoForward)
-            Button {
-                if browser.isLoading {
-                    browser.engine.stopLoading()
-                } else {
-                    browser.engine.reload()
+            .alert(browser.title.isEmpty ? "This page says" : browser.title, isPresented: isShowingDialog, presenting: browser.dialog) { dialog in
+                switch dialog {
+                case .alert:
+                    Button("OK") { browser.engine.answerAlert() }
+                case .confirm:
+                    Button("Cancel", role: .cancel) { browser.engine.answerConfirm(false) }
+                    Button("OK") { browser.engine.answerConfirm(true) }
+                case .prompt(_, let defaultText):
+                    TextField("", text: $promptText)
+                        .onAppear { promptText = defaultText }
+                    Button("Cancel", role: .cancel) { browser.engine.answerPrompt(nil) }
+                    Button("OK") { browser.engine.answerPrompt(promptText) }
                 }
-            } label: {
-                Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
+            } message: { dialog in
+                Text(dialog.message)
             }
-            TextField("Search or enter address", text: $address)
-                .textFieldStyle(.roundedBorder)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .submitLabel(.go)
-                .focused($isAddressFocused)
-                .onSubmit {
-                    let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !input.isEmpty {
-                        browser.engine.loadInput(input)
-                    }
+            .sheet(isPresented: isShowingSelect, onDismiss: browser.selectListDidClose) {
+                SelectList(options: browser.selectOptions ?? []) { identifier in
+                    browser.choose(identifier)
                 }
-        }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+            }
+            .task {
+                UIScript.runIfRequested(browser: browser)
+            }
     }
 
     private var isShowingDialog: Binding<Bool> {

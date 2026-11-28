@@ -211,6 +211,11 @@ RGB pixel_of(CGImageRef image, size_t x, size_t y)
     [_view dismissSelect];
 }
 
+- (void)engineDidChangeZoomLevel:(double)zoomLevel
+{
+    (void)zoomLevel;
+}
+
 - (void)engineDidLoseWebContent
 {
     _lostWebContent = YES;

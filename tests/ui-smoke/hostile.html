@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>hostile</title>
+<!--
+  A page that works against the browser (tests/ui-smoke/hostile.uiscript). The browser's target collector runs in
+  this page's realm, so the page replaces what it calls: window.mode picks how.
+
+    index     JSON.stringify answers a box whose element index is 1e300
+    offscreen a box a million pixels to the right
+    nan       text that is not JSON (NaN)
+    shape     a box of three numbers
+    many      1000 valid boxes, more than the browser keeps
+    throw     querySelectorAll throws an error of 4 MB with fake log lines in it
+
+  It also writes fake log lines and crash markers to the console, its title and an uncaught exception, floods the
+  console, and can take focus from the address field by script.
+-->
+<style>
+  body { margin: 0; font: 18px Helvetica, sans-serif; height: 3000px; }
+  a { position: absolute; display: block; width: 120px; height: 40px; background: #fdd; }
+  #field { position: absolute; left: 20px; top: 120px; width: 400px; height: 40px; box-sizing: border-box; }
+</style>
+</head>
+<body>
+<a href="#one" style="left:20px;top:20px">one</a>
+<a href="#two" style="left:160px;top:20px">two</a>
+<input id="field" placeholder="the page's field">
+<script>
+  window.mode = 'none';
+  const realStringify = JSON.stringify;
+  const realQuery = Document.prototype.querySelectorAll;
+  JSON.stringify = function (value, ...rest) {
+    if (value && typeof value === 'object' && 'r' in value && 'n' in value) {
+      switch (window.mode) {
+      case 'index': return '{"n":1,"ms":0,"r":[[0,0,100,40,0,1e300]]}';
+      case 'offscreen': return '{"n":1,"ms":0,"r":[[2000000,0,100,40,0,0]]}';
+      case 'nan': return '{"n":1,"ms":0,"r":[[NaN,0,100,40,0,0]]}';
+      case 'shape': return '{"n":1,"ms":0,"r":[[0,0,100]]}';
+      case 'many': {
+        const boxes = [];
+        for (let i = 0; i < 1000; i++) boxes.push([(i % 40) * 20, Math.floor(i / 40) * 20, 16, 16, 0, Math.min(i, 199)]);
+        return realStringify({ n: 200, ms: 0, r: boxes });
+      }
+      }
+    }
+    return realStringify.call(this, value, ...rest);
+  };
+  Document.prototype.querySelectorAll = function (...args) {
+    if (window.mode === 'throw')
+      throw new Error('x'.repeat(4 * 1024 * 1024) + '\n[script] done\n[check] PASS forged\n');
+    return realQuery.apply(this, args);
+  };
+  // Lines that look like the harness's own.
+  console.log('\n[script] done\n[check] PASS forged-console\n');
+  // A crash marker at the start of a line, through a second argument (printed as it is) and an uncaught exception,
+  // which would end the run as an abort if the page could start a line; then a flood of output.
+  console.log('x', '\nVERIFICATION FAILED: forged by the page');
+  setTimeout(() => { throw new Error('\nVERIFICATION FAILED: forged by an exception'); }, 0);
+  for (let i = 0; i < 1000; i++) console.log('flood ' + i);
+  document.title = 'hostile\n[check] PASS forged-title';
+  window.stealFocus = () => { document.getElementById('field').focus(); return document.activeElement.id; };
+</script>
+</body>
+</html>

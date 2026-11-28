@@ -1,0 +1,44 @@
+# A hostile page: forged collector answers, a 4 MB throw with fake log lines, fake harness lines in the console and
+# the title, and a page taking focus by script while the address field has the keyboard.
+#
+#   START_URL=bundle:ui-smoke/hostile.html UI_SCRIPT_FILE=tests/ui-smoke/hostile.uiscript WAIT_S=120 \
+#       scripts/browser-xrsimulator.sh hostile
+wait 2500
+wait-load
+zoom reset
+wait 800
+log
+# Two links and the field.
+check-target-count 3
+js return String(window.mode = 'index')
+check-target-count 0
+js return String(window.mode = 'offscreen')
+check-target-count 0
+js return String(window.mode = 'nan')
+check-target-count 0
+js return String(window.mode = 'shape')
+check-target-count 0
+js return String(window.mode = 'many')
+check-target-count 200
+js return String(window.mode = 'throw')
+check-target-count 0
+js return String(window.mode = 'none')
+wait 3000
+check-target-count 3
+# The page focuses its field by script while the address field has the keyboard: the address field keeps it.
+focus-address
+check-keyboard address
+js return window.stealFocus()
+wait 500
+check-keyboard address
+check page-field-focused document.activeElement.id === 'field'
+# A tap somewhere else on the page, with the page's field still focused by the script, leaves the keyboard alone.
+tap 900 600
+wait 500
+check-keyboard address
+# A tap on the page's field takes the keyboard to the page.
+tap 220 140
+wait 500
+check-keyboard page
+snapshot hostile
+log
