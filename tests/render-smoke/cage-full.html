@@ -70,8 +70,8 @@
       reader.onload = () => {
         try { resolve(reader.result.byteLength); } catch (e) { reject(e); }
       };
-      // A read that fails fires error. Its error is a DOMException only for failures of the file itself, so for a
-      // RangeError it stays null.
+      // A read that fails fires error. Nothing sets the reader's error at this commit (a FIXME upstream), so it reads
+      // null.
       reader.onerror = () => resolve("error event, error " + (reader.error ? reader.error.name : "null"));
       reader.readAsArrayBuffer(b);
     });
@@ -100,6 +100,9 @@
     ["Blob.bytes", async () => (await blob.bytes()).length, MiB],
     ["Response.arrayBuffer", async () => (await new Response(blob).arrayBuffer()).byteLength, MiB],
     ["Response.bytes", async () => (await new Response(blob).bytes()).length, MiB],
+    // Bodies from a string and from bytes are made by another path than bodies from a Blob.
+    ["Response of a string", async () => (await new Response(text).arrayBuffer()).byteLength, MiB],
+    ["Response of bytes", async () => (await new Response(payload).arrayBuffer()).byteLength, MiB],
     ["Response body stream", async () => readStream(blob), MiB],
     ["FileReader.readAsArrayBuffer", async () => readWithFileReader(blob), MiB],
     ["crypto.subtle.digest", async () => (await crypto.subtle.digest("SHA-256", smallDigestInput)).byteLength, 32],
@@ -114,13 +117,30 @@
     "Blob.bytes": "RangeError",
     "Response.arrayBuffer": "RangeError",
     "Response.bytes": "RangeError",
+    "Response of a string": "RangeError",
+    "Response of bytes": "RangeError",
     "Response body stream": "RangeError",
     "FileReader.readAsArrayBuffer": "error event, error null",
     "crypto.subtle.digest": "RangeError",
   };
 
+  // Made before the fill and used after it: a body whose bytes are already in its stream, and a FileReader whose read
+  // finished but whose result has not been asked for, as Ladybird makes that ArrayBuffer on first access.
+  let earlyResponse = null;
+  let earlyReader = null;
+  function readEarly() {
+    return new Promise(resolve => {
+      earlyReader = new FileReader();
+      earlyReader.onload = resolve;
+      earlyReader.onerror = resolve;
+      earlyReader.readAsArrayBuffer(blob);
+    });
+  }
+
   window.hoard = [];
   async function run() {
+    earlyResponse = new Response(text);
+    await readEarly();
     // 1. Fill the cage: large buffers first, then smaller ones into what is left, down to 128 KiB, which is still
     //    larger than a slab slot and so takes a range of the cage of its own.
     let filled = 0;
@@ -155,6 +175,10 @@
       check("full: " + name, errorsWhenFull[name], op);
     for (const [name, op] of asyncOperations)
       await checkAsync("full: " + name, errorsWhenFull[name], op);
+    // Its bytes were in the cage before the fill, as the chunk in its stream. Reading them leaves that chunk dead, so
+    // the collection before the retry frees as much as the new buffer needs, and it succeeds.
+    await checkAsync("full: Response made before the fill", MiB, async () => (await earlyResponse.arrayBuffer()).byteLength);
+    check("full: FileReader result read after the fill", "RangeError", () => earlyReader.result.byteLength);
     check("full: new Function after the errors", 45, () => newSource()(10));
 
     // 3. Let the buffers go: the same calls succeed, collecting the dead buffers first where they need to.
@@ -163,10 +187,11 @@
       check("released: " + name, size, op);
     for (const [name, op, size] of asyncOperations)
       await checkAsync("released: " + name, size, op);
+    check("released: FileReader result read again", MiB, () => earlyReader.result.byteLength);
     check("released: new Function", 45, () => newSource()(10));
   }
 
-  const EXPECTED_CHECKS = 2 + 3 + 4 + 7 + 1 + 4 + 7 + 1;
+  const EXPECTED_CHECKS = 2 + 3 + 4 + 9 + 2 + 1 + 4 + 9 + 1 + 1;
   run().catch(e => record("the checks themselves", "no error", errorName(e) + ": " + e)).then(() => {
     const list = document.getElementById("checks");
     let failed = 0;
