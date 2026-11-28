@@ -45,6 +45,15 @@ mkdir -p "$STAGE" "$RENDERS"
 DEVICE=${1:-$(xcrun devicectl list devices 2>/dev/null | awk '/Apple Vision Pro/ && /physical/ && / connected / { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{4}-/) { print $i; exit } }')}
 [ -n "$DEVICE" ] || { echo "error: no connected Apple Vision Pro; connect one or pass its identifier" >&2; exit 1; }
 echo "device $DEVICE"
+# A locked headset (not worn) accepts an install but blocks every launch for
+# minutes and then fails with CoreDeviceError 3, "connection was
+# invalidated", so a launch is not attempted, or retried, until it is
+# unlocked.
+lock_state=$(xcrun devicectl device info lockState --device "$DEVICE" 2>&1 || true)
+if printf '%s\n' "$lock_state" | grep -q 'passcodeRequired: true'; then
+    echo "the headset is locked: put it on and unlock it" >&2
+    exit 1
+fi
 start=$(date +%s)
 xcrun devicectl device install app --device "$DEVICE" "$APP" > "$STAGE/install.log" 2>&1 \
     || { cat "$STAGE/install.log"; exit 1; }
