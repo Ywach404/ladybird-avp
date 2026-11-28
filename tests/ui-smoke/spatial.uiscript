@@ -143,4 +143,24 @@ zoom reset
 wait 1000
 scroll -3000
 wait 1000
+
+# A second pinch that changes nothing, right after one that did: the preview still ends, and the zoom is the first's.
+pinch 1.5 0 0
+pinch 1.0 0 0
+wait 1500
+check-preview-settled
+check second-pinch-keeps-zoom Math.abs(devicePixelRatio / ratio0 - 1.5) < 0.001
+zoom reset
+wait 1000
+
+# A page that locks its scrolling (overflow hidden on the root) is not scrolled by a pinch's focus.
+js return String(document.documentElement.style.overflow = 'hidden')
+js return String((scrollTo(0, 500), scrollY))
+pinch 2 0 400
+wait 1500
+check pinch-respects-scroll-lock scrollY === 500
+check-preview-settled
+zoom reset
+wait 1000
+js return String(document.documentElement.style.overflow = '')
 log

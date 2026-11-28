@@ -35,6 +35,8 @@
 //   keyboard               logs whether the page view has the keyboard
 //   check-keyboard <who>   checks who has the keyboard: page or address
 //   check-target-count <n> asks the page for targets and checks that n views are shown
+//   check-target-count-at-least <n>  the same, at least n
+//   check-preview-settled  checks that no pinch preview scales the frame on screen
 
 import Foundation
 import ImageIO
@@ -90,17 +92,19 @@ enum UIScript {
         var words = command.split(separator: " ", maxSplits: 1).map(String.init)
         let name = words.removeFirst()
         let rest = words.first ?? ""
-        let numbers = rest.split(separator: " ").compactMap { Double($0) }
+        // Finite numbers only, within a range no command needs more than: "nan", "inf" or 1e300 in a script would
+        // otherwise trap where a number becomes an Int.
+        let numbers = rest.split(separator: " ").compactMap { Double($0) }.filter { $0.isFinite && abs($0) <= 1e7 }
         let engine = browser.engine
         switch name {
         case "wait":
-            try? await Task.sleep(for: .milliseconds(Int(numbers.first ?? 0)))
+            try? await Task.sleep(for: .milliseconds(max(0, Int(numbers.first ?? 0))))
         case "click":
             guard numbers.count == 2 else { return log("[script] click needs x y") }
             browser.pageView?.click(at: CGPoint(x: numbers[0], y: numbers[1]))
         case "scroll":
             guard let dy = numbers.first else { return log("[script] scroll needs dy") }
-            let steps = max(1, Int(numbers.count > 1 ? numbers[1] : 10))
+            let steps = min(max(1, Int(numbers.count > 1 ? numbers[1] : 10)), 1000)
             let point = CGPoint(x: 200, y: 200)
             for _ in 0..<steps {
                 browser.pageView?.scroll(by: CGPoint(x: 0, y: dy / Double(steps)), at: point, phase: .changed)
@@ -229,6 +233,14 @@ enum UIScript {
             let pageHasIt = browser.pageView?.isFirstResponder == true && !browser.isAddressFieldFocused
             let holder = browser.isAddressFieldFocused ? "address" : (pageHasIt ? "page" : "nobody")
             check("keyboard-with-\(rest)", holder == rest, detail: "the keyboard is with \(holder)")
+        case "check-preview-settled":
+            let showing = browser.pageView?.isShowingZoomPreview ?? true
+            check("preview-settled", !showing, detail: showing ? "the frame is still scaled" : "the frame is shown as drawn")
+        case "check-target-count-at-least":
+            _ = await freshTargets(browser: browser)
+            let shown = browser.pageView?.shownTargetFrames.count ?? -1
+            let expected = numbers.first.map(Int.init) ?? 1
+            check("target-count-at-least-\(expected)", shown >= expected, detail: "\(shown) views shown")
         case "check-target-count":
             // Asks the page again, then counts the views on screen.
             _ = await freshTargets(browser: browser)
@@ -271,7 +283,8 @@ enum UIScript {
         let shown = browser.pageView?.shownTargetFrames ?? []
         log("[script] targets: \(report.elementCount) elements, \(report.targets.count) boxes, \(shown.count) views shown, page took \(String(format: "%.1f", report.pageMilliseconds)) ms")
         for (index, frame) in shown.prefix(40).enumerated() {
-            log("[script]   target \(index): \(describe(frame)) element \(report.targets[index].element)")
+            let element = report.targets.indices.contains(index) ? "\(report.targets[index].element)" : "?"
+            log("[script]   target \(index): \(describe(frame)) element \(element)")
         }
     }
 

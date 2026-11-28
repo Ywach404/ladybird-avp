@@ -72,3 +72,7 @@ whose body cannot be read an error message and its load event; rust
 0032 does the same for Web Audio and IndexedDB binary keys (a request
 fails with an UnknownError). Reasoning, and what each API reports, in
 `docs/decisions.md`.
+
+0052 bounds what a page prints to the log on visionOS: newlines escaped,
+1000 bytes a message, 20 console or exception lines a second for all
+pages together. Reasoning in `docs/decisions.md` (L3).

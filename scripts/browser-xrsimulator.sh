@@ -60,14 +60,24 @@ SIMCTL_CHILD_LADYBIRD_AVP_UI_SCRIPT=${UI_SCRIPT:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SHOW_TARGETS=${SHOW_TARGETS:-} \
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" > /dev/null
+# A crash marker counts only at the start of a line, where AK's verification
+# and assertion failures, unexpected errors and Rust panics print it. A page's
+# console output and exceptions start with a timestamp and cannot start a
+# line of their own (patches/ladybird/0052), so a page cannot fake an abort.
+esc=$(printf '\033')
+abort_pattern="^($esc\\[[0-9;]*m)?(VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR)|^thread '.*panicked at"
 start=$(date +%s)
 log=$DATA/Documents/ui.log
+aborted=0
+done_seen=0
 while [ $(( $(date +%s) - start )) -lt "$WAIT_S" ]; do
     if [ -n "${UI_SCRIPT:-}" ] && grep -q "^$nonce \[script\] done\$" "$log" 2>/dev/null; then
+        done_seen=1
         break
     fi
-    if grep -qE 'VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR|panicked at' "$log" 2>/dev/null; then
-        echo "FAILED: the app aborted"
+    if grep -qE "$abort_pattern" "$log" 2>/dev/null; then
+        echo "$NAME: FAILED, the app aborted"
+        aborted=1
         break
     fi
     sleep 1
@@ -89,7 +99,7 @@ for png in "$DATA/Documents/"*.png; do
     esac
     cp "$png" "$RENDERS/ui-sim-$NAME-$base"
 done
-grep -E '^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$STAGE/$NAME.log" | sed "s/^/$NAME: (engine) /"
+grep -E "^\[frames\]|^\[ui\]|$abort_pattern" "$STAGE/$NAME.log" | sed "s/^/$NAME: (engine) /"
 sed "s/^/$NAME: /" "$trusted"
 echo "$NAME: screenshot $RENDERS/ui-sim-$NAME.png, log $STAGE/$NAME.log"
 passed=$(grep -c '^\[check\] PASS' "$trusted" || true)
@@ -97,8 +107,20 @@ failed=$(grep -c '^\[check\] FAIL' "$trusted" || true)
 if [ $(( passed + failed )) -gt 0 ]; then
     echo "$NAME: checks: $passed passed, $failed failed"
 fi
-if ! pgrep -f "ladybird-avp.app/ladybird-avp" > /dev/null; then
-    echo "$NAME: FAILED, the app is no longer running"
-    exit 1
+status=0
+if ! grep -qx "\[app\] run $run" "$STAGE/$NAME.log"; then
+    echo "$NAME: FAILED, the log is not from this launch"
+    status=1
 fi
-[ "$failed" -eq 0 ] || exit 1
+if [ -n "${UI_SCRIPT:-}" ] && [ "$done_seen" -eq 0 ] && [ "$aborted" -eq 0 ]; then
+    echo "$NAME: FAILED, the script did not finish in $WAIT_S s (timed out, or the log stops short)"
+    status=1
+fi
+[ "$aborted" -eq 0 ] || status=1
+# This simulator's app only: other simulators may run the same bundle.
+if ! pgrep -f "$UDID/.*ladybird-avp.app/ladybird-avp" > /dev/null; then
+    echo "$NAME: FAILED, the app is no longer running"
+    status=1
+fi
+[ "$failed" -eq 0 ] || status=1
+exit $status

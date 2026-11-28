@@ -20,6 +20,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
+#include <AK/Utf8View.h>
 #include <Hub/Application.h>
 #include <LibCore/EventLoop.h>
 #include <LibGfx/Bitmap.h>
@@ -257,31 +258,56 @@ void deliver_newest_frame_on_main_thread()
     CGImageRelease(frame.image);
 }
 
-// What a page throws is the page's text: cut short, with anything that could start a line of its own escaped, and at
-// most one line a second, so that a page cannot fill the log or write lines that look like the app's.
-void log_script_throw(u64 tag, StringView text)
+// Text a page chose (what a script threw, an address it went to), made safe for a line of the log: cut at a number of
+// code points, with control characters, C1 controls and the Unicode line separators escaped as the Swift side escapes
+// them (UIScript.sanitized), so that it can never start a line of its own.
+ByteString escaped_for_log(StringView text, size_t maximum_code_points)
 {
-    static double s_last_logged_ms = -1e9;
-    static int s_suppressed = 0;
-    auto now = static_cast<double>(launch_clock().elapsed_milliseconds());
-    if (now - s_last_logged_ms < 1000) {
-        ++s_suppressed;
-        return;
-    }
-    s_last_logged_ms = now;
     StringBuilder builder;
     size_t count = 0;
-    for (auto byte : text.bytes()) {
-        if (count++ >= 200) {
+    for (auto code_point : Utf8View { text }) {
+        if (count++ >= maximum_code_points) {
             builder.append("... (cut)"sv);
             break;
         }
-        if (byte < 0x20 || byte == 0x7f)
-            builder.appendff("\\x{:02x}", byte);
+        if (code_point < 0x20 || code_point == 0x7f || (code_point >= 0x80 && code_point <= 0x9f) || code_point == 0x2028 || code_point == 0x2029)
+            builder.appendff("\\u{{{:x}}}", code_point);
         else
-            builder.append(static_cast<char>(byte));
+            builder.append_code_point(code_point);
     }
-    warnln("[ui] script {} threw ({} more not logged): {}", tag, exchange(s_suppressed, 0), builder.string_view());
+    return builder.to_byte_string();
+}
+
+// At most so many lines a second of one kind, with a count of those left out on the next line let through, so that a
+// page doing something in a loop (throwing, navigating, opening windows) cannot fill the log. Used on the Hub's thread
+// only.
+struct LogRateLimit {
+    int lines_per_second { 1 };
+    double window_start_ms { -1e9 };
+    int lines_in_window { 0 };
+    int suppressed { 0 };
+
+    // The count left out so far if this line may be logged, or nothing if it may not.
+    Optional<int> allow()
+    {
+        auto now = static_cast<double>(launch_clock().elapsed_milliseconds());
+        if (now - window_start_ms >= 1000) {
+            window_start_ms = now;
+            lines_in_window = 0;
+        }
+        if (lines_in_window++ >= lines_per_second) {
+            ++suppressed;
+            return {};
+        }
+        return exchange(suppressed, 0);
+    }
+};
+
+void log_script_throw(u64 tag, StringView text)
+{
+    static LogRateLimit s_limit { .lines_per_second = 1 };
+    if (auto left_out = s_limit.allow(); left_out.has_value())
+        warnln("[ui] script {} threw ({} more not logged): {}", tag, *left_out, escaped_for_log(text, 200));
 }
 
 class VisionWebView final : public WebView::HeadlessWebView {
@@ -318,7 +344,7 @@ public:
         }
         auto url = WebView::sanitize_url(StringView { text.data(), text.size() }, engine, WebView::AppendTLD::No);
         if (!url.has_value()) {
-            warnln("[ui] not a URL: {}", StringView { text.data(), text.size() });
+            warnln("[ui] not a URL: {}", escaped_for_log(StringView { text.data(), text.size() }, 300));
             return;
         }
         load_from_browser_ui(*url);
@@ -442,7 +468,9 @@ private:
         };
         on_loading_state_change = [this](bool) { report_navigation_state(); };
         on_load_finish = [this](URL::URL const& url) {
-            warnln("[ui] {:>6} ms  load finished: {}", launch_clock().elapsed_milliseconds(), url);
+            static LogRateLimit s_limit { .lines_per_second = 5 };
+            if (auto left_out = s_limit.allow(); left_out.has_value())
+                warnln("[ui] {:>6} ms  load finished ({} more not logged): {}", launch_clock().elapsed_milliseconds(), *left_out, escaped_for_log(url.serialize().bytes_as_string_view(), 300));
             report_navigation_state();
         };
         on_input_method_state_change = [this] {
@@ -483,7 +511,9 @@ private:
             child->on_url_change = [weak_this = make_weak_ptr<VisionWebView>(), child_view](URL::URL const& url) {
                 if (url.scheme() == "about"sv || !weak_this)
                     return;
-                warnln("[ui] a new window asked for {}; loading it in the tab", url);
+                static LogRateLimit s_limit { .lines_per_second = 2 };
+                if (auto left_out = s_limit.allow(); left_out.has_value())
+                    warnln("[ui] a new window asked for {}; loading it in the tab ({} more not logged)", escaped_for_log(url.serialize().bytes_as_string_view(), 300), *left_out);
                 weak_this->load_from_browser_ui(url);
                 child_view->request_close();
             };

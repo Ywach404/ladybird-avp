@@ -12,6 +12,9 @@ struct PageView: UIViewRepresentable {
         view.didTakeKeyboard = { [weak browser] in
             browser?.isAddressFieldFocused = false
         }
+        view.confirmTapOnFocusedField = { [weak browser] in
+            browser?.takeKeyboardIfTapLandedOnFocusedField()
+        }
         return view
     }
 
@@ -124,8 +127,8 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         frameLayer.contentsScale = scale
         frameLayer.contents = frame
         // A pinch's scaled frame stays until WebContent has taken the new zoom; frames on their way before that, drawn
-        // at the old zoom, do not end it (see endPinch).
-        if let pendingZoom, pendingZoom.isAcknowledged, pinch == nil {
+        // at the old zoom, do not end it (see endPinch). A pinch under way meanwhile goes on over the new frame.
+        if let pendingZoom, pendingZoom.isAcknowledged {
             finishPendingZoom(generation: pendingZoom.generation)
         }
         CATransaction.commit()
@@ -135,7 +138,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // MARK: Targets
 
     func pageDidNavigate() {
-        targets.discardTargets()
+        targets.discardTargets(isNavigation: true)
         // A history.pushState changes the address and may draw nothing new, so the page is asked again here too.
         targets.pageDidChange()
     }
@@ -186,6 +189,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     var targetViewPoolSize: Int { targetViews.count }
 
+    /// Whether the frame on screen is scaled for a pinch or a zoom still pending.
+    var isShowingZoomPreview: Bool { !CATransform3DIsIdentity(frameLayer.transform) }
+
     /// The target views on screen now, in the order the page listed them.
     var shownTargetFrames: [CGRect] {
         targetViews.filter { !$0.isHidden }.map(\.frame)
@@ -208,24 +214,33 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // focused it, so a report that soon after a tap is the user's doing, and may take the keyboard from the address
     // field; one at any other time is the page's.
     private var lastTap = Date.distantPast
-    var wasTappedRecently: Bool { Date().timeIntervalSince(lastTap) < 1 }
+    private var lastTapPoint = CGPoint.zero
+
+    /// Where the last tap landed, in the page's CSS pixels, if it was within the last second.
+    var recentTapInCSSPixels: CGPoint? {
+        guard Date().timeIntervalSince(lastTap) < 1, zoomLevel > 0 else { return nil }
+        return CGPoint(x: lastTapPoint.x / zoomLevel, y: lastTapPoint.y / zoomLevel)
+    }
 
     /// A tap where the user looked and pinched: a click there, and the keyboard again if it lands in the focused field.
     func tap(at point: CGPoint) {
         lastTap = Date()
+        lastTapPoint = point
         stopMomentum()
         click(at: point)
         // A tap on the field that already has focus changes nothing the engine reports, so the keyboard, dismissed
         // by the user or taken by the address bar meanwhile, is asked for again here.
-        if isTextInputActive && (!isFirstResponder || isKeyboardTakenElsewhere) {
-            // Still first responder of its own window while the ornament's field has the keyboard: resigning
-            // first is what makes becoming first responder again bring the keyboard back here.
-            if isFirstResponder {
-                resignFirstResponder()
-            }
+        if isTextInputActive && isKeyboardTakenElsewhere {
+            // The address field has the keyboard: it moves only if this tap landed on the page's focused field.
+            confirmTapOnFocusedField?()
+        } else if isTextInputActive && !isFirstResponder {
             setKeyboardShown(true)
         }
     }
+
+    // Set by the page view's owner: checks that the field the page has focused is where the last tap landed, and
+    // brings the keyboard to the page if it is.
+    var confirmTapOnFocusedField: (() -> Void)?
 
     func click(at point: CGPoint) {
         engine.click(x: point.x, y: point.y)
@@ -325,17 +340,21 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // the zoom snaps to Ladybird's own steps of 10% and the page lays out once.
     private struct Pinch {
         var startLevel: Double
-        // The zoom the frame on screen was drawn at, which the preview scales from.
-        var frameLevel: Double
         var focus: CGPoint
+        var scale = 1.0
     }
 
     private struct PendingZoom {
         var level: Double
+        var focus: CGPoint
         var generation: Int
         var fallback: DispatchWorkItem
         var isAcknowledged = false
     }
+
+    // Whether the page keeps its viewport from scrolling (overflow hidden or clip on the root or the body), asked
+    // as a pinch begins: a pinch then does not scroll it to keep its focus still either.
+    private var pageLocksScroll = false
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
@@ -360,43 +379,48 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         stopMomentum()
         targets.isSuspended = true
         setTargetsLit(false)
-        // A pinch that starts before the last one's frame arrived goes on from that pinch's level, over the frame
-        // still scaled for it.
-        let frameLevel = pendingZoom.map { _ in shownFrameLevel } ?? zoomLevel
-        pinch = Pinch(startLevel: pendingZoom?.level ?? zoomLevel, frameLevel: frameLevel, focus: focus)
+        // A pinch that starts before the last one's frame arrived goes on from that pinch's level.
+        pinch = Pinch(startLevel: pendingZoom?.level ?? zoomLevel, focus: focus)
+        pageLocksScroll = false
+        engine.evaluate(functionBody: Self.scrollLockQuery) { [weak self] answer in
+            MainActor.assumeIsolated {
+                self?.pageLocksScroll = answer == "locked"
+            }
+        }
     }
 
     func changePinch(scale: Double) {
-        guard let pinch else { return }
-        let level = Self.clampedZoom(pinch.startLevel * scale)
-        setFrameScale(level / pinch.frameLevel, about: pinch.focus)
+        guard pinch != nil, scale.isFinite, scale > 0 else { return }
+        pinch?.scale = scale
+        showPreview()
     }
 
     func endPinch(scale: Double) {
         guard let pinch else { return }
         self.pinch = nil
         targets.discardTargets()
-        let level = Self.snappedZoom(pinch.startLevel * scale)
+        let level = Self.snappedZoom(pinch.startLevel * (scale.isFinite && scale > 0 ? scale : 1))
         UIScript.log("[ui] pinch: zoom \(pinch.startLevel) to \(level)")
+        targets.isSuspended = false
         guard level != pinch.startLevel else {
-            if pendingZoom == nil {
-                setFrameScale(1, about: pinch.focus)
-            } else {
-                setFrameScale(level / pinch.frameLevel, about: pinch.focus)
-            }
-            targets.isSuspended = false
+            // Nothing new to ask for: the preview shows what is pending, if anything, and its fallback still stands.
+            showPreview()
             return
         }
-        setFrameScale(level / pinch.frameLevel, about: pinch.focus)
         engine.setZoom(level)
         // Ladybird keeps the scroll position in CSS pixels when it zooms, which keeps the top left of the page still;
         // the point between the hands is kept still instead, as a pinch promises. A point p points from the top left
         // is p / zoom CSS pixels into the page, so the viewport moves by the difference between the two zooms. It goes
         // straight to the viewport (0051), right behind the zoom on the same connection: as a wheel event it would
-        // reach the page's wheel listeners and could scroll a nested scroller under the point instead.
-        let delta = 1 / pinch.startLevel - 1 / level
-        engine.scrollViewport(byX: pinch.focus.x * delta, y: pinch.focus.y * delta)
-        targets.isSuspended = false
+        // reach the page's wheel listeners and could scroll a nested scroller under the point instead. A page that
+        // locks its scrolling is not scrolled.
+        var focus = pinch.focus
+        if pageLocksScroll {
+            focus = .zero
+        } else {
+            let delta = 1 / pinch.startLevel - 1 / level
+            engine.scrollViewport(byX: pinch.focus.x * delta, y: pinch.focus.y * delta)
+        }
 
         pendingZoom?.fallback.cancel()
         pinchGeneration += 1
@@ -405,8 +429,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let fallback = DispatchWorkItem { [weak self] in
             self?.finishPendingZoom(generation: generation)
         }
-        pendingZoom = PendingZoom(level: level, generation: generation, fallback: fallback)
+        pendingZoom = PendingZoom(level: level, focus: focus, generation: generation, fallback: fallback)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: fallback)
+        showPreview()
         // A frame says nothing about the zoom it was drawn at (its device pixel ratio is the view's, at every zoom),
         // and update_zoom runs on the Hub before WebContent has even read the new level. What does say it: an answer
         // from WebContent to a script sent after the zoom on the same connection, which it handles in order, so the
@@ -421,13 +446,33 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         }
     }
 
+    /// The frame on screen now shows the pending zoom (or the fallback gave up on one): the preview is measured from it.
     private func finishPendingZoom(generation: Int) {
-        guard let pendingZoom, pendingZoom.generation == generation, pinch == nil else { return }
+        guard let pendingZoom, pendingZoom.generation == generation else { return }
         pendingZoom.fallback.cancel()
         self.pendingZoom = nil
         shownFrameLevel = pendingZoom.level
-        setFrameScale(1, about: .zero)
+        showPreview()
     }
+
+    /// Scales the frame on screen to what the user should see: the pinch under way, else the zoom still pending, else
+    /// nothing. Always measured from the zoom that frame was drawn at, so that a frame at a new zoom arriving
+    /// mid-pinch is not scaled twice.
+    private func showPreview() {
+        if let pinch {
+            let level = Self.clampedZoom(pinch.startLevel * pinch.scale)
+            setFrameScale(level / shownFrameLevel, about: pinch.focus)
+        } else if let pendingZoom {
+            setFrameScale(pendingZoom.level / shownFrameLevel, about: pendingZoom.focus)
+        } else {
+            setFrameScale(1, about: .zero)
+        }
+    }
+
+    static let scrollLockQuery = """
+        const locks = element => element && ['hidden', 'clip'].includes(getComputedStyle(element).overflowY);
+        return locks(document.documentElement) || locks(document.body) ? 'locked' : 'free';
+        """
 
     func pageDidChangeZoom(to level: Double) {
         zoomLevel = level
@@ -465,6 +510,11 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     func setKeyboardShown(_ shown: Bool) {
         isTextInputActive = shown
         if shown {
+            // Still first responder of its own window while the ornament's field has the keyboard: resigning first is
+            // what makes becoming first responder again bring the keyboard back here.
+            if isKeyboardTakenElsewhere && isFirstResponder {
+                resignFirstResponder()
+            }
             let became = becomeFirstResponder()
             if became {
                 isKeyboardTakenElsewhere = false

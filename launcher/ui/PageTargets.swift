@@ -31,9 +31,10 @@ struct PageTargetReport {
 final class PageTargetTracker {
     /// The most boxes kept: enough for a dense page of links, few enough that the views stay cheap.
     static let maximumTargets = 200
-    /// The most candidates one run looks at, so that a page of a hundred thousand links costs what a long page does.
-    /// On such a page the elements past this many in document order go unlit.
+    /// The most candidates one run looks at, so that a page of a hundred thousand links costs what a long page does:
+    /// on a longer page, those around the viewport and the first and last `edgeCandidates`.
     static let maximumCandidates = 3000
+    static let edgeCandidates = 300
     /// How long one run may spend on hit tests (whether a box is under something else), and in all, in the page's
     /// milliseconds; the interpreter runs it on the page's own thread, so a run that takes long stalls the page.
     static let occlusionBudgetMilliseconds = 40
@@ -80,8 +81,12 @@ final class PageTargetTracker {
     /// A new frame was shown: something on the page may have moved. The page is asked once things settle for a
     /// moment, and at least once a second while it never does (an animation), so that a busy page is not asked at
     /// its frame rate; the script runs in the JavaScript interpreter on the page's own thread.
+    /// While the page waits for an answer to an alert, a confirm, a prompt or a <select>, its script is paused
+    /// inside a nested event loop, and a run then would execute in the middle of it; none is asked for.
+    var isPageWaitingForUser = false
+
     func pageDidChange() {
-        guard !isSuspended else { return }
+        guard !isSuspended, !isPageWaitingForUser else { return }
         if Date() < backoffUntil {
             isStale = true
             return
@@ -99,13 +104,17 @@ final class PageTargetTracker {
 
     /// The page is gone (a navigation) or about to move (a gesture): its boxes go at once, and any answer still on
     /// its way is for the old page.
-    func discardTargets() {
+    func discardTargets(isNavigation: Bool = false) {
         generation += 1
-        // An answer to a run dropped by a navigation may never come; the next page is asked afresh.
-        isRequestInFlight = false
+        // An answer to a run dropped by a navigation may never come, and the next page owes nothing to the last
+        // one's backoff. A gesture keeps both: the run in flight still answers, and a page stuck before the gesture
+        // is stuck after it.
+        if isNavigation {
+            isRequestInFlight = false
+            backoff = 0
+            backoffUntil = .distantPast
+        }
         isStale = false
-        backoff = 0
-        backoffUntil = .distantPast
         trailingWork?.cancel()
         firstUnansweredChange = nil
         lastReport = nil
@@ -122,20 +131,30 @@ final class PageTargetTracker {
         isStale = false
         firstUnansweredChange = nil
         let asked = generation
+        requestCount += 1
+        let request = requestCount
         engine.evaluate(functionBody: Self.collector) { [weak self] result in
             // The engine completes on the main thread (LadybirdEngine.h); the Objective-C block type cannot say so.
             MainActor.assumeIsolated {
-                self?.finishRefresh(result: result, asked: asked, completion: completion)
+                self?.finishRefresh(result: result, asked: asked, request: request, completion: completion)
             }
         }
     }
 
-    private func finishRefresh(result: String?, asked: Int, completion: ((PageTargetReport?) -> Void)?) {
+    private var requestCount = 0
+
+    private func finishRefresh(result: String?, asked: Int, request: Int, completion: ((PageTargetReport?) -> Void)?) {
+        // The latest run has answered, whatever page it was for.
+        if request == requestCount {
+            isRequestInFlight = false
+        }
         guard asked == generation else {
             completion?(nil)
+            if isStale || request == requestCount {
+                pageDidChange()
+            }
             return
         }
-        isRequestInFlight = false
         let report = result.flatMap { decode($0) }
         if report == nil {
             // What the page showed before may have moved since; an answer that cannot be believed lights nothing.
@@ -144,8 +163,9 @@ final class PageTargetTracker {
             backoff = min(max(backoff * 2, 2), 60)
             backoffUntil = Date().addingTimeInterval(backoff)
             DispatchQueue.main.asyncAfter(deadline: .now() + backoff + 0.01) { [weak self] in
-                guard let self, self.isStale else { return }
-                self.pageDidChange()
+                // Asked again once the backoff is over, also on a page that has drawn nothing since (a static page
+                // whose one answer was lost would otherwise stay unlit).
+                self?.pageDidChange()
             }
         } else {
             backoff = 0
@@ -233,10 +253,44 @@ final class PageTargetTracker {
         const offsetX = viewport ? viewport.offsetLeft : 0, offsetY = viewport ? viewport.offsetTop : 0;
         const zoom = viewport ? viewport.scale : 1;
         const width = window.innerWidth, height = window.innerHeight;
+        const list = document.querySelectorAll(selector);
+        const count = list.length;
+        // Which candidates to look at. A page with few: all of them. A long one: those around the viewport, found by a
+        // binary search over document order by where their boxes are, which on a long page (an article, a thread of
+        // comments) follows the page down; then the first and last few hundred, where headers, navigation, fixed bars
+        // and banners usually are.
+        const order = [];
+        if (count <= \(maximumCandidates)) {
+            for (let i = 0; i < count; i++) order.push(i);
+        } else {
+            const edge = \(edgeCandidates);
+            const bottomNear = index => {
+                for (let i = index; i < Math.min(index + 16, count); i++) {
+                    const box = list[i].getBoundingClientRect();
+                    if (box.width || box.height) return box.bottom;
+                }
+                return null;
+            };
+            let low = edge, high = count - edge;
+            while (low < high) {
+                const middle = (low + high) >> 1;
+                const bottom = bottomNear(middle);
+                if (bottom === null || bottom > 0) high = middle; else low = middle + 1;
+            }
+            const taken = new Set();
+            const take = (from, to) => {
+                for (let i = Math.max(from, 0); i < Math.min(to, count); i++)
+                    if (!taken.has(i)) { taken.add(i); order.push(i); }
+            };
+            take(low - 100, low - 100 + \(maximumCandidates) - 2 * edge);
+            take(0, edge);
+            take(count - edge, count);
+        }
         const boxes = [];
-        let elements = 0, examined = 0;
-        for (const element of document.querySelectorAll(selector)) {
-            if (boxes.length >= \(maximumTargets) || ++examined > \(maximumCandidates)) break;
+        let elements = 0;
+        for (const index of order) {
+            const element = list[index];
+            if (boxes.length >= \(maximumTargets)) break;
             if (performance.now() - started > \(runBudgetMilliseconds)) break;
             if (element.disabled) continue;
             let radius = -1, found = false;
