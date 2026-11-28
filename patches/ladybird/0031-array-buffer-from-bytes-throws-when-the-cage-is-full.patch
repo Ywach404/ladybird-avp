@@ -1,0 +1,200 @@
+LibJS, LibWeb: ArrayBuffer::create(Realm&, ByteBuffer) returns a
+completion that throws a RangeError when there is no room for the bytes
+in the primitive storage cage (rust 0031), and every caller reports it
+rather than abort:
+
+- Response and Request arrayBuffer() and bytes(), and Blob arrayBuffer(),
+  bytes() and text(), reject their promise with it;
+- Blob stream() and a body extracted from bytes error the stream with it,
+  which a read rejects with;
+- a binary WebSocket message fails the connection (error and close
+  events, code 1009) rather than lose the message silently, as the
+  specification has no failure there;
+- a binary RTCDataChannel message is dropped, with a debug line;
+- RTCEncodedAudioFrame::create_from_packet(), which nothing calls at this
+  commit, gives the frame no data.
+
+--- a/Libraries/LibJS/Runtime/ArrayBuffer.cpp
++++ b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
+@@ -21,9 +21,9 @@ ThrowCompletionOr<GC::Ref<ArrayBuffer>> ArrayBuffer::create(Realm& realm, size_t
+     return completion_from_abi<GC::Ref<ArrayBuffer>>(js_array_buffer_create(vm_to_abi(realm.vm()), cell_to_abi<JSRealm>(realm), byte_length, is_shared == DataBlock::Shared::Yes));
+ }
+ 
+-GC::Ref<ArrayBuffer> ArrayBuffer::create(Realm& realm, ByteBuffer buffer, DataBlock::Shared is_shared)
++ThrowCompletionOr<GC::Ref<ArrayBuffer>> ArrayBuffer::create(Realm& realm, ByteBuffer buffer, DataBlock::Shared is_shared)
+ {
+-    return array_buffer_from_abi(js_array_buffer_create_from_bytes(vm_to_abi(realm.vm()), cell_to_abi<JSRealm>(realm), buffer.data(), buffer.size(), is_shared == DataBlock::Shared::Yes));
++    return completion_from_abi<GC::Ref<ArrayBuffer>>(js_array_buffer_create_from_bytes(vm_to_abi(realm.vm()), cell_to_abi<JSRealm>(realm), buffer.data(), buffer.size(), is_shared == DataBlock::Shared::Yes));
+ }
+ 
+ GC::Ref<ArrayBuffer> ArrayBuffer::create_taking_over_storage(Realm& realm, GC::PrimitiveStorageHandle handle, DataBlock::Shared is_shared)
+--- a/Libraries/LibJS/Runtime/ArrayBuffer.h
++++ b/Libraries/LibJS/Runtime/ArrayBuffer.h
+@@ -271,7 +271,9 @@ public:
+     static bool is_engine_class_of(Object const& object) { return object.engine_class_id() == JS_LAYOUT_CLASS_ID_ARRAY_BUFFER; }
+ 
+     static ThrowCompletionOr<GC::Ref<ArrayBuffer>> create(Realm&, size_t, DataBlock::Shared = DataBlock::Shared::No);
+-    static GC::Ref<ArrayBuffer> create(Realm&, ByteBuffer, DataBlock::Shared = DataBlock::Shared::No);
++    // A copy of the bytes. Throws a RangeError when there is no room for them: the primitive storage cage that holds
++    // them is shared by the whole process, and a page can fill it.
++    static ThrowCompletionOr<GC::Ref<ArrayBuffer>> create(Realm&, ByteBuffer, DataBlock::Shared = DataBlock::Shared::No);
+     static GC::Ref<ArrayBuffer> create(Realm&, DataBlock);
+ 
+     size_t byte_length() const;
+--- a/Libraries/LibWeb/Fetch/Body.cpp
++++ b/Libraries/LibWeb/Fetch/Body.cpp
+@@ -124,7 +124,7 @@ void BodyMixin::array_buffer(GC::Ref<WebIDL::Promise> promise) const
+     consume_body(*this, promise, GC::create_function(GC::Heap::the(), GC::captures(realm), [](auto& realm, ByteBuffer bytes) -> WebIDL::ExceptionOr<JS::Value> {
+         // return the result of creating an ArrayBuffer from bytes in this’s relevant realm.
+         // NOTE: The above method can reject with a RangeError.
+-        return JS::ArrayBuffer::create(realm, move(bytes));
++        return TRY(JS::ArrayBuffer::create(realm, move(bytes)));
+     }));
+ }
+ 
+@@ -154,7 +154,7 @@ void BodyMixin::bytes(GC::Ref<WebIDL::Promise> promise) const
+         // return the result of creating a Uint8Array from bytes in this’s relevant realm.
+         // NOTE: The above method can reject with a RangeError.
+         auto bytes_length = bytes.size();
+-        auto array_buffer = JS::ArrayBuffer::create(realm, move(bytes));
++        auto array_buffer = TRY(JS::ArrayBuffer::create(realm, move(bytes)));
+         return JS::Uint8Array::create(realm, bytes_length, *array_buffer);
+     }));
+ }
+--- a/Libraries/LibWeb/Fetch/BodyInit.cpp
++++ b/Libraries/LibWeb/Fetch/BodyInit.cpp
+@@ -180,10 +180,16 @@ WebIDL::ExceptionOr<Infrastructure::BodyWithType> extract_body(JS::Realm& realm,
+         // Whenever one or more bytes are available and stream is not errored, enqueue the result of creating a
+         // Uint8Array from the available bytes into stream.
+         if (!bytes.is_empty() && !stream->is_errored()) {
++            // NB: The bytes go into the primitive storage cage, which the whole process shares and a page can fill.
++            //     The specification has no failure here, so a stream without room for its chunk errors with the
++            //     RangeError, which a read of it rejects with.
+             auto array_buffer = JS::ArrayBuffer::create(realm, move(bytes));
+-            auto chunk = JS::Uint8Array::create(realm, array_buffer->byte_length(), *array_buffer);
+-
+-            stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
++            if (array_buffer.is_error()) {
++                stream->error(array_buffer.error_value());
++            } else {
++                auto chunk = JS::Uint8Array::create(realm, array_buffer.value()->byte_length(), *array_buffer.value());
++                stream->enqueue(chunk).release_value_but_fixme_should_propagate_errors();
++            }
+         }
+ 
+         // When running action is done, close stream.
+--- a/Libraries/LibWeb/FileAPI/Blob.cpp
++++ b/Libraries/LibWeb/FileAPI/Blob.cpp
+@@ -154,7 +154,11 @@ static GC::Ref<Streams::ReadableStream> get_stream(JS::Realm& realm, ReadonlyByt
+                 // 1. If bytes is failure, then error stream with a failure reason and abort these steps.
+                 // 2. Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
+                 auto array_buffer = JS::ArrayBuffer::create(realm, bytes);
+-                auto chunk = JS::Uint8Array::create(realm, bytes.size(), *array_buffer);
++                if (array_buffer.is_error()) {
++                    stream->error(array_buffer.error_value());
++                    return;
++                }
++                auto chunk = JS::Uint8Array::create(realm, bytes.size(), array_buffer.release_value());
+ 
+                 // 3. Enqueue chunk in stream.
+                 auto maybe_error = WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&]() {
+@@ -228,7 +232,7 @@ WebIDL::Promise* web_blob_array_buffer(void* realm, ReadonlyBytes blob_bytes)
+         VERIFY(is<JS::ArrayBuffer>(object));
+         auto const& array_buffer = static_cast<JS::ArrayBuffer const&>(object);
+ 
+-        return JS::ArrayBuffer::create(js_realm, MUST(ByteBuffer::copy(ReadonlyBytes { array_buffer.data_at(0), array_buffer.byte_length() })));
++        return TRY(JS::ArrayBuffer::create(js_realm, MUST(ByteBuffer::copy(ReadonlyBytes { array_buffer.data_at(0), array_buffer.byte_length() }))));
+     }));
+     return promise.ptr();
+ }
+--- a/Libraries/LibWeb/Streams/ReadableStream.cpp
++++ b/Libraries/LibWeb/Streams/ReadableStream.cpp
+@@ -211,7 +211,11 @@ GC::Ref<WebIDL::Promise> ReadableStreamDefaultReader::read_all_bytes_deprecated(
+ 
+     auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(promise, realm), [](auto& promise, auto& realm, ByteBuffer bytes) {
+         auto buffer = JS::ArrayBuffer::create(realm, move(bytes));
+-        WebIDL::resolve_promise(promise, buffer);
++        if (buffer.is_error()) {
++            WebIDL::reject_promise(promise, buffer.error_value());
++            return;
++        }
++        WebIDL::resolve_promise(promise, buffer.release_value());
+     });
+ 
+     auto failure_steps = GC::create_function(GC::Heap::the(), GC::captures(promise), [](auto& promise, JS::Value error) {
+--- a/Libraries/LibWeb/WebRTC/RTCEncodedAudioFrame.cpp
++++ b/Libraries/LibWeb/WebRTC/RTCEncodedAudioFrame.cpp
+@@ -67,7 +67,10 @@ GC::Ref<RTCEncodedAudioFrame> RTCEncodedAudioFrame::create_from_packet(JS::Realm
+     u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number)
+ {
+     auto frame = create();
+-    frame->m_data = JS::ArrayBuffer::create(realm, move(payload));
++    // NB: The payload goes into the primitive storage cage, which the whole process shares and a page can fill. Without
++    //     room for it the frame has no data rather than abort.
++    auto data = JS::ArrayBuffer::create(realm, move(payload));
++    frame->m_data = data.is_error() ? MUST(JS::ArrayBuffer::create(realm, 0)) : data.release_value();
+     frame->m_metadata.synchronization_source = ssrc;
+     frame->m_metadata.payload_type = payload_type;
+     frame->m_metadata.rtp_timestamp = rtp_timestamp;
+--- a/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
++++ b/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
+@@ -208,8 +208,16 @@ void WebRTCAgent::wire_event_handlers()
+             HTML::MessageEventInit init;
+             if ((*channel)->binary_type() == Bindings::BinaryType::Blob)
+                 init.data = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, FileAPI::Blob::create(move(bytes), String {}));
+-            else
+-                init.data = JS::ArrayBuffer::create(realm, bytes);
++            else {
++                // NB: The bytes go into the primitive storage cage, which the whole process shares and a page can
++                //     fill. The specification has no failure here, so a message there is no room for is dropped.
++                auto array_buffer = JS::ArrayBuffer::create(realm, bytes);
++                if (array_buffer.is_error()) {
++                    dbgln("RTCDataChannel: no memory for a binary message of {} bytes, dropped", bytes.size());
++                    return;
++                }
++                init.data = array_buffer.release_value();
++            }
+             (*channel)->dispatch_event(HTML::create_message_event(realm, HTML::EventNames::message, init));
+         }
+     };
+--- a/Libraries/LibWeb/WebSockets/WebSocket.cpp
++++ b/Libraries/LibWeb/WebSockets/WebSocket.cpp
+@@ -482,7 +482,7 @@ void WebSocket::on_message(ByteBuffer message, bool is_text)
+         auto& realm = HTML::relevant_realm(self.relevant_global_object());
+ 
+         // 2. Let dataForEvent be determined by switching on type and binary type:
+-        auto data_for_event = [&]() -> JS::Value {
++        auto data_for_event = [&]() -> JS::ThrowCompletionOr<JS::Value> {
+             // -> type indicates that the data is Text
+             if (is_text) {
+                 // a new DOMString containing data
+@@ -496,17 +496,27 @@ void WebSocket::on_message(ByteBuffer message, bool is_text)
+             // -> type indicates that the data is Binary and binary type is "arraybuffer"
+             if (self.m_binary_type == Bindings::BinaryType::Arraybuffer) {
+                 // a new ArrayBuffer object, created in the relevant Realm of the WebSocket object, whose contents are data
+-                return JS::ArrayBuffer::create(realm, move(message));
++                return TRY(JS::ArrayBuffer::create(realm, move(message)));
+             }
+ 
+             VERIFY_NOT_REACHED();
+         }();
+ 
++        // NB: An ArrayBuffer's bytes go into the primitive storage cage, which the whole process shares and a page can
++        //     fill. The specification has no failure here, so a message there is no room for fails the connection,
++        //     which the page sees as an error event and a close event with code 1009, rather than lose the message.
++        if (data_for_event.is_error()) {
++            if (self.m_websocket)
++                self.m_websocket->close(1009, "no memory for the message"sv);
++            self.on_error();
++            return;
++        }
++
+         // 3. Fire an event named message at the WebSocket object, using MessageEvent, with the origin attribute
+         //    initialized to the serialization of the WebSocket object’s url’s origin, and the data attribute
+         //    initialized to dataForEvent.
+         HTML::MessageEventInit event_init;
+-        event_init.data = data_for_event;
++        event_init.data = data_for_event.release_value();
+ 
+         self.dispatch_event(HTML::create_message_event(realm, HTML::EventNames::message, event_init, self.m_url.origin()));
+     }));
