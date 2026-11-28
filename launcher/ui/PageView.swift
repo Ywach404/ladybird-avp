@@ -178,6 +178,8 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                 view.layer.cornerRadius = target.cornerRadius
                 view.hoverStyle = UIHoverStyle(shape: .rect(cornerRadius: target.cornerRadius))
             }
+            view.hoverStyle?.isEnabled = true
+            view.layer.borderWidth = outlinesTargets ? 2 : 0
             view.isHidden = false
         }
     }
@@ -230,6 +232,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             lastPanTranslation = .zero
             // The target views stay until the touch is over: one of them is where this touch landed.
             targets.isSuspended = true
+            setTargetsLit(false)
         case .changed:
             let translation = recognizer.translation(in: self)
             let delta = CGPoint(x: translation.x - lastPanTranslation.x, y: translation.y - lastPanTranslation.y)
