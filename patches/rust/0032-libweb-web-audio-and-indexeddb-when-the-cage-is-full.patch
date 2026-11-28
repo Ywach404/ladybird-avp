@@ -12,11 +12,45 @@ and a page can fill it.
   the processor stops and the node gets processorerror.
 - IndexedDB: converting a binary key to a value makes an ArrayBuffer,
   which the specification asserts cannot fail. It now throws the
-  RangeError, from the key getters of IDBKeyRange, IDBRecord and
-  IDBCursor and from the requests that return keys, whose request fails
-  with it. Injecting a key into a value only ever converts a generated
-  key, a number, so that stays an assertion.
+  RangeError from the key getters of IDBKeyRange, IDBRecord and IDBCursor.
+  The requests that return keys (put, add, getKey, an index's get,
+  getAllKeys, a cursor's update) fail with an "UnknownError"
+  DOMException, as a request's error is a DOMException and this failure
+  is unrelated to the database. Injecting a key into a value only ever
+  converts a generated key, a number, so that stays an assertion.
 
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/cpp.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/cpp.rs
+@@ -66,20 +66,24 @@ impl DomException {
+         })
+     }
+ 
+-    /// The operations of requests only throw DOMExceptions.
++    /// The error of a request, which is a DOMException. The operations of requests throw DOMExceptions, except that
++    /// converting a binary key to a value makes an ArrayBuffer, which throws a RangeError when the primitive storage
++    /// cage has no room for it; the cage is shared by the whole process, and a page can fill it. Such an error becomes
++    /// an "UnknownError" DOMException, which the specification gives for failures unrelated to the database itself.
+     pub(crate) fn from_exception(exception: Exception) -> Self {
++        const NOT_A_DOM_EXCEPTION: &str = "The operation failed: there was no memory for a value it returns";
+         match exception {
+             Exception::Dom(name, message) => Self::create_with_utf16_message(name, &message),
+             Exception::Thrown(throw) => {
+                 // SAFETY: The value is live while the call reads it.
+                 let exception = unsafe { web_indexed_db_dom_exception_from_value(throw.value().to_raw()) };
+-                assert!(!exception.is_null(), "the operation of a request threw a DOMException");
++                if exception.is_null() {
++                    return Self::create("UnknownError", NOT_A_DOM_EXCEPTION);
++                }
+                 // SAFETY: LibWeb returns a live DOMException.
+                 Self(unsafe { CppCell::from_raw(exception) })
+             }
+-            Exception::TypeError(_) | Exception::RangeError(_) => {
+-                unreachable!("the operation of a request threw a DOMException")
+-            }
++            Exception::TypeError(_) | Exception::RangeError(_) => Self::create("UnknownError", NOT_A_DOM_EXCEPTION),
+         }
+     }
+ 
 --- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_cursor.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/idb_cursor.rs
 @@ -292,7 +292,7 @@ impl IDBCursor {

@@ -8,7 +8,10 @@ Web Crypto result or Uint8Array.fromBase64() end the app. create_from_bytes()
 now goes through try_create_written_by(), which collects once and retries
 before it throws, as CreateByteDataBlock does, and so does the embedding
 ABI's js_array_buffer_create_from_bytes(), which now returns a
-completion. Each caller reports it as its specification allows:
+completion. The RangeError is made in the realm the buffer was for:
+embedders make these buffers in tasks that run no script, where there is
+no current realm to throw in. Each caller reports it as its specification
+allows:
 
 - Uint8Array.fromBase64(), FileReaderSync, WebAssembly.Module
   customSections(), SubtleCrypto exportKey() and the encapsulation
@@ -53,6 +56,15 @@ completion. Each caller reports it as its specification allows:
          bytes,
 --- a/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
 +++ b/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
+@@ -31,7 +31,7 @@ use crate::layout::object::Object;
+ use crate::layout::value::Value;
+ use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
+ use crate::runtime::big_int::BigInt;
+-use crate::runtime::completion::{Must, ThrowCompletionOr};
++use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
+ use crate::runtime::error::ErrorKind;
+ use crate::runtime::error_types::ErrorType;
+ use crate::runtime::function_object::FunctionObject;
 @@ -809,24 +809,27 @@ impl ArrayBuffer {
          Ok(array_buffer)
      }
@@ -94,6 +106,23 @@ completion. Each caller reports it as its specification allows:
      pub fn try_create_written_by(
          vm: &Vm,
          realm: Gc<Realm>,
+@@ -839,11 +842,11 @@ impl ArrayBuffer {
+         }
+         let Ok(buffer) = allocate_or_retry_after_gc(vm.heap(), || OwnedBackingStore::create_uninitialized(byte_length))
+         else {
+-            return vm.throw_completion(
+-                ErrorKind::RangeError,
+-                ErrorType::NotEnoughMemoryToAllocate,
+-                &[&byte_length],
+-            );
++            // NB: Embedders make buffers from bytes in tasks that run no script, with no execution context and so no
++            //     current realm, which vm.throw_completion() needs. The error is made in `realm`, where the buffer
++            //     would have been.
++            let message = ErrorType::NotEnoughMemoryToAllocate.message(&[&byte_length]);
++            return Err(Throw::new(Value::from_object(ErrorKind::RangeError.create(vm, realm, message))));
+         };
+         let prototype = prototype_for_shared_state(vm, realm, is_shared);
+         let array_buffer = realm.create_object(vm, |_| {
 --- a/Libraries/LibJS/Rust/src/runtime/uint8_array.rs
 +++ b/Libraries/LibJS/Rust/src/runtime/uint8_array.rs
 @@ -124,7 +124,7 @@ impl Uint8ArrayConstructorHelpers {
