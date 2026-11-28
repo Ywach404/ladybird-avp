@@ -1,29 +1,85 @@
 LibWasm: on visionOS, check every memory access and reserve no guard
-region, at most 1 GiB per memory.
+region, at most 1 GiB per memory and 4 GiB for all memories together.
 
 A memory32 reserves 8 GiB plus a page of guard so that unchecked
 accesses to memory 0 fault instead of being checked. The memories live
 in the primitive storage cage, which is 8 GiB on visionOS (ladybird
 0012), so not one fits and instantiation fails with a LinkError.
 
+The cage is shared by the whole process, and the JavaScript engine
+needs it too: the feedback of every function it compiles is allocated
+there, and a failure to allocate it panics. A memory with no maximum
+reserves 1 GiB, so without a cap on all memories together eight of them
+filled the cage and the next compile anywhere ended the app.
+
 --- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
 +++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
-@@ -30,6 +30,14 @@
+@@ -29,7 +29,54 @@
+ /// The bytes a memory32 memory reserves: every address (u32) plus every offset (u32), plus one page for the width of
  /// the access.
  pub const GUARDED_RESERVATION_SIZE: u64 = 2 * (MEMORY32_MAX_PAGES * PAGE_SIZE) + PAGE_SIZE;
- 
++
 +/// The most pages a memory reserves on visionOS, either address type: 1 GiB. A visionOS app has about 64 GiB of address
-+/// space, and the primitive storage cage that holds a page's memories is 8 GiB there, so a memory32 cannot have the
-+/// 8 GiB of guard pages above. The validator quickens every access into a bounds-checked one on visionOS instead, so
-+/// no memory needs a guard region, and each reserves only what it may grow to, up to this. A memory that asks for more
-+/// grows as far as this and then fails to grow, which a page sees as memory.grow returning -1.
++/// space, and the primitive storage cage that holds every memory of the process is 8 GiB there, so a memory32 cannot
++/// have the 8 GiB of guard pages above. The validator quickens every access into a bounds-checked one on visionOS
++/// instead, so no memory needs a guard region, and each reserves only what it may grow to (its declared maximum), up
++/// to this. A memory that asks for more grows as far as this and then fails to grow, which a page sees as memory.grow
++/// returning -1.
 +#[cfg(target_os = "visionos")]
 +const VISIONOS_MAX_RESERVED_PAGES: u64 = 1 << 14;
++
++/// The most bytes all memories of the process reserve together on visionOS: 4 GiB, half the cage. Every service runs
++/// in one process there, so the cage is shared by every page, and the JavaScript engine allocates from it too (array
++/// buffers, and the feedback of every function it compiles, which it cannot do without). A memory with no maximum
++/// reserves a whole 1 GiB, so without a cap a few lines of script fill the cage and the next compile anywhere in the
++/// app fails. Past this, a memory is not made, which a page sees as a RangeError or a LinkError, as for any failed
++/// reservation.
++#[cfg(target_os = "visionos")]
++const VISIONOS_MAX_TOTAL_RESERVED_BYTES: u64 = 4 << 30;
++
++/// The bytes all memories of the process reserve now, on visionOS.
++#[cfg(target_os = "visionos")]
++static VISIONOS_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
++
++/// A part of VISIONOS_MAX_TOTAL_RESERVED_BYTES that a reservation holds, given back when it drops.
++#[cfg(target_os = "visionos")]
++struct ReservedBytes(u64);
++
++#[cfg(target_os = "visionos")]
++impl ReservedBytes {
++    fn take(bytes: u64) -> Option<Self> {
++        VISIONOS_RESERVED_BYTES
++            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
++                reserved
++                    .checked_add(bytes)
++                    .filter(|&total| total <= VISIONOS_MAX_TOTAL_RESERVED_BYTES)
++            })
++            .ok()
++            .map(|_| Self(bytes))
++    }
++}
+ 
++#[cfg(target_os = "visionos")]
++impl Drop for ReservedBytes {
++    fn drop(&mut self) {
++        VISIONOS_RESERVED_BYTES.fetch_sub(self.0, Ordering::Relaxed);
++    }
++}
 +
  /// The address ranges all memories reserve, for the fault handler to recognize accesses that ran off a memory.
  static RESERVATIONS: RangeSet = RangeSet::new();
  
-@@ -63,6 +71,17 @@
+@@ -44,6 +91,9 @@
+     size: usize,
+     maximum_pages: u64,
+     backing: Backing,
++    /// Dropped after the storage is released.
++    #[cfg(target_os = "visionos")]
++    _reserved_bytes: ReservedBytes,
+ }
+ 
+ enum Backing {
+@@ -63,6 +113,17 @@
  impl Reservation {
      /// A reservation for a memory of the type, with nothing committed.
      fn new(ty: MemoryType, heap: &super::heap::Heap) -> Option<Self> {
@@ -41,6 +97,25 @@ in the primitive storage cage, which is 8 GiB on visionOS (ladybird
          let (maximum_pages, capacity, guard_size) = match ty.limits.address_type {
              AddressType::I32 => {
                  let maximum_pages = ty.limits.max.unwrap_or(MEMORY32_MAX_PAGES).min(MEMORY32_MAX_PAGES);
+@@ -79,6 +140,9 @@
+             return None;
+         }
+         let size = (capacity + guard_size) as usize;
++        // NB: Given back if the reservation fails below.
++        #[cfg(target_os = "visionos")]
++        let reserved_bytes = ReservedBytes::take(size as u64)?;
+         let (base, backing) = match heap.gc() {
+             Some(gc) => {
+                 let interface = gc.interface;
+@@ -121,6 +185,8 @@
+             size,
+             maximum_pages,
+             backing,
++            #[cfg(target_os = "visionos")]
++            _reserved_bytes: reserved_bytes,
+         };
+         // NB: Dropping the reservation releases it if this fails.
+         RESERVATIONS.add(base as usize, size).then_some(reservation)
 --- a/Libraries/LibWasm/Module/src/validator.rs
 +++ b/Libraries/LibWasm/Module/src/validator.rs
 @@ -721,8 +721,12 @@

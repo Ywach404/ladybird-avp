@@ -9,7 +9,7 @@
   header h1 { margin: 0; font-size: 30px; }
   #verdict { margin: 24px 28px 8px; font-size: 40px; font-weight: bold; color: #b00020; }
   #verdict.ok { color: #2a7d2e; }
-  ul { margin: 0 28px; font-size: 22px; font-family: Courier; }
+  ul { margin: 0 28px; font-size: 16px; font-family: Courier; }
   li.bad { color: #b00020; }
 </style>
 </head>
@@ -20,8 +20,10 @@
 <script>
   // Two hand-assembled modules, the same code over a memory of 1 page with no maximum (A) and one with a maximum of 2
   // pages (B). Each exports its memory and store(addr, value), load(addr), grow(pages), add(a, b), and loadhi(addr),
-  // an i32.load at offset 0xFFFFFFF0. Inline bytes, so the page needs no fetch.
+  // an i32.load at offset 0xFFFFFFF0. A third (S) has a memory of exactly 1 page and exports vcopy(src, dst), a
+  // v128.load from src stored with v128.store at dst. Inline bytes, so the page needs no fetch.
 const moduleA = new Uint8Array([0,97,115,109,1,0,0,0,1,17,3,96,2,127,127,0,96,1,127,1,127,96,2,127,127,1,127,3,6,5,0,1,1,2,1,5,3,1,0,1,7,44,6,3,109,101,109,2,0,5,115,116,111,114,101,0,0,4,108,111,97,100,0,1,4,103,114,111,119,0,2,3,97,100,100,0,3,6,108,111,97,100,104,105,0,4,10,46,5,9,0,32,0,32,1,54,2,0,11,7,0,32,0,40,2,0,11,6,0,32,0,64,0,11,7,0,32,0,32,1,106,11,11,0,32,0,40,2,240,255,255,255,15,11]);
+const moduleS = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,2,127,127,0,3,2,1,0,5,4,1,1,1,1,7,15,2,3,109,101,109,2,0,5,118,99,111,112,121,0,0,10,16,1,14,0,32,1,32,0,253,0,4,0,253,11,4,0,11]);
 const moduleB = new Uint8Array([0,97,115,109,1,0,0,0,1,17,3,96,2,127,127,0,96,1,127,1,127,96,2,127,127,1,127,3,6,5,0,1,1,2,1,5,4,1,1,1,2,7,44,6,3,109,101,109,2,0,5,115,116,111,114,101,0,0,4,108,111,97,100,0,1,4,103,114,111,119,0,2,3,97,100,100,0,3,6,108,111,97,100,104,105,0,4,10,46,5,9,0,32,0,32,1,54,2,0,11,7,0,32,0,40,2,0,11,6,0,32,0,64,0,11,7,0,32,0,32,1,106,11,11,0,32,0,40,2,240,255,255,255,15,11]);
   const checks = [];
   function check(name, expected, run) {
@@ -50,6 +52,51 @@ const moduleB = new Uint8Array([0,97,115,109,1,0,0,0,1,17,3,96,2,127,127,0,96,1,
     check("B grow past its maximum", -1, () => b.grow(5));
     check("B load past the end traps", "RuntimeError", () => b.load(131072));
   }
+  // On visionOS a memory reserves at most 1 GiB (16384 pages) of the 8 GiB cage, and all memories of the process at
+  // most 4 GiB together. A has no maximum, so it reserves the whole 1 GiB: it can grow to 1 GiB and no further.
+  if (a) {
+    check("A grow to 16384 pages (1 GiB)", 2, () => a.grow(16382));
+    check("A grow past 1 GiB", -1, () => a.grow(1));
+    check("A last word of 1 GiB", 0, () => a.load(1073741820));
+    check("A load at 1 GiB traps", "RuntimeError", () => a.load(1073741824));
+  }
+  check("Memory of 16385 initial pages", "RangeError", () => new WebAssembly.Memory({ initial: 16385 }));
+  let s;
+  check("instantiate S (SIMD)", "ok", () => { s = instantiate(moduleS); return "ok"; });
+  if (s) {
+    check("S v128 load then store", "1,2,3,4", () => {
+      const words = new Int32Array(s.mem.buffer);
+      words.set([1, 2, 3, 4], 0);
+      s.vcopy(0, 32);
+      return Array.from(words.subarray(8, 12)).join(",");
+    });
+    check("S v128 load of the last 16 bytes", "ok", () => { s.vcopy(65520, 0); return "ok"; });
+    check("S v128 load past the end traps", "RuntimeError", () => s.vcopy(65521, 0));
+    check("S v128 store past the end traps", "RuntimeError", () => s.vcopy(0, 65528));
+  }
+  // Memories with a maximum reserve only that, so many fit. Memories with none reserve 1 GiB each: with A's 1 GiB and
+  // a few pages of B and S live, two more fit under the 4 GiB, and the third is refused.
+  let capped = [];
+  check("32 memories with a maximum of 2 pages", 32, () => {
+    for (let i = 0; i < 32; i++) capped.push(new WebAssembly.Memory({ initial: 1, maximum: 2 }));
+    return capped.length;
+  });
+  capped = null;
+  let unbounded = [];
+  check("memories with no maximum, up to 32", "RangeError after 2", () => {
+    try {
+      for (let i = 0; i < 32; i++) unbounded.push(new WebAssembly.Memory({ initial: 1 }));
+    } catch (e) {
+      return e.constructor.name + " after " + unbounded.length;
+    }
+    return "no error after " + unbounded.length;
+  });
+  check("instantiate A at the cap", "LinkError", () => instantiate(moduleA));
+  // New source, so the engine compiles a new function and allocates its feedback in the cage.
+  check("JavaScript compiles at the cap", 45, () =>
+    new Function("n", "let sum = 0; for (let i = 0; i < n; i++) sum += i; return sum;")(10));
+  unbounded = null;
+  check("a memory with no maximum after release", "ok", () => { new WebAssembly.Memory({ initial: 1 }); return "ok"; });
   const list = document.getElementById("checks");
   let failed = 0;
   for (const c of checks) {
@@ -59,7 +106,7 @@ const moduleB = new Uint8Array([0,97,115,109,1,0,0,0,1,17,3,96,2,127,127,0,96,1,
     item.textContent = (ok ? "ok   " : "FAIL ") + c.name + ": " + c.got + (ok ? "" : " (expected " + c.expected + ")");
     list.appendChild(item);
   }
-  const passed = failed === 0 && checks.length === 13;
+  const passed = failed === 0 && checks.length === 28;
   const verdict = document.getElementById("verdict");
   verdict.textContent = passed ? "WASM RAN: " + checks.length + " of " + checks.length + " checks" : "WASM FAILED: " + failed + " of " + checks.length + " checks";
   verdict.className = passed ? "ok" : "";
