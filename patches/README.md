@@ -15,8 +15,9 @@ applied by `scripts/build-rust-xrsimulator.sh` to a copy in `build/rust-src`.
 Findings and reasoning in `rust/NOTES.md`.
 
 `ladybird/`: patches to Ladybird's own CMake and C++ for a visionOS
-simulator build of its libraries, applied after `rust/` by
-`scripts/build-ladybird-xrsimulator.sh` to a copy in `build/ladybird-src`.
+build of its libraries (simulator and device), applied after `rust/` by
+`scripts/build-ladybird-xrsimulator.sh` to a copy in `build/ladybird-src`
+(`build/ladybird-src-xros` with `PLATFORM=xros`).
 Reasoning in `docs/decisions.md`.
 
 0006 runs the services as threads on visionOS: LibWebView hands each
@@ -28,3 +29,9 @@ off (one WebContent, no site isolation, no spare process). It also adds
 `launcher/` to the CMake tree when `LADYBIRD_AVP_LAUNCHER_DIR` is set. 0007
 gives visionOS its system font directory and CoreText drawing in the
 Compositor. Reasoning for both in `docs/decisions.md`.
+
+0008 to 0010 (and rust 0008) are what a device app container allows and the
+simulator never tested: resources inside the `.app`, the standard paths in
+the container's `Library/` and `tmp/`, and unlinked temporary files in place
+of POSIX shared memory, which the device sandbox denies. Reasoning in
+`docs/decisions.md`.
