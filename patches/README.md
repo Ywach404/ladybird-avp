@@ -53,3 +53,8 @@ Rust 0050 rescales the Compositor's known scroll offsets when the device
 pixels per CSS pixel change, so a page zoom keeps each scroll's CSS
 position instead of jumping at the next scroll. Upstream code, not
 visionOS specific. Reasoning in `docs/decisions.md` (L3).
+
+0051 adds `scroll_viewport_by` to WebContent's IPC, so the visionOS app can
+keep a pinch's focus still by scrolling the top-level viewport, with no
+wheel event for the page's listeners or a nested scroller to take.
+Reasoning in `docs/decisions.md` (L3).
