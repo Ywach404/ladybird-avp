@@ -189,6 +189,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     var targetViewPoolSize: Int { targetViews.count }
 
+    /// Whether the frame on screen is scaled for a pinch or a zoom still pending.
+    var isShowingZoomPreview: Bool { !CATransform3DIsIdentity(frameLayer.transform) }
+
     /// The target views on screen now, in the order the page listed them.
     var shownTargetFrames: [CGRect] {
         targetViews.filter { !$0.isHidden }.map(\.frame)

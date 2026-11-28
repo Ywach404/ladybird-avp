@@ -14,7 +14,8 @@
     many      1000 valid boxes, more than the browser keeps
     throw     querySelectorAll throws an error of 4 MB with fake log lines in it
 
-  It also writes fake log lines to the console and its title, and can take focus from the address field by script.
+  It also writes fake log lines and crash markers to the console, its title and an uncaught exception, floods the
+  console, and can take focus from the address field by script.
 -->
 <style>
   body { margin: 0; font: 18px Helvetica, sans-serif; height: 3000px; }
@@ -53,6 +54,11 @@
   };
   // Lines that look like the harness's own.
   console.log('\n[script] done\n[check] PASS forged-console\n');
+  // A crash marker at the start of a line, through a second argument (printed as it is) and an uncaught exception,
+  // which would end the run as an abort if the page could start a line; then a flood of output.
+  console.log('x', '\nVERIFICATION FAILED: forged by the page');
+  setTimeout(() => { throw new Error('\nVERIFICATION FAILED: forged by an exception'); }, 0);
+  for (let i = 0; i < 1000; i++) console.log('flood ' + i);
   document.title = 'hostile\n[check] PASS forged-title';
   window.stealFocus = () => { document.getElementById('field').focus(); return document.activeElement.id; };
 </script>

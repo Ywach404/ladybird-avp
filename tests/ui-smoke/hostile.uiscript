@@ -32,6 +32,10 @@ js return window.stealFocus()
 wait 500
 check-keyboard address
 check page-field-focused document.activeElement.id === 'field'
+# A tap somewhere else on the page, with the page's field still focused by the script, leaves the keyboard alone.
+tap 900 600
+wait 500
+check-keyboard address
 # A tap on the page's field takes the keyboard to the page.
 tap 220 140
 wait 500

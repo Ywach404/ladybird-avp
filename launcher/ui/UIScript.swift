@@ -35,6 +35,8 @@
 //   keyboard               logs whether the page view has the keyboard
 //   check-keyboard <who>   checks who has the keyboard: page or address
 //   check-target-count <n> asks the page for targets and checks that n views are shown
+//   check-target-count-at-least <n>  the same, at least n
+//   check-preview-settled  checks that no pinch preview scales the frame on screen
 
 import Foundation
 import ImageIO
@@ -231,6 +233,14 @@ enum UIScript {
             let pageHasIt = browser.pageView?.isFirstResponder == true && !browser.isAddressFieldFocused
             let holder = browser.isAddressFieldFocused ? "address" : (pageHasIt ? "page" : "nobody")
             check("keyboard-with-\(rest)", holder == rest, detail: "the keyboard is with \(holder)")
+        case "check-preview-settled":
+            let showing = browser.pageView?.isShowingZoomPreview ?? true
+            check("preview-settled", !showing, detail: showing ? "the frame is still scaled" : "the frame is shown as drawn")
+        case "check-target-count-at-least":
+            _ = await freshTargets(browser: browser)
+            let shown = browser.pageView?.shownTargetFrames.count ?? -1
+            let expected = numbers.first.map(Int.init) ?? 1
+            check("target-count-at-least-\(expected)", shown >= expected, detail: "\(shown) views shown")
         case "check-target-count":
             // Asks the page again, then counts the views on screen.
             _ = await freshTargets(browser: browser)
