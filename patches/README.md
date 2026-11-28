@@ -40,3 +40,10 @@ of POSIX shared memory, which the device sandbox denies. Reasoning in
 64 GiB a visionOS app can have: the GC heap region reserved alone at an
 aligned address, the primitive storage cage at 8 GiB, and zone and column
 limits at 512 MiB.
+
+0020 and rust 0020 make the cage's offset mask the 8 GiB cage's own on
+visionOS, so a masked offset stays inside the reservation. Rust 0021
+checks every WebAssembly memory access on visionOS and reserves no guard
+region, at most 1 GiB per memory, so memories fit in the cage. 0021 opens
+fonts that only CoreText can draw by name on visionOS, as on macOS
+(PingFang, the fallback for Han). Reasoning in `docs/decisions.md`.
