@@ -1,0 +1,256 @@
+--- a/Libraries/LibWeb/Rust/src/paint_stage.rs
++++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
+@@ -28,6 +28,7 @@
+ use std::ffi::c_void;
+ use std::marker::PhantomData;
+ use std::ptr::NonNull;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::OnceLock;
+ 
+ unsafe extern "C" {
+@@ -216,24 +217,74 @@
+ unsafe impl Send for StageCell {}
+ unsafe impl Sync for StageCell {}
+ 
+-/// What the Paint thread presents with.
+-#[derive(Default)]
+-struct PaintStage {
+-    /// The poster of the connection to the compositor, while it can be reached.
+-    poster: Option<CompositorPoster>,
++/// A thread that hosts documents and has a connection of its own to the compositor. A process has one host thread,
++/// its main thread, unless it runs several WebContents as threads of one process, as the visionOS app does, where the one
++/// Paint thread presents for every one of them, each through its own connection.
++type HostId = u64;
++
++static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
++
++thread_local! {
++    static HOST_ID: HostId = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
++}
++
++/// The calling thread, as a host of documents.
++fn current_host() -> HostId {
++    HOST_ID.with(|id| *id)
++}
++
++/// The connection of one host thread to the compositor, while it can be reached.
++struct HostPoster {
++    poster: CompositorPoster,
+     /// What the compositor at the other end of the poster keeps of the display lists sent for each context, which a
+     /// new connection starts without.
+     sent_display_list_chunks: std::collections::HashMap<CompositorContextId, SentDisplayListChunks>,
++}
++
++/// What the Paint thread presents with.
++#[derive(Default)]
++struct PaintStage {
++    /// The poster of each host thread's connection to the compositor.
++    posters: std::collections::HashMap<HostId, HostPoster>,
++    /// The host that handed over a poster last, whose poster presents a context that no host has claimed.
++    latest_host: Option<HostId>,
++    /// The host thread of each context, whose poster presents its frames.
++    context_hosts: std::collections::HashMap<CompositorContextId, HostId>,
+     /// A clock tick that runs as a context is destroyed can still hand the Paint thread a frame of it after it was
+     /// forgotten. No context takes the id of a destroyed one, so its frames are dropped.
+     destroyed_context_ids: std::collections::HashSet<CompositorContextId>,
+ }
+ 
+ impl PaintStage {
+-    fn present_through(&mut self, poster: Option<CompositorPoster>) {
+-        self.poster = poster;
+-        self.sent_display_list_chunks.clear();
++    fn present_through(&mut self, host: HostId, poster: Option<CompositorPoster>) {
++        match poster {
++            Some(poster) => {
++                self.posters.insert(
++                    host,
++                    HostPoster {
++                        poster,
++                        sent_display_list_chunks: std::collections::HashMap::new(),
++                    },
++                );
++                self.latest_host = Some(host);
++            }
++            None => {
++                self.posters.remove(&host);
++            }
++        }
+     }
++
++    fn host_of_context(&self, context_id: CompositorContextId) -> Option<HostId> {
++        self.context_hosts.get(&context_id).copied().or(self.latest_host)
++    }
++
++    fn forget_host(&mut self, host: HostId) {
++        self.posters.remove(&host);
++        self.context_hosts.retain(|_, context_host| *context_host != host);
++        if self.latest_host == Some(host) {
++            self.latest_host = None;
++        }
++    }
+ }
+ 
+ static PAINT_THREAD: OnceLock<PaintThread> = OnceLock::new();
+@@ -272,31 +323,35 @@
+         })
+     }
+ 
+-    /// The poster frames are presented through, or none while the compositor cannot be reached.
+-    pub(crate) fn poster(&self) -> Option<&CompositorPoster> {
+-        self.stage.poster.as_ref()
++    /// The poster the host's frames are presented through, or none while the compositor cannot be reached.
++    fn poster_of_host(&self, host: HostId) -> Option<&CompositorPoster> {
++        self.stage.posters.get(&host).map(|host_poster| &host_poster.poster)
+     }
+ 
+-    /// The poster frames are presented through, with what the compositor keeps of the display lists sent for each
+-    /// context, or none while the compositor cannot be reached.
++    /// The poster the context's frames are presented through, with what the compositor keeps of the display lists sent
++    /// for each context of its host, or none while the compositor cannot be reached.
+     pub(crate) fn poster_and_sent_display_list_chunks(
+         &mut self,
++        context_id: CompositorContextId,
+     ) -> Option<(
+         &CompositorPoster,
+         &mut std::collections::HashMap<CompositorContextId, SentDisplayListChunks>,
+     )> {
+-        let stage = &mut *self.stage;
+-        Some((stage.poster.as_ref()?, &mut stage.sent_display_list_chunks))
++        let host = self.stage.host_of_context(context_id)?;
++        let host_poster = self.stage.posters.get_mut(&host)?;
++        Some((&host_poster.poster, &mut host_poster.sent_display_list_chunks))
+     }
+ 
+     pub(crate) fn context_was_destroyed(&self, context_id: CompositorContextId) -> bool {
+         self.stage.destroyed_context_ids.contains(&context_id)
+     }
+ 
+-    /// Drops the poster of a compositor that can no longer be reached: the connection learns of that on its own thread,
+-    /// and hands over the poster of the next one.
+-    pub(crate) fn lose_compositor(&mut self) {
+-        self.stage.present_through(None);
++    /// Drops the poster the context's frames went through, to a compositor that can no longer be reached: the
++    /// connection learns of that on its own thread, and hands over the poster of the next one.
++    pub(crate) fn lose_compositor(&mut self, context_id: CompositorContextId) {
++        if let Some(host) = self.stage.host_of_context(context_id) {
++            self.stage.present_through(host, None);
++        }
+     }
+ }
+ 
+@@ -347,12 +402,42 @@
+ pub unsafe extern "C" fn paint_stage_adopt_compositor_poster(poster: FfiThreadSafeMessagePoster) {
+     // SAFETY: Guaranteed by the caller.
+     let incoming = IncomingPoster(unsafe { CompositorPoster::adopt(poster) });
++    let host = current_host();
+     paint_thread().post(move || {
+         let IncomingPoster(poster) = incoming;
+-        Presenting::lend(|presenting| presenting.stage.present_through(Some(poster)));
++        Presenting::lend(|presenting| presenting.stage.present_through(host, Some(poster)));
+     });
+ }
+ 
++/// Has the frames of the context `context_id` names go through the poster of the calling thread's connection to the
++/// compositor. Only the compositor host calls this, on the thread that hosts the context's document, as it makes the
++/// context, which declares it.
++#[unsafe(no_mangle)]
++pub extern "C" fn paint_stage_bind_compositor_context(context_id: u64) {
++    let host = current_host();
++    paint_thread().post(move || {
++        Presenting::lend(|presenting| {
++            presenting
++                .stage
++                .context_hosts
++                .insert(CompositorContextId(context_id), host);
++        });
++    });
++}
++
++/// Forgets the calling thread's poster and the contexts it hosted, after the frames handed to the Paint thread before.
++/// A thread that hosts documents calls this as it ends before its process does, which declares it.
++#[unsafe(no_mangle)]
++pub extern "C" fn paint_stage_forget_this_host() {
++    let Some(paint_thread) = PAINT_THREAD.get() else {
++        return;
++    };
++    let host = current_host();
++    paint_thread.thread.post(move || {
++        Presenting::lend(|presenting| presenting.stage.forget_host(host));
++    });
++}
++
+ /// Forgets what the compositor kept of the display lists sent for the context `context_id` names, after the frames
+ /// handed to the Paint thread before, and drops the frames of the context handed to it after. Only the compositor host
+ /// calls this, as it destroys the context, which declares it. The compositor never gives a destroyed context's id to
+@@ -365,7 +450,12 @@
+     paint_thread.thread.post(move || {
+         Presenting::lend(|presenting| {
+             let context_id = CompositorContextId(context_id);
+-            presenting.stage.sent_display_list_chunks.remove(&context_id);
++            if let Some(host) = presenting.stage.host_of_context(context_id) {
++                if let Some(host_poster) = presenting.stage.posters.get_mut(&host) {
++                    host_poster.sent_display_list_chunks.remove(&context_id);
++                }
++            }
++            presenting.stage.context_hosts.remove(&context_id);
+             presenting.stage.destroyed_context_ids.insert(context_id);
+         });
+     });
+@@ -394,15 +484,17 @@
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn paint_stage_request_screenshot(request: NonNull<c_void>) {
+     let request = ScreenshotRequest(request);
++    // NB: The request is made on the thread that hosts the context, whose poster takes it.
++    let host = current_host();
+     paint_thread().post(move || {
+         Presenting::lend(|presenting| {
+-            let Some(poster) = presenting.poster() else {
++            let Some(poster) = presenting.poster_of_host(host) else {
+                 return;
+             };
+             let request = std::mem::ManuallyDrop::new(request);
+             // SAFETY: The stage holds the poster, and C++ takes the request over.
+             if !unsafe { web_compositor_post_screenshot_request(poster.as_cpp_poster(), request.0.as_ptr()) } {
+-                presenting.lose_compositor();
++                presenting.stage.present_through(host, None);
+             }
+         });
+     });
+--- a/Libraries/LibWeb/Rust/src/painting/presentation.rs
++++ b/Libraries/LibWeb/Rust/src/painting/presentation.rs
+@@ -611,11 +611,12 @@
+         if self.context_was_destroyed(frame.context_id) {
+             return;
+         }
+-        let Some((poster, sent_display_list_chunks)) = self.poster_and_sent_display_list_chunks() else {
++        let context_id = frame.context_id;
++        let Some((poster, sent_display_list_chunks)) = self.poster_and_sent_display_list_chunks(context_id) else {
+             return;
+         };
+         if !post_frame_through(poster, sent_display_list_chunks, frame) {
+-            self.lose_compositor();
++            self.lose_compositor(context_id);
+         }
+     }
+ }
+--- a/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
++++ b/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
+@@ -289,6 +289,18 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn render_clock_lanes_create() -> *mut RenderClockLanes {
+     Box::into_raw(Box::default())
++}
++
++/// Frees the lanes of a render clock that ends before its process does, as each WebContent's does on visionOS, where
++/// every WebContent is a thread of the app.
++///
++/// # Safety
++///
++/// `lanes` must come from `render_clock_lanes_create`, and its clock thread must have ended.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn render_clock_lanes_destroy(lanes: *mut RenderClockLanes) {
++    // SAFETY: Guaranteed by the caller.
++    drop(unsafe { Box::from_raw(lanes) });
+ }
+ 
+ /// # Safety

@@ -8,10 +8,12 @@
 #include <AK/Format.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringView.h>
+#include <LibCore/EventLoop.h>
 #include <LibIPC/StartupTransport.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMain/Main.h>
 #include <LibThreading/Thread.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/Process.h>
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/ProcessType.h>
@@ -32,16 +34,48 @@ struct ServiceEntry {
     StringView name;
     ServiceMain main;
     size_t stack_size;
-    // Each of these services keeps state in process globals (LibWeb's main thread VM and plugins, RequestServer's
-    // control connection, the Compositor's process features), so a second one cannot share the process. It is refused
-    // with an error the Hub reports, rather than left to abort the whole app on a VERIFY.
-    Atomic<bool>* running;
+    // How many threads of the service run now.
+    Atomic<size_t>* running;
+    // RequestServer keeps its control connection and the Compositor its process features in process globals, so a
+    // second one cannot share the process; it is refused with an error the Hub reports, rather than left to abort the
+    // whole app on a VERIFY. WebContent (one per tab) and ImageDecoder (one per WebContent that decodes) keep theirs
+    // per thread on visionOS (patch 0040), so any number of them run.
+    bool only_one;
 };
 
-Atomic<bool> s_web_content_running { false };
-Atomic<bool> s_compositor_running { false };
-Atomic<bool> s_request_server_running { false };
-Atomic<bool> s_image_decoder_running { false };
+Atomic<size_t> s_web_content_running { 0 };
+Atomic<size_t> s_compositor_running { 0 };
+Atomic<size_t> s_request_server_running { 0 };
+Atomic<size_t> s_image_decoder_running { 0 };
+
+// The Hub's event loop, which hears of each service thread's end.
+RefPtr<Core::WeakEventLoopReference> s_hub_event_loop;
+
+// Reports the end of the service thread it lives on as it is destroyed, which a thread's own locals are even when the
+// thread ends inside a service (pthread_exit) rather than by returning from its main.
+struct ServiceThreadEnd {
+    StringView name;
+    pid_t id { 0 };
+    Atomic<size_t>* running { nullptr };
+    RefPtr<Core::WeakEventLoopReference> hub_event_loop;
+
+    ~ServiceThreadEnd()
+    {
+        if (!running)
+            return;
+        running->fetch_sub(1);
+        warnln("[launcher] {:>6} ms  {} thread {} ended", launch_clock().elapsed_milliseconds(), name, id);
+        if (!hub_event_loop)
+            return;
+        auto event_loop = hub_event_loop->take();
+        if (!event_loop.is_alive())
+            return;
+        event_loop->deferred_invoke([id = id] {
+            WebView::Application::process_manager().in_process_service_did_exit(id);
+        });
+        event_loop->wake();
+    }
+};
 
 // Only what showing pages needs. MediaServer, AudioServer, VideoDecoderServer and WebRTCClient are asked for only
 // by pages that play media or open peer connections, and a launch that fails is reported to the page as a missing
@@ -51,13 +85,13 @@ Optional<ServiceEntry> service_for(WebView::ProcessType type)
     switch (type) {
     case WebView::ProcessType::WebContent:
         // The page's JavaScript runs on this thread, and LibJS wants at least as much stack as it gives a worker.
-        return ServiceEntry { "WebContent"sv, webcontent_service_main, 16 * MiB, &s_web_content_running };
+        return ServiceEntry { "WebContent"sv, webcontent_service_main, 16 * MiB, &s_web_content_running, false };
     case WebView::ProcessType::Compositor:
-        return ServiceEntry { "Compositor"sv, compositor_service_main, 8 * MiB, &s_compositor_running };
+        return ServiceEntry { "Compositor"sv, compositor_service_main, 8 * MiB, &s_compositor_running, true };
     case WebView::ProcessType::RequestServer:
-        return ServiceEntry { "RequestServer"sv, requestserver_service_main, 8 * MiB, &s_request_server_running };
+        return ServiceEntry { "RequestServer"sv, requestserver_service_main, 8 * MiB, &s_request_server_running, true };
     case WebView::ProcessType::ImageDecoder:
-        return ServiceEntry { "ImageDecoder"sv, imagedecoder_service_main, 8 * MiB, &s_image_decoder_running };
+        return ServiceEntry { "ImageDecoder"sv, imagedecoder_service_main, 8 * MiB, &s_image_decoder_running, false };
     default:
         return {};
     }
@@ -75,21 +109,35 @@ ErrorOr<pid_t> start_service_thread(WebView::ProcessType type, ReadonlySpan<Byte
         return Error::from_string_literal("This service does not run in the single-process launcher");
     }
 
-    if (entry->running->exchange(true)) {
-        warnln("[launcher] {:>6} ms  not starting a second {}: one already runs in this process", launch_clock().elapsed_milliseconds(), entry->name);
-        return Error::from_string_literal("A second instance of this service cannot share the process");
+    if (entry->only_one) {
+        size_t expected = 0;
+        if (!entry->running->compare_exchange_strong(expected, 1)) {
+            warnln("[launcher] {:>6} ms  not starting a second {}: one already runs in this process", launch_clock().elapsed_milliseconds(), entry->name);
+            return Error::from_string_literal("A second instance of this service cannot share the process");
+        }
+    } else {
+        entry->running->fetch_add(1);
     }
-    ArmedScopeGuard clear_running { [&] { entry->running->store(false); } };
+    ArmedScopeGuard clear_running { [&] { entry->running->fetch_sub(1); } };
 
     Vector<ByteString> argv_strings;
     argv_strings.append(ByteString::formatted("ladybird-avp-{}", entry->name));
     for (auto const& argument : arguments)
         argv_strings.append(argument);
 
+    // NB: Every launch comes from the Hub's thread, whose event loop runs by the time the first service starts.
+    if (!s_hub_event_loop)
+        s_hub_event_loop = Core::EventLoop::current_weak();
+
     auto id = s_next_service_id.fetch_add(1);
     warnln("[launcher] {:>6} ms  starting {} on a thread (id {}): {}", launch_clock().elapsed_milliseconds(), entry->name, id, argv_strings);
 
-    auto thread = TRY(Threading::Thread::try_create(entry->name, [entry = *entry, argv_strings = move(argv_strings), handle = move(handle)]() mutable -> intptr_t {
+    auto thread = TRY(Threading::Thread::try_create(entry->name, [entry = *entry, id, argv_strings = move(argv_strings), handle = move(handle)]() mutable -> intptr_t {
+        static thread_local ServiceThreadEnd thread_end;
+        thread_end.name = entry.name;
+        thread_end.id = id;
+        thread_end.hub_event_loop = s_hub_event_loop;
+        thread_end.running = entry.running;
         IPC::set_startup_transport_for_current_thread(move(handle));
 
         Vector<char*> argv;
@@ -105,7 +153,6 @@ ErrorOr<pid_t> start_service_thread(WebView::ProcessType type, ReadonlySpan<Byte
             .argv = argv.data(),
             .strings = strings.span(),
         });
-        entry.running->store(false);
         if (result.is_error()) {
             warnln("[launcher] {:>6} ms  {} ended with an error: {}", launch_clock().elapsed_milliseconds(), entry.name, result.error());
             return 1;
@@ -132,6 +179,16 @@ Core::ElapsedTimer& launch_clock()
 void install_in_process_service_launcher()
 {
     WebView::Process::set_in_process_service_launcher(start_service_thread);
+}
+
+size_t running_service_count(StringView name)
+{
+    for (auto type : { WebView::ProcessType::WebContent, WebView::ProcessType::Compositor, WebView::ProcessType::RequestServer, WebView::ProcessType::ImageDecoder }) {
+        auto entry = service_for(type);
+        if (entry.has_value() && entry->name == name)
+            return entry->running->load();
+    }
+    return 0;
 }
 
 Vector<ByteString> hub_arguments_for_one_process(ByteString program_name)

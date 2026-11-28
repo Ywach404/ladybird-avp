@@ -17,8 +17,12 @@ namespace LadybirdAVP {
 // Milliseconds since the process started its launch clock, for the timings every log line carries.
 Core::ElapsedTimer& launch_clock();
 
-// Every launch LibWebView makes from the calling point on comes to this process's threads.
+// Every launch LibWebView makes from the calling point on comes to this process's threads. Each service thread reports
+// its end to the event loop of the Hub, which makes every launch, as a helper process's exit would be reported.
 void install_in_process_service_launcher();
+
+// How many threads of the named service (WebContent, ImageDecoder, ...) run now, from start to end. Any thread.
+size_t running_service_count(StringView name);
 
 // The Hub's arguments for one process: no sandbox (it would confine the whole app, not one helper) and one shared
 // RequestServer (its control connection is a process global, so per-site RequestServers cannot share a process).

@@ -1,0 +1,1773 @@
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -168,6 +168,14 @@
+ #    define AK_TLS_INITIAL_EXEC __attribute__((tls_model("initial-exec")))
+ #else
+ #    define AK_TLS_INITIAL_EXEC
++#endif
++
++// State that a service keeps once per process, where every service is a process of its own. On visionOS every service
++// is a thread of the app's one process, and WebContent runs once per tab, so that state is kept per thread there.
++#if defined(AK_OS_VISIONOS)
++#    define AK_PER_SERVICE_THREAD thread_local
++#else
++#    define AK_PER_SERVICE_THREAD
+ #endif
+ 
+ #define ARCH(arch) (AK_IS_ARCH_##arch())
+--- a/Libraries/LibAudio/AudioDevices.cpp
++++ b/Libraries/LibAudio/AudioDevices.cpp
+@@ -13,7 +13,8 @@
+ 
+ AudioDevices& AudioDevices::the()
+ {
+-    static AudioDevices& devices = *new AudioDevices;
++    // NB: Its listeners call into the realm of one WebContent, whose thread it answers on.
++    static AK_PER_SERVICE_THREAD AudioDevices& devices = *new AudioDevices;
+     devices.ensure_watching();
+     return devices;
+ }
+--- a/Libraries/LibAudio/ClientConnection.cpp
++++ b/Libraries/LibAudio/ClientConnection.cpp
+@@ -17,8 +17,9 @@
+ // The server captures in fragments of this length, so the pump need not look more often.
+ static constexpr AK::Duration CAPTURE_PUMP_PERIOD = AK::Duration::from_milliseconds(20);
+ 
+-static NeverDestroyed<ClientConnection::TransportFactory> s_transport_factory;
+-static NeverDestroyed<RefPtr<ClientConnection>> s_connection;
++// NB: Each WebContent's factory reaches that WebContent's own UI connection.
++static AK_PER_SERVICE_THREAD NeverDestroyed<ClientConnection::TransportFactory> s_transport_factory;
++static AK_PER_SERVICE_THREAD NeverDestroyed<RefPtr<ClientConnection>> s_connection;
+ 
+ void ClientConnection::set_transport_factory(TransportFactory factory)
+ {
+--- a/Libraries/LibGfx/Font/FontDatabase.cpp
++++ b/Libraries/LibGfx/Font/FontDatabase.cpp
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <AK/FlyString.h>
++#include <AK/Mutex.h>
+ #include <LibCore/StandardPaths.h>
+ #include <LibGfx/Font/Font.h>
+ #include <LibGfx/Font/FontDatabase.h>
+@@ -67,7 +68,10 @@
+ {
+ #if defined(AK_OS_VISIONOS)
+     // The Compositor and WebContent are threads of one process on visionOS, and each connects to the same font service
+-    // as it starts. The provider the first one installed answers for both.
++    // as it starts. The provider the first one installed answers for both. Two may get here at once, and the one that
++    // loses must not destroy what the other is reading.
++    static Mutex& s_install_mutex = *new Mutex;
++    MutexLocker locker(s_install_mutex);
+     if (m_system_font_provider)
+         return *m_system_font_provider;
+ #endif
+--- a/Libraries/LibURL/URL.cpp
++++ b/Libraries/LibURL/URL.cpp
+@@ -423,6 +423,11 @@
+ 
+ void set_file_scheme_urls_have_tuple_origins()
+ {
++#if defined(AK_OS_VISIONOS)
++    // The Hub and every WebContent are threads of one process on visionOS, and each sets this from the same option.
++    if (s_file_scheme_urls_have_tuple_origins)
++        return;
++#endif
+     VERIFY(!s_file_scheme_urls_have_tuple_origins);
+     s_file_scheme_urls_have_tuple_origins = true;
+ }
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
+@@ -100,18 +100,70 @@
+ }
+ 
+ // The VM of the window agent. A process that hosts only workers has none.
++// NB: On visionOS every WebContent is a thread of the app's one process, each with a window agent of its own, so the
++//     window agent and its VM belong to the thread that runs it.
+ static auto& main_thread_vm_ptr()
+ {
++#if defined(AK_OS_VISIONOS)
++    static thread_local NeverDestroyed<RefPtr<JS::VM>> vm;
++#else
+     static NeverDestroyed<RefPtr<JS::VM>> vm;
++#endif
+     return *vm;
+ }
+ 
++#if defined(AK_OS_VISIONOS)
++// The window agent's VM and event loop while shut_down_agent() destroys the VM, for the finalizers of its cells that ask
++// for them.
++static thread_local JS::VM* s_window_vm_being_destroyed { nullptr };
++static thread_local HTML::EventLoop* s_window_event_loop_being_destroyed { nullptr };
++
++HTML::EventLoop* event_loop_of_window_agent_being_shut_down()
++{
++    return s_window_event_loop_being_destroyed;
++}
++#endif
++
+ static Atomic<bool, AK::MemoryOrder::memory_order_relaxed> s_collect_garbage_on_every_allocation { false };
+ static Atomic<size_t, AK::MemoryOrder::memory_order_relaxed> s_worker_agent_count { 0 };
+ 
++#if defined(AK_OS_VISIONOS)
++static thread_local Vector<Function<void()>>* s_before_agent_shuts_down { nullptr };
++static thread_local Vector<Function<void()>>* s_after_agent_shut_down { nullptr };
++
++void before_this_agent_shuts_down(Function<void()> steps)
++{
++    if (!s_before_agent_shuts_down)
++        s_before_agent_shuts_down = new Vector<Function<void()>>;
++    s_before_agent_shuts_down->append(move(steps));
++}
++
++void after_this_agent_shut_down(Function<void()> steps)
++{
++    if (!s_after_agent_shut_down)
++        s_after_agent_shut_down = new Vector<Function<void()>>;
++    s_after_agent_shut_down->append(move(steps));
++}
++
++static void run_and_forget(Vector<Function<void()>>*& list)
++{
++    // NB: The steps may register more, which run too.
++    while (list) {
++        auto* steps = exchange(list, nullptr);
++        for (auto& step : *steps)
++            step();
++        delete steps;
++    }
++}
++#endif
++
+ static HTML::SimilarOriginWindowAgent*& main_thread_similar_origin_window_agent_ptr()
+ {
++#if defined(AK_OS_VISIONOS)
++    static thread_local HTML::SimilarOriginWindowAgent* agent;
++#else
+     static HTML::SimilarOriginWindowAgent* agent;
++#endif
+     return agent;
+ }
+ 
+@@ -857,8 +909,13 @@
+ {
+     auto& vm = JS::VM::the();
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: A window agent lives as long as its WebContent's thread does, which ends with its tab on visionOS.
++    bool const is_window_agent = &vm == main_thread_vm_ptr().ptr();
++#else
+     // NB: A window agent lives as long as its process does.
+     VERIFY(&vm != main_thread_vm_ptr().ptr());
++#endif
+ 
+     auto& agent = static_cast<HTML::Agent&>(*vm.agent());
+     agent.detach_script_abort_handle();
+@@ -889,17 +946,41 @@
+     }
+     Platform::EventLoopPlugin::set_discard_deferred_invocations_on_this_thread(false);
+ 
++#if defined(AK_OS_VISIONOS)
++    run_and_forget(s_before_agent_shuts_down);
++#endif
+     web_rust_shut_down_agent(JS::HostABI::vm_to_abi(vm));
+     ResourceLoader::shut_down();
+     Platform::ImageCodecPlugin::shut_down();
+ 
+     // NB: The VM stays reachable while it is destroyed, as the finalizers of the cells in its heap use it.
++#if defined(AK_OS_VISIONOS)
++    if (is_window_agent) {
++        s_window_vm_being_destroyed = &vm;
++        s_window_event_loop_being_destroyed = agent.event_loop.ptr();
++        // NB: The reference that main_thread_vm_ptr() holds goes first, so that the one below is the last.
++        (void)main_thread_vm_ptr().leak_ref();
++        vm.unref();
++    }
++#endif
+     vm.unref();
++#if defined(AK_OS_VISIONOS)
++    if (is_window_agent) {
++        s_window_vm_being_destroyed = nullptr;
++        s_window_event_loop_being_destroyed = nullptr;
++        main_thread_similar_origin_window_agent_ptr() = nullptr;
++    }
++    run_and_forget(s_after_agent_shut_down);
++#endif
+ 
+     // NB: What this agent used is of no use to this process unless another worker comes along, which may be never. What
+     //     this thread's allocator still holds goes back when the thread exits.
+     Fetch::Engine::WholeBodyTransport::forget_all_on_this_thread();
+     ak_kmalloc_collect();
++#if defined(AK_OS_VISIONOS)
++    if (is_window_agent)
++        return;
++#endif
+     ladybird_did_end_short_lived_thread();
+ 
+     --s_worker_agent_count;
+@@ -913,6 +994,10 @@
+ JS::VM& main_thread_vm()
+ {
+     auto* vm = main_thread_vm_ptr().ptr();
++#if defined(AK_OS_VISIONOS)
++    if (!vm)
++        vm = s_window_vm_being_destroyed;
++#endif
+     VERIFY(vm);
+     VERIFY(&JS::VM::the() == vm);
+     return *vm;
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.h
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.h
+@@ -65,6 +65,33 @@
+ // How many agents other than the window agent are alive in this process, on any thread.
+ WEB_API size_t worker_agent_count();
+ 
++#if defined(AK_OS_VISIONOS)
++// On visionOS every WebContent is a thread of the app, whose window agent shuts down when its tab closes, and LibWeb's
++// per-process state is kept per thread (AK_PER_SERVICE_THREAD). What of it refers to cells has to let go before the
++// heap goes, which refuses to go while a root is left; what the heap's cells refer to as they are finalized can only go
++// after. Each runs on the agent's thread, once, as shut_down_agent() reaches it.
++WEB_API void before_this_agent_shuts_down(Function<void()>);
++WEB_API void after_this_agent_shut_down(Function<void()>);
++
++// While the window agent's VM is destroyed, the agent is gone but the cells of its heap are finalized, and some of them
++// still reach the event loop, whose cell lives until the heap's memory goes.
++WEB_API HTML::EventLoop* event_loop_of_window_agent_being_shut_down();
++#endif
++
++// A root that lives as long as the agent of the thread that first asks for it: as long as the process, where a window
++// agent does; until its window agent shuts down on visionOS, where each WebContent thread has a slot of its own.
++template<typename T>
++GC::Root<T>& root_for_this_agent(GC::Root<T>*& slot)
++{
++    if (!slot) {
++        slot = new GC::Root<T>;
++#if defined(AK_OS_VISIONOS)
++        before_this_agent_shuts_down([&slot] { delete exchange(slot, nullptr); });
++#endif
++    }
++    return *slot;
++}
++
+ WEB_API NonnullOwnPtr<JS::ExecutionContext> create_a_new_javascript_realm(JS::VM&, HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_object, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_this_value);
+ 
+ // Creates a bare Window-backed realm for tests and tools that do not need a full Document.
+--- a/Libraries/LibWeb/Compositor/CompositorHost.cpp
++++ b/Libraries/LibWeb/Compositor/CompositorHost.cpp
+@@ -13,6 +13,7 @@
+ 
+ // The Paint stage keeps what the compositor keeps of the display lists sent for each context.
+ extern "C" void paint_stage_forget_destroyed_compositor_context(u64 context_id);
++extern "C" void paint_stage_bind_compositor_context(u64 context_id);
+ 
+ namespace Web::Compositor {
+ 
+@@ -149,6 +150,9 @@
+ 
+ OwnPtr<CompositorContextHandle> CompositorHost::create_context(Web::CompositorContextId context_id)
+ {
++    // The Paint thread presents the context's frames through this thread's connection to the compositor, which is
++    // not the only one where WebContents are threads of one process.
++    paint_stage_bind_compositor_context(context_id.value());
+     return adopt_own(*new CompositorContextHandle(*this, context_id));
+ }
+ 
+--- a/Libraries/LibWeb/Compositor/RenderClock.cpp
++++ b/Libraries/LibWeb/Compositor/RenderClock.cpp
+@@ -62,12 +62,37 @@
+         Layout::RustFFI::clock_ticks_release(m_ticks);
+ }
+ 
++#if defined(AK_OS_VISIONOS)
++// The WebContent thread's clock on that thread, and the clock a clock thread runs on that one.
++static thread_local RenderClock* s_this_thread_clock { nullptr };
++
++RenderClock& RenderClock::the()
++{
++    if (!s_this_thread_clock)
++        s_this_thread_clock = new RenderClock;
++    return *s_this_thread_clock;
++}
++
++void RenderClock::shut_down_for_this_thread()
++{
++    auto* clock = exchange(s_this_thread_clock, nullptr);
++    if (!clock)
++        return;
++    // The clock thread drops its channel and runs what is queued on it once its loop ends, and nothing reaches the
++    // clock after it is joined.
++    if (clock->invoke_on_clock_thread([] { Core::EventLoop::current().quit(0); }))
++        (void)clock->m_thread->join();
++    RustFFI::render_clock_lanes_destroy(&clock->m_lanes);
++    delete clock;
++}
++#else
+ RenderClock& RenderClock::the()
+ {
+     // The clock lives as long as the process, which ends with its thread still waiting for ticks.
+     static RenderClock& clock = *new RenderClock;
+     return clock;
+ }
++#endif
+ 
+ RenderClock::RenderClock()
+     : m_thread(Threading::Thread::construct("RenderClock"sv, [this] {
+@@ -83,6 +108,9 @@
+ intptr_t RenderClock::thread_main()
+ {
+     GC::forbid_heap_access_on_this_thread();
++#if defined(AK_OS_VISIONOS)
++    s_this_thread_clock = this;
++#endif
+ 
+     Core::EventLoop event_loop;
+     {
+--- a/Libraries/LibWeb/Compositor/RenderClock.h
++++ b/Libraries/LibWeb/Compositor/RenderClock.h
+@@ -70,8 +70,15 @@
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     // The process's render clock, made the first time it is asked for.
++    // NB: On visionOS every WebContent is a thread of the app's one process, with a connection of its own to the
++    //     Compositor, so each WebContent thread has a render clock of its own, and the clock thread answers for its own.
+     static RenderClock& the();
+ 
++#if defined(AK_OS_VISIONOS)
++    // Ends the calling WebContent thread's clock and its thread, once its contexts are gone.
++    static void shut_down_for_this_thread();
++#endif
++
+     // Takes up a channel to the Compositor on the clock thread, in place of the previous one and with nothing armed.
+     // Blocks until the channel exists.
+     ErrorOr<void> attach(IPC::TransportHandle);
+--- a/Libraries/LibWeb/CSS/CSSStyleDeclaration.cpp
++++ b/Libraries/LibWeb/CSS/CSSStyleDeclaration.cpp
+@@ -151,7 +151,8 @@
+ // NB: The bindings only pass static names, so each one is interned once.
+ static Utf16FlyString property_name_from_static_utf8(u8 const* name, size_t name_length)
+ {
+-    static NeverDestroyed<HashMap<StringView, Utf16FlyString>> names;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<HashMap<StringView, Utf16FlyString>> names;
+     StringView key { name, name_length };
+     return names->ensure(key, [&] { return Utf16FlyString::from_utf8_without_validation(key); });
+ }
+--- a/Libraries/LibWeb/CSS/Parser/ErrorReporter.cpp
++++ b/Libraries/LibWeb/CSS/Parser/ErrorReporter.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <AK/HashTable.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/Parser/ErrorReporter.h>
+ 
+ namespace Web::CSS::Parser {
+@@ -35,8 +36,18 @@
+ 
+ ErrorReporter& ErrorReporter::the()
+ {
++#if defined(AK_OS_VISIONOS)
++    // NB: Per thread, where WebContents are threads of one process, and gone with the thread's agent.
++    static thread_local ErrorReporter* error_reporter { nullptr };
++    if (!error_reporter) {
++        error_reporter = new ErrorReporter;
++        Bindings::after_this_agent_shut_down([] { delete exchange(error_reporter, nullptr); });
++    }
++    return *error_reporter;
++#else
+     static ErrorReporter& error_reporter = *new ErrorReporter;
+     return error_reporter;
++#endif
+ }
+ 
+ void ErrorReporter::report(ParsingError&& error)
+--- a/Libraries/LibWeb/CSS/StyleScope.cpp
++++ b/Libraries/LibWeb/CSS/StyleScope.cpp
+@@ -10,6 +10,7 @@
+ #include <AK/Utf16StringBuilder.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibCore/Timer.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/Enums.h>
+ #include <LibWeb/CSS/FontFaceSet.h>
+ #include <LibWeb/CSS/Parser/Parser.h>
+@@ -318,11 +319,25 @@
+ {
+     build_rule_cache_if_needed();
+     return *m_rule_cache;
++}
++
++// The user agent's sheets, parsed once per process, and once per WebContent thread on visionOS, where every WebContent
++// is a thread of the app: a sheet's state refers to the cells of one heap, and is let go before that heap goes.
++static RefPtr<StyleSheetState>& user_agent_sheet(RefPtr<StyleSheetState>*& slot)
++{
++    if (!slot) {
++        slot = new RefPtr<StyleSheetState>;
++#if defined(AK_OS_VISIONOS)
++        Bindings::before_this_agent_shuts_down([&slot] { delete exchange(slot, nullptr); });
++#endif
++    }
++    return *slot;
+ }
+ 
+ static StyleSheetState& default_stylesheet()
+ {
+-    static auto& sheet = *new RefPtr<StyleSheetState>;
++    static AK_PER_SERVICE_THREAD RefPtr<StyleSheetState>* sheet_slot;
++    auto& sheet = user_agent_sheet(sheet_slot);
+     if (!sheet) {
+         extern String const& default_stylesheet_source;
+         sheet = parse_css_stylesheet(CSS::Parser::ParsingParams(Parser::IsUAStyleSheet::Yes), default_stylesheet_source);
+@@ -332,7 +347,8 @@
+ 
+ static StyleSheetState& quirks_mode_stylesheet()
+ {
+-    static auto& sheet = *new RefPtr<StyleSheetState>;
++    static AK_PER_SERVICE_THREAD RefPtr<StyleSheetState>* sheet_slot;
++    auto& sheet = user_agent_sheet(sheet_slot);
+     if (!sheet) {
+         extern String const& quirks_mode_stylesheet_source;
+         sheet = parse_css_stylesheet(CSS::Parser::ParsingParams(Parser::IsUAStyleSheet::Yes), quirks_mode_stylesheet_source);
+@@ -342,7 +358,8 @@
+ 
+ static StyleSheetState& mathml_stylesheet()
+ {
+-    static auto& sheet = *new RefPtr<StyleSheetState>;
++    static AK_PER_SERVICE_THREAD RefPtr<StyleSheetState>* sheet_slot;
++    auto& sheet = user_agent_sheet(sheet_slot);
+     if (!sheet) {
+         extern String const& mathml_stylesheet_source;
+         sheet = parse_css_stylesheet(CSS::Parser::ParsingParams(Parser::IsUAStyleSheet::Yes), mathml_stylesheet_source);
+@@ -352,7 +369,8 @@
+ 
+ static StyleSheetState& svg_stylesheet()
+ {
+-    static auto& sheet = *new RefPtr<StyleSheetState>;
++    static AK_PER_SERVICE_THREAD RefPtr<StyleSheetState>* sheet_slot;
++    auto& sheet = user_agent_sheet(sheet_slot);
+     if (!sheet) {
+         extern String const& svg_stylesheet_source;
+         sheet = parse_css_stylesheet(CSS::Parser::ParsingParams(Parser::IsUAStyleSheet::Yes), svg_stylesheet_source);
+@@ -363,7 +381,7 @@
+ void StyleScope::prepare_user_agent_rules(DOM::Document& document)
+ {
+     // NB: A document outside an event loop has no task to do this in, and is only there to be looked at by a test.
+-    static bool prepared = false;
++    static AK_PER_SERVICE_THREAD bool prepared = false;
+     if (prepared || !Core::EventLoop::is_running())
+         return;
+     prepared = true;
+@@ -375,9 +393,18 @@
+     }));
+ 
+     // What only the process keeps goes some time after its last use, however idle the process is by then.
+-    static auto& prune_timer = *new RefPtr<Core::Timer>;
+-    prune_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(60), [] { Parser::ValueParserFFI::rust_style_prune_kept_data(); });
+-    prune_timer->start();
++    static AK_PER_SERVICE_THREAD auto* prune_timer = new RefPtr<Core::Timer>;
++#if defined(AK_OS_VISIONOS)
++    // NB: The timer is on this WebContent thread's event loop, and goes with it.
++    if (!prune_timer)
++        prune_timer = new RefPtr<Core::Timer>;
++    Bindings::before_this_agent_shuts_down([] {
++        delete exchange(prune_timer, nullptr);
++        prepared = false;
++    });
++#endif
++    *prune_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(60), [] { Parser::ValueParserFFI::rust_style_prune_kept_data(); });
++    (*prune_timer)->start();
+ }
+ 
+ void StyleScope::release_kept_data()
+@@ -671,7 +698,8 @@
+     // OPTIMIZATION: The predefined counter styles are the same for every document (they all come from Default.css),
+     //               and so is what a document that defines no counter style of its own registers. Every new iframe
+     //               and SVG image registers them in its first style update, so they are made once.
+-    static Parser::ValueParserFFI::RegisteredCounterStyles const* user_agent_counter_styles = nullptr;
++    // NB: Kept per WebContent thread on visionOS, where every WebContent is a thread of the app.
++    static AK_PER_SERVICE_THREAD Parser::ValueParserFFI::RegisteredCounterStyles const* user_agent_counter_styles = nullptr;
+     m_sheets_define_counter_styles = !rules.is_empty();
+     bool const registers_only_user_agent_counter_styles = is_document && rules.is_empty();
+     Parser::ValueParserFFI::RegisteredCounterStyles const* counter_styles = nullptr;
+@@ -692,6 +720,11 @@
+         counter_styles = Parser::ValueParserFFI::rust_counter_styles_resolve(ffi_rules.data(), ffi_rules.size(), is_document, outer_scopes.data(), outer_scopes.size(), m_counter_styles, &length_resolution_context);
+         if (registers_only_user_agent_counter_styles)
+             user_agent_counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(counter_styles);
++#if defined(AK_OS_VISIONOS)
++            Bindings::after_this_agent_shut_down([] {
++                Parser::ValueParserFFI::rust_counter_styles_release(exchange(user_agent_counter_styles, nullptr));
++            });
++#endif
+     }
+ 
+     if (counter_styles != m_counter_styles) {
+--- a/Libraries/LibWeb/DOM/Document.cpp
++++ b/Libraries/LibWeb/DOM/Document.cpp
+@@ -5346,7 +5346,7 @@
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
+-u64 Document::s_full_activity_epoch = 1;
++AK_PER_SERVICE_THREAD u64 Document::s_full_activity_epoch = 1;
+ 
+ bool Document::update_is_fully_active() const
+ {
+--- a/Libraries/LibWeb/DOM/Document.h
++++ b/Libraries/LibWeb/DOM/Document.h
+@@ -2183,7 +2183,7 @@
+     // The answer is_fully_active() last gave, and the value of s_full_activity_epoch it's valid for.
+     mutable bool m_is_fully_active { false };
+     mutable u64 m_full_activity_epoch { 0 };
+-    static u64 s_full_activity_epoch;
++    static AK_PER_SERVICE_THREAD u64 s_full_activity_epoch;
+ 
+     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
+     u32 m_throw_on_dynamic_markup_insertion_counter { 0 };
+--- a/Libraries/LibWeb/DOM/Element.cpp
++++ b/Libraries/LibWeb/DOM/Element.cpp
+@@ -7200,7 +7200,8 @@
+ 
+ static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_element_array_caches()
+ {
+-    static NeverDestroyed<GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>> caches;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>> caches;
+     return *caches;
+ }
+ 
+--- a/Libraries/LibWeb/DOM/Node.cpp
++++ b/Libraries/LibWeb/DOM/Node.cpp
+@@ -19,6 +19,7 @@
+ #include <LibGC/RootVector.h>
+ #include <LibJS/Runtime/ExternalMemory.h>
+ #include <LibWeb/Animations/RecordHandles.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/Node.h>
+ #include <LibWeb/Bindings/Sanitizer.h>
+ #include <LibWeb/CSS/ComputedValues.h>
+@@ -156,15 +157,34 @@
+     u32 next_free { 0 };
+ };
+ 
++// The ends of the list of free slots, oldest first.
++static AK_PER_SERVICE_THREAD u32 s_oldest_free_node_directory_slot;
++static AK_PER_SERVICE_THREAD u32 s_newest_free_node_directory_slot;
++
++#if defined(AK_OS_VISIONOS)
++// On visionOS every WebContent is a thread of the app with a heap of its own, so each has a directory of its own. Its
++// nodes free their slots as their heap goes, and the directory goes after.
++static thread_local Vector<NodeDirectorySlot>* s_node_directory { nullptr };
++
+ static Vector<NodeDirectorySlot>& node_directory()
+ {
++    if (!s_node_directory) {
++        s_node_directory = new Vector<NodeDirectorySlot> { NodeDirectorySlot {} };
++        Bindings::after_this_agent_shut_down([] {
++            delete exchange(s_node_directory, nullptr);
++            s_oldest_free_node_directory_slot = 0;
++            s_newest_free_node_directory_slot = 0;
++        });
++    }
++    return *s_node_directory;
++}
++#else
++static Vector<NodeDirectorySlot>& node_directory()
++{
+     static NeverDestroyed<Vector<NodeDirectorySlot>> directory { Vector<NodeDirectorySlot> { NodeDirectorySlot {} } };
+     return *directory;
+ }
+-
+-// The ends of the list of free slots, oldest first.
+-static u32 s_oldest_free_node_directory_slot;
+-static u32 s_newest_free_node_directory_slot;
++#endif
+ 
+ static u32 allocate_node_directory_slot(Node& node)
+ {
+@@ -508,7 +528,8 @@
+     return const_cast<ParentNode*>(as_if<ParentNode>(node.root()));
+ }
+ 
+-static u64 s_last_tree_version = 0;
++// NB: Per WebContent thread on visionOS: versions are compared within one thread's documents only.
++static AK_PER_SERVICE_THREAD u64 s_last_tree_version = 0;
+ 
+ u64 Node::dom_tree_version() const
+ {
+--- a/Libraries/LibWeb/DOM/QualifiedName.cpp
++++ b/Libraries/LibWeb/DOM/QualifiedName.cpp
+@@ -35,9 +35,11 @@
+     }
+ };
+ 
++// NB: On visionOS every WebContent is a thread of the app, and the names its elements hold are interned per thread:
++//     an Impl's count is not atomic, and no name crosses from one WebContent's thread to another's.
+ static HashTable<QualifiedName::Impl*, ImplTraits>& impls()
+ {
+-    static NeverDestroyed<HashTable<QualifiedName::Impl*, ImplTraits>> impls;
++    static AK_PER_SERVICE_THREAD NeverDestroyed<HashTable<QualifiedName::Impl*, ImplTraits>> impls;
+     return *impls;
+ }
+ 
+--- a/Libraries/LibWeb/Editing/MutationTrackedRange.cpp
++++ b/Libraries/LibWeb/Editing/MutationTrackedRange.cpp
+@@ -22,7 +22,8 @@
+ 
+ HashTable<DOM::Range*>& MutationTrackedRange::ranges()
+ {
+-    static NeverDestroyed<HashTable<DOM::Range*>> ranges;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<HashTable<DOM::Range*>> ranges;
+     return ranges.get();
+ }
+ 
+--- a/Libraries/LibWeb/Gamepad/GamepadRegistry.cpp
++++ b/Libraries/LibWeb/Gamepad/GamepadRegistry.cpp
+@@ -11,7 +11,8 @@
+ 
+ GamepadRegistry& GamepadRegistry::the()
+ {
+-    static NeverDestroyed<GamepadRegistry> s_the;
++    // NB: Per WebContent thread on visionOS: each WebContent's connection feeds its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<GamepadRegistry> s_the;
+     return *s_the;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/BitmapDecodedImageData.cpp
++++ b/Libraries/LibWeb/HTML/BitmapDecodedImageData.cpp
+@@ -10,6 +10,7 @@
+ #include <LibGC/WeakInlines.h>
+ #include <LibGfx/Bitmap.h>
+ #include <LibJS/Runtime/ExternalMemory.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/ComputedValues.h>
+ #include <LibWeb/HTML/BitmapDecodedImageData.h>
+ #include <LibWeb/Platform/ImageCodecPlugin.h>
+@@ -33,12 +34,29 @@
+ static constexpr AK::Duration delay_before_decoding_again_after_failure = AK::Duration::from_seconds(1);
+ static constexpr u8 max_failed_attempts_to_decode_again = 5;
+ 
+-static size_t s_discardable_frame_bytes = 0;
+-static MonotonicTime s_next_discard_of_idle_frames;
++// NB: The budget is per WebContent thread on visionOS, where every WebContent is a thread of the app: the frames are
++//     cells of that thread's heap, and its event loop runs the discard.
++static AK_PER_SERVICE_THREAD size_t s_discardable_frame_bytes = 0;
++static AK_PER_SERVICE_THREAD MonotonicTime s_next_discard_of_idle_frames;
++static AK_PER_SERVICE_THREAD RefPtr<Core::Timer>* s_discard_timer { nullptr };
+ 
+ static BitmapDecodedImageData::DiscardableFrameList& discardable_frames()
+ {
+-    static auto* list = new BitmapDecodedImageData::DiscardableFrameList;
++    static AK_PER_SERVICE_THREAD auto* list = new BitmapDecodedImageData::DiscardableFrameList;
++#if defined(AK_OS_VISIONOS)
++    // NB: The frames leave the list as their heap goes, and the list goes after.
++    if (!list) {
++        list = new BitmapDecodedImageData::DiscardableFrameList;
++    }
++    static thread_local bool s_release_registered = false;
++    if (!exchange(s_release_registered, true)) {
++        Bindings::after_this_agent_shut_down([] {
++            delete exchange(list, nullptr);
++            s_release_registered = false;
++            s_discardable_frame_bytes = 0;
++        });
++    }
++#endif
+     return *list;
+ }
+ 
+@@ -108,9 +126,16 @@
+ 
+ void BitmapDecodedImageData::schedule_discard_of_idle_frames(AK::Duration delay)
+ {
+-    static auto* timer = &Core::Timer::create_single_shot(frame_idle_time_before_discard, [] {
+-        discard_idle_frames();
+-    }).leak_ref();
++    if (!s_discard_timer) {
++        s_discard_timer = new RefPtr<Core::Timer>(Core::Timer::create_single_shot(frame_idle_time_before_discard, [] {
++            discard_idle_frames();
++        }));
++#if defined(AK_OS_VISIONOS)
++        // NB: The timer is on this WebContent thread's event loop, and goes before it.
++        Bindings::before_this_agent_shuts_down([] { delete exchange(s_discard_timer, nullptr); });
++#endif
++    }
++    auto* timer = s_discard_timer->ptr();
+     // NB: A discard that is due sooner than the one already scheduled takes its place.
+     auto deadline = MonotonicTime::now_coarse() + delay;
+     if (timer->is_active() && s_next_discard_of_idle_frames <= deadline)
+--- a/Libraries/LibWeb/HTML/CustomElements/CustomElementAlgorithms.cpp
++++ b/Libraries/LibWeb/HTML/CustomElements/CustomElementAlgorithms.cpp
+@@ -42,7 +42,8 @@
+ 
+ static Vector<CustomElementDefinitionPrototypeCacheEntry>& custom_element_definition_prototype_cache()
+ {
+-    static NeverDestroyed<Vector<CustomElementDefinitionPrototypeCacheEntry>> cache;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<Vector<CustomElementDefinitionPrototypeCacheEntry>> cache;
+     return *cache;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/CustomElements/CustomStateSet.cpp
++++ b/Libraries/LibWeb/HTML/CustomElements/CustomStateSet.cpp
+@@ -61,7 +61,8 @@
+ 
+ static WrapperWorldWeakValueCacheMap<HTML::CustomStateSet const, JS::Set>& custom_state_set_caches()
+ {
+-    static NeverDestroyed<WrapperWorldWeakValueCacheMap<HTML::CustomStateSet const, JS::Set>> caches;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<WrapperWorldWeakValueCacheMap<HTML::CustomStateSet const, JS::Set>> caches;
+     return *caches;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/ElementInternals.cpp
++++ b/Libraries/LibWeb/HTML/ElementInternals.cpp
+@@ -394,7 +394,8 @@
+ 
+ static GC::WeakHashMap<HTML::ElementInternals, PerElementInternalsReflectedArrayCache>& reflected_element_array_caches()
+ {
+-    static NeverDestroyed<GC::WeakHashMap<HTML::ElementInternals, PerElementInternalsReflectedArrayCache>> caches;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashMap<HTML::ElementInternals, PerElementInternalsReflectedArrayCache>> caches;
+     return *caches;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp
++++ b/Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp
+@@ -160,6 +160,11 @@
+ 
+ EventLoop& main_thread_event_loop()
+ {
++#if defined(AK_OS_VISIONOS)
++    // NB: A window agent shuts down with its WebContent thread on visionOS, and its documents are finalized after it.
++    if (auto* event_loop = Bindings::event_loop_of_window_agent_being_shut_down())
++        return *event_loop;
++#endif
+     return *static_cast<HTML::Agent*>(Bindings::main_thread_vm().agent())->event_loop;
+ }
+ 
+@@ -1616,7 +1621,12 @@
+     // in the constructor, which may run before the thread has a Core event loop.
+     if (exchange(m_frame_completion_registered, true))
+         return;
++#if defined(AK_OS_VISIONOS)
++    // NB: The callback is one per process, installed by the first WebContent thread, and posts to every one's loop.
++    Layout::RustFFI::stage_thread_set_flight_finished([] { FrameCompletion::post_to_every_event_loop(); });
++#else
+     Layout::RustFFI::stage_thread_set_flight_finished([] { FrameCompletion::the().post(); });
++#endif
+     FrameCompletion::the().register_event_loop([] { main_thread_event_loop().schedule(); });
+ }
+ 
+--- a/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.cpp
++++ b/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.cpp
+@@ -5,23 +5,75 @@
+  */
+ 
+ #include <AK/NeverDestroyed.h>
++#include <AK/Vector.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
+ 
+ namespace Web::HTML {
+ 
++#if defined(AK_OS_VISIONOS)
++static Mutex& registry_mutex()
++{
++    static Mutex& mutex = *new Mutex;
++    return mutex;
++}
++
++// Every completion that has registered an event loop, which a finished frame is posted to.
++static Vector<FrameCompletion*>& registry()
++{
++    static Vector<FrameCompletion*>& completions = *new Vector<FrameCompletion*>;
++    return completions;
++}
++
++static thread_local FrameCompletion* s_this_thread_completion { nullptr };
++
+ FrameCompletion& FrameCompletion::the()
+ {
++    if (!s_this_thread_completion)
++        s_this_thread_completion = new FrameCompletion;
++    return *s_this_thread_completion;
++}
++
++void FrameCompletion::post_to_every_event_loop()
++{
++    MutexLocker locker(registry_mutex());
++    for (auto* completion : registry())
++        completion->post();
++}
++
++void FrameCompletion::forget_this_thread()
++{
++    auto* completion = exchange(s_this_thread_completion, nullptr);
++    if (!completion)
++        return;
++    {
++        // NB: Once out of the registry, no frame thread reaches it, as posts are made with the registry locked.
++        MutexLocker locker(registry_mutex());
++        registry().remove_all_matching([&](auto* registered) { return registered == completion; });
++    }
++    delete completion;
++}
++#else
++FrameCompletion& FrameCompletion::the()
++{
+     // The frame's thread may post after the main thread has begun exiting, so this is never destroyed.
+     static NeverDestroyed<FrameCompletion> s_the;
+     return *s_the;
+ }
++#endif
+ 
+ void FrameCompletion::register_event_loop(Function<void()> deliver)
+ {
+-    MutexLocker locker(m_mutex);
+-    m_deliver = move(deliver);
+-    m_event_loop = Core::EventLoop::current_weak();
++    {
++        MutexLocker locker(m_mutex);
++        m_deliver = move(deliver);
++        m_event_loop = Core::EventLoop::current_weak();
++    }
++#if defined(AK_OS_VISIONOS)
++    MutexLocker locker(registry_mutex());
++    if (!registry().contains_slow(this))
++        registry().append(this);
++#endif
+ }
+ 
+ void FrameCompletion::post()
+--- a/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.h
++++ b/Libraries/LibWeb/HTML/EventLoop/FrameCompletion.h
+@@ -35,6 +35,17 @@
+     // Any thread.
+     void post();
+ 
++#if defined(AK_OS_VISIONOS)
++    // On visionOS every WebContent is a thread of the app's one process, each with an event loop of its own, while the
++    // Render and Paint threads that finish frames are one per process and cannot tell whose frame finished. So each
++    // WebContent thread has a completion of its own, and a finished frame is posted to every one; a delivery that finds
++    // no frame of its own finished does nothing.
++    static void post_to_every_event_loop();
++
++    // The thread's own completion goes, once its agent is shut down and nothing more is delivered on the thread.
++    static void forget_this_thread();
++#endif
++
+ private:
+     void deliver();
+ 
+--- a/Libraries/LibWeb/HTML/HTMLCanvasElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLCanvasElement.cpp
+@@ -53,7 +53,8 @@
+ 
+ static HashMap<Compositing::CanvasId, UniqueNodeID>& placeholder_canvas_elements()
+ {
+-    static NeverDestroyed<HashMap<Compositing::CanvasId, UniqueNodeID>> elements;
++    // NB: Per WebContent thread on visionOS: a node's identity names a node of that thread's directory only.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<HashMap<Compositing::CanvasId, UniqueNodeID>> elements;
+     return *elements;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/HTMLElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLElement.cpp
+@@ -9,6 +9,7 @@
+ #include <LibGC/RootVector.h>
+ #include <LibJS/Runtime/NativeFunction.h>
+ #include <LibWeb/ARIA/Roles.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/CSSStyleProperties.h>
+ #include <LibWeb/CSS/ComputedValues.h>
+ #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
+@@ -3148,7 +3149,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> slider_track_style_without_native_appearance()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text(R"~~~(
+--- a/Libraries/LibWeb/HTML/HTMLInputElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLInputElement.cpp
+@@ -20,6 +20,7 @@
+ #include <LibJS/Runtime/NativeFunction.h>
+ #include <LibJS/Runtime/RegExpObject.h>
+ #include <LibURL/Parser.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/Bindings/Wrappable.h>
+ #include <LibWeb/CSS/CSSStyleProperties.h>
+ #include <LibWeb/CSS/ElementBoxKind.h>
+@@ -891,7 +892,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> stepper_button_style_when_visible()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text(R"~~~(
+@@ -912,7 +915,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> stepper_button_style_when_hidden()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text(R"~~~(
+@@ -924,7 +929,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> placeholder_style_when_visible()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text(R"~~~(
+@@ -944,7 +951,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> hidden_text_input_decoration_style()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text("display: none;"sv);
+@@ -1252,7 +1261,9 @@
+ 
+     auto element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+     {
+-        static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++        // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++        static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++        auto& style = Bindings::root_for_this_agent(style_slot);
+         if (!style) {
+             style = CSS::CSSStyleProperties::create({}, {});
+             style->set_declarations_from_text(R"~~~(
+@@ -1273,7 +1284,9 @@
+     if (type_state() == TypeAttributeState::Number || has_date_picker()) {
+         text_container = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+         {
+-            static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++            // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++            static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++            auto& style = Bindings::root_for_this_agent(style_slot);
+             if (!style) {
+                 style = CSS::CSSStyleProperties::create({}, {});
+                 style->set_declarations_from_text(uR"~~~(
+@@ -1304,7 +1317,9 @@
+     if (!has_date_picker()) {
+         m_inner_text_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+         {
+-            static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++            // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++            static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++            auto& style = Bindings::root_for_this_agent(style_slot);
+             if (!style) {
+                 style = CSS::CSSStyleProperties::create({}, {});
+                 style->set_declarations_from_text(R"~~~(
+@@ -4306,7 +4321,8 @@
+ // https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address
+ static regex::ECMAScriptRegex& valid_email_address_regex()
+ {
+-    static NeverDestroyed<regex::ECMAScriptRegex> regex { MUST(regex::ECMAScriptRegex::compile(
++    // NB: Per thread on visionOS, where WebContents are threads of one process: a match writes into the regex.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<regex::ECMAScriptRegex> regex { MUST(regex::ECMAScriptRegex::compile(
+         "^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"_utf16,
+         regex::ECMAScriptCompileFlags {})) };
+     return *regex;
+--- a/Libraries/LibWeb/HTML/HTMLMediaElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLMediaElement.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <AK/AllOf.h>
+ #include <AK/AnyOf.h>
++#include <AK/Atomic.h>
+ #include <AK/QuickSort.h>
+ #include <LibCore/Timer.h>
+ #include <LibGC/Heap.h>
+@@ -201,7 +202,8 @@
+     VideoFrameCounts m_frame_counts_of_this_page;
+ };
+ 
+-static u64 s_next_remote_fetch_data_id = 0;
++// NB: Atomic, as WebContents are threads of one process on visionOS, whose media requests share one MediaServer.
++static Atomic<u64> s_next_remote_fetch_data_id = 0;
+ 
+ struct HTMLMediaElement::RemoteFetchData {
+     AK_ALLOC_WITH_KMALLOC;
+--- a/Libraries/LibWeb/HTML/HTMLOptionElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLOptionElement.cpp
+@@ -33,7 +33,8 @@
+ 
+ GC_DEFINE_ALLOCATOR(HTMLOptionElement);
+ 
+-static u64 m_next_selectedness_update_index = 1;
++// NB: Per WebContent thread on visionOS; it orders one document's options only.
++static AK_PER_SERVICE_THREAD u64 m_next_selectedness_update_index = 1;
+ 
+ HTMLOptionElement::HTMLOptionElement(DOM::Document& document, DOM::QualifiedName qualified_name)
+     : HTMLElement(document, move(qualified_name))
+--- a/Libraries/LibWeb/HTML/HTMLTextAreaElement.cpp
++++ b/Libraries/LibWeb/HTML/HTMLTextAreaElement.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <AK/Utf16View.h>
+ #include <LibGC/Heap.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/CSSStyleProperties.h>
+ #include <LibWeb/CSS/ElementBoxKind.h>
+ #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
+@@ -381,7 +382,9 @@
+ 
+     auto element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+     {
+-        static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++        // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++        static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++        auto& style = Bindings::root_for_this_agent(style_slot);
+         if (!style) {
+             style = CSS::CSSStyleProperties::create({}, {});
+             style->set_declarations_from_text(u"display: flex;"sv);
+@@ -392,7 +395,9 @@
+ 
+     m_inner_text_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+     {
+-        static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++        // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++        static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++        auto& style = Bindings::root_for_this_agent(style_slot);
+         if (!style) {
+             style = CSS::CSSStyleProperties::create({}, {});
+             style->set_declarations_from_text(u"width: 100%;"sv);
+@@ -432,7 +437,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> placeholder_style_when_visible()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text(uR"~~~(
+@@ -449,7 +456,9 @@
+ 
+ static GC::Ref<CSS::CSSStyleProperties> placeholder_style_when_hidden()
+ {
+-    static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
++    // NB: Per agent: its cell belongs to the heap of the WebContent thread that made it.
++    static AK_PER_SERVICE_THREAD GC::Root<CSS::CSSStyleProperties>* style_slot;
++    auto& style = Bindings::root_for_this_agent(style_slot);
+     if (!style) {
+         style = CSS::CSSStyleProperties::create({}, {});
+         style->set_declarations_from_text(u"display: none;"sv);
+--- a/Libraries/LibWeb/HTML/ListOfAvailableImages.cpp
++++ b/Libraries/LibWeb/HTML/ListOfAvailableImages.cpp
+@@ -12,7 +12,8 @@
+ 
+ GC_DEFINE_ALLOCATOR(ListOfAvailableImages);
+ 
+-static u64 s_next_available_image_cache_touch_serial;
++// NB: Per WebContent thread on visionOS; it orders one thread's caches only.
++static AK_PER_SERVICE_THREAD u64 s_next_available_image_cache_touch_serial;
+ 
+ ListOfAvailableImages::ListOfAvailableImages() = default;
+ ListOfAvailableImages::~ListOfAvailableImages() = default;
+--- a/Libraries/LibWeb/HTML/NavigableContainer.cpp
++++ b/Libraries/LibWeb/HTML/NavigableContainer.cpp
+@@ -40,7 +40,8 @@
+ 
+ HashTable<NavigableContainer*>& NavigableContainer::all_instances()
+ {
+-    static NeverDestroyed<HashTable<NavigableContainer*>> set;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<HashTable<NavigableContainer*>> set;
+     return *set;
+ }
+ 
+--- a/Libraries/LibWeb/HTML/Scripting/DevToolsObjectTable.cpp
++++ b/Libraries/LibWeb/HTML/Scripting/DevToolsObjectTable.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <AK/JsonArray.h>
+ #include <AK/MemoryStream.h>
+ #include <LibJS/Print.h>
+@@ -58,7 +59,8 @@
+ 
+ // Every table in the process takes its IDs from one count, so an ID never names a different object: The table of a
+ // document's console starts over when the next document replaces it, and DevTools may still hold IDs from the last.
+-static u64 s_next_object_id = 1;
++// NB: Atomic, as WebContents are threads of one process on visionOS.
++static Atomic<u64> s_next_object_id = 1;
+ 
+ u64 DevToolsObjectTable::id_for_object(JS::Object& object)
+ {
+--- a/Libraries/LibWeb/HTML/SharedResourceRequest.cpp
++++ b/Libraries/LibWeb/HTML/SharedResourceRequest.cpp
+@@ -33,7 +33,8 @@
+ 
+ GC_DEFINE_ALLOCATOR(SharedResourceRequest);
+ 
+-static u64 s_next_memory_cache_touch_serial;
++// NB: Per WebContent thread on visionOS; it orders one thread's caches only.
++static AK_PER_SERVICE_THREAD u64 s_next_memory_cache_touch_serial;
+ 
+ GC::Ref<SharedResourceRequest> SharedResourceRequest::get_or_create(DOM::Document& document, URL::URL const& url, CORSSettingAttribute cors_setting)
+ {
+--- a/Libraries/LibWeb/HTML/Window.cpp
++++ b/Libraries/LibWeb/HTML/Window.cpp
+@@ -266,7 +266,8 @@
+ 
+ static GC::WeakHashSet<Window>& all_windows()
+ {
+-    static NeverDestroyed<GC::WeakHashSet<Window>> windows;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashSet<Window>> windows;
+     return *windows;
+ }
+ 
+--- a/Libraries/LibWeb/Page/EventHandler.cpp
++++ b/Libraries/LibWeb/Page/EventHandler.cpp
+@@ -1987,7 +1987,8 @@
+     return EventResult::Handled;
+ }
+ 
+-static bool s_is_handling_user_key_press_or_paste = false;
++// NB: Per WebContent thread on visionOS: one tab's key press is not another tab's.
++static AK_PER_SERVICE_THREAD bool s_is_handling_user_key_press_or_paste = false;
+ 
+ bool EventHandler::is_handling_user_key_press_or_paste()
+ {
+--- a/Libraries/LibWeb/Platform/EventLoopPlugin.cpp
++++ b/Libraries/LibWeb/Platform/EventLoopPlugin.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <AK/Function.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibJS/Runtime/VM.h>
+@@ -12,18 +13,36 @@
+ 
+ namespace Web::Platform {
+ 
++#if defined(AK_OS_VISIONOS)
++// Every WebContent is a thread of the app's one process on visionOS, and each installs a plugin as it starts. The plugin
++// keeps no state and every thread shares it, workers included, so the first one stays and the others go.
++static Atomic<EventLoopPlugin*> s_the { nullptr };
++#else
+ EventLoopPlugin* s_the;
++#endif
+ 
+ EventLoopPlugin& EventLoopPlugin::the()
+ {
++#if defined(AK_OS_VISIONOS)
++    auto* plugin = s_the.load();
++    VERIFY(plugin);
++    return *plugin;
++#else
+     VERIFY(s_the);
+     return *s_the;
++#endif
+ }
+ 
+ void EventLoopPlugin::install(EventLoopPlugin& plugin)
+ {
++#if defined(AK_OS_VISIONOS)
++    EventLoopPlugin* expected = nullptr;
++    if (!s_the.compare_exchange_strong(expected, &plugin) && expected != &plugin)
++        delete &plugin;
++#else
+     VERIFY(!s_the);
+     s_the = &plugin;
++#endif
+ }
+ 
+ EventLoopPlugin::~EventLoopPlugin() = default;
+@@ -38,8 +57,12 @@
+         if (Core::EventLoop::current().was_exit_requested()) {
+             // NB: A process that shuts down fast has nothing to unwind for. An event loop on a worker's thread can only
+             //     end the worker, whose agent has an ordered shutdown ahead of it, so that script is aborted instead.
++            // NB: On visionOS a WebContent is a thread of the app, and its event loop exits when its tab closes. Its window
++            //     agent then has an ordered shutdown ahead of it, as a worker's has.
++#if !defined(AK_OS_VISIONOS)
+             if (HTML::surrounding_agent().is_similar_origin_window_agent())
+                 ::exit(0);
++#endif
+             JS::VM::the().request_interrupt();
+             return true;
+         }
+--- a/Libraries/LibWeb/Platform/FontPlugin.cpp
++++ b/Libraries/LibWeb/Platform/FontPlugin.cpp
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <AK/ByteString.h>
+ #include <AK/String.h>
+ #include <AK/TypeCasts.h>
+@@ -18,20 +19,46 @@
+ 
+ namespace Web::Platform {
+ 
++#if defined(AK_OS_VISIONOS)
++// Every WebContent is a thread of the app's one process on visionOS, and each installs a plugin once it is connected
++// to the Hub's font service. One plugin serves them all: workers and the Render thread reach it as well, its cache is
++// locked, and the rest of it is the same for every WebContent. The first one stays and the others go.
++static Atomic<FontPlugin*> s_the { nullptr };
++#else
+ static FontPlugin* s_the;
++#endif
+ 
+ FontPlugin& FontPlugin::the()
+ {
++#if defined(AK_OS_VISIONOS)
++    auto* plugin = s_the.load();
++    VERIFY(plugin);
++    return *plugin;
++#else
+     VERIFY(s_the);
+     return *s_the;
++#endif
+ }
+ 
+ void FontPlugin::install(FontPlugin& plugin)
+ {
++#if defined(AK_OS_VISIONOS)
++    FontPlugin* expected = nullptr;
++    if (!s_the.compare_exchange_strong(expected, &plugin) && expected != &plugin)
++        delete &plugin;
++#else
+     VERIFY(!s_the);
+     s_the = &plugin;
++#endif
+ }
+ 
++#if defined(AK_OS_VISIONOS)
++bool FontPlugin::is_installed()
++{
++    return s_the.load() != nullptr;
++}
++#endif
++
+ FontPlugin::FontPlugin(bool is_layout_test_mode, Gfx::SystemFontProvider* font_provider)
+     : m_is_layout_test_mode(is_layout_test_mode)
+ {
+--- a/Libraries/LibWeb/Platform/FontPlugin.h
++++ b/Libraries/LibWeb/Platform/FontPlugin.h
+@@ -42,6 +42,10 @@
+ 
+     static FontPlugin& the();
+     static void install(FontPlugin&);
++#if defined(AK_OS_VISIONOS)
++    // Whether a WebContent thread before this one installed the plugin, which then serves this one too.
++    static bool is_installed();
++#endif
+ 
+     RefPtr<Gfx::Font> default_font(float point_size, Optional<Gfx::FontVariationSettings> const& font_variation_settings = {}, Optional<Gfx::ShapeFeatures> const& shape_features = {});
+ 
+--- a/Libraries/LibWeb/SVG/SVGDecodedImageData.cpp
++++ b/Libraries/LibWeb/SVG/SVGDecodedImageData.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <AK/NeverDestroyed.h>
+ #include <AK/ScopeGuard.h>
+ #include <LibAudio/RecordStream.h>
+@@ -50,7 +51,8 @@
+ 
+ static GC::Ref<SVGDecodedImageData::SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host_page)
+ {
+-    static NeverDestroyed<GC::WeakHashMap<Page, SVGDecodedImageData::SVGPageClient>> page_clients;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app with a heap of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<GC::WeakHashMap<Page, SVGDecodedImageData::SVGPageClient>> page_clients;
+     if (auto* page_client = page_clients->get(host_page))
+         return *page_client;
+ 
+@@ -203,7 +205,8 @@
+ 
+ u64 SVGDecodedImageData::next_vector_content_identity()
+ {
+-    static u64 s_next_vector_content_identity = 1;
++    // NB: Atomic: the one Paint thread of the process keys its caches by it, for every WebContent thread on visionOS.
++    static Atomic<u64> s_next_vector_content_identity = 1;
+     return s_next_vector_content_identity++;
+ }
+ 
+--- a/Libraries/LibWeb/SVG/SVGElement.cpp
++++ b/Libraries/LibWeb/SVG/SVGElement.cpp
+@@ -9,6 +9,7 @@
+ #include <AK/HashMap.h>
+ #include <AK/NeverDestroyed.h>
+ #include <LibGC/WeakHashSet.h>
++#include <LibWeb/Bindings/MainThreadVM.h>
+ #include <LibWeb/CSS/ElementBoxKind.h>
+ #include <LibWeb/CSS/PropertyID.h>
+ #include <LibWeb/CSS/StyleEngineInput.h>
+@@ -352,7 +353,16 @@
+     if (property_id != CSS::PropertyID::D && property_id != CSS::PropertyID::Transform && value.contains(u'('))
+         return parse_presentation_attribute_uncached(document(), property_id, value);
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: Per WebContent thread, where every WebContent is a thread of the app: a style value's count is not atomic.
++    static thread_local HashMap<PresentationAttributeValueKey, RefPtr<CSS::StyleValue const>, PresentationAttributeValueKeyTraits>* s_values { nullptr };
++    if (!s_values) {
++        s_values = new HashMap<PresentationAttributeValueKey, RefPtr<CSS::StyleValue const>, PresentationAttributeValueKeyTraits>;
++        Bindings::after_this_agent_shut_down([] { delete exchange(s_values, nullptr); });
++    }
++#else
+     static NeverDestroyed<HashMap<PresentationAttributeValueKey, RefPtr<CSS::StyleValue const>, PresentationAttributeValueKeyTraits>> s_values;
++#endif
+     auto& values = *s_values;
+     auto const in_quirks_mode = document().in_quirks_mode();
+     auto const value_hash = value.hash();
+--- a/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
++++ b/Libraries/LibWeb/WebRTC/WebRTCAgent.cpp
+@@ -24,7 +24,8 @@
+ 
+ namespace Web::WebRTC {
+ 
+-static NeverDestroyed<WebRTCAgent::TransportFactory> s_transport_factory;
++// NB: Each WebContent's factory reaches that WebContent's own UI connection, and its agent holds cells of its own heap.
++static AK_PER_SERVICE_THREAD NeverDestroyed<WebRTCAgent::TransportFactory> s_transport_factory;
+ 
+ void WebRTCAgent::set_transport_factory(TransportFactory factory)
+ {
+@@ -33,7 +34,7 @@
+ 
+ WebRTCAgent& WebRTCAgent::the()
+ {
+-    static auto& s_agent = *new WebRTCAgent;
++    static AK_PER_SERVICE_THREAD auto& s_agent = *new WebRTCAgent;
+     return s_agent;
+ }
+ 
+--- a/Libraries/LibWebCommon/WebView/Utilities.cpp
++++ b/Libraries/LibWebCommon/WebView/Utilities.cpp
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <AK/LexicalPath.h>
+ #include <AK/Platform.h>
+ #include <LibCore/Process.h>
+@@ -71,6 +72,14 @@
+ 
+ void platform_init(Optional<ByteString> ladybird_binary_path)
+ {
++#if defined(AK_OS_VISIONOS)
++    // Every service is a thread of the app's one process on visionOS, and each one's main calls this as it starts, while
++    // the threads started before it read these paths. The paths are the app's, the same for each, so the first call
++    // sets them and the others leave them be.
++    static Atomic<bool> s_initialized { false };
++    if (s_initialized.exchange(true))
++        return;
++#endif
+     s_ladybird_binary_path = move(ladybird_binary_path);
+ 
+     s_ladybird_resource_root = [] {
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -1727,9 +1727,8 @@
+ TabProcesses Application::tab_processes() const
+ {
+ #if defined(AK_OS_VISIONOS)
+-    // Every WebContent is a thread of the app's one process on visionOS, which isolates no site from another. LibWeb's
+-    // main thread VM is also one per process, so a second WebContent could not start: each tab keeps the one it starts
+-    // with, as with site isolation turned off for debugging.
++    // Every WebContent is a thread of the app's one process on visionOS, which isolates no site from another: each tab
++    // has a WebContent thread of its own and keeps it, as with site isolation turned off for debugging.
+     return TabProcesses::PerTabWithoutSiteIsolation;
+ #endif
+     // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.
+@@ -1782,8 +1781,8 @@
+ void Application::launch_spare_web_content_process()
+ {
+ #if defined(AK_OS_VISIONOS)
+-    // A spare WebContent would be a second one in the app's one process, which LibWeb's process-wide main thread VM
+-    // does not allow (see tab_processes()).
++    // A spare WebContent is a thread with a VM and heap that idles until a tab takes it, which an app that runs every
++    // WebContent in its own process pays for out of the same memory as its tabs.
+     return;
+ #endif
+     // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
+--- a/Libraries/LibWebView/ProcessManager.cpp
++++ b/Libraries/LibWebView/ProcessManager.cpp
+@@ -247,7 +247,19 @@
+     });
+     timer->start();
+     m_forced_exit_timers.set(child_id, move(timer));
++}
++
++#if defined(AK_OS_VISIONOS)
++void ProcessManager::in_process_service_did_exit(pid_t pid)
++{
++    verify_event_loop();
++    auto child_id = m_child_ids_by_pid.get(pid);
++    if (!child_id.has_value())
++        return;
++    if (auto process = remove_process(*child_id); process.has_value())
++        on_process_exited(process.release_value(), 0);
+ }
++#endif
+ 
+ void ProcessManager::update_all_process_statistics()
+ {
+--- a/Libraries/LibWebView/ProcessManager.h
++++ b/Libraries/LibWebView/ProcessManager.h
+@@ -54,6 +54,12 @@
+ 
+     void update_all_process_statistics();
+ 
++#if defined(AK_OS_VISIONOS)
++    // A visionOS service is a thread of the app, whose end raises no SIGCHLD. Whoever runs the thread reports its end
++    // here, on this manager's event loop, as the monitor would report a process's exit.
++    void in_process_service_did_exit(pid_t);
++#endif
++
+     // The memory a WebContent process may use on this machine before it is ended. Zero means that there is no limit.
+     static u64 default_web_content_memory_limit();
+     // Ends each helper that uses more memory than the limit, so that one runaway process cannot take the machine
+--- a/Services/ImageDecoder/ConnectionFromClient.cpp
++++ b/Services/ImageDecoder/ConnectionFromClient.cpp
+@@ -19,17 +19,25 @@
+ 
+ namespace ImageDecoder {
+ 
+-static HashMap<int, RefPtr<ConnectionFromClient>> s_connections;
+-static IDAllocator s_client_ids;
++// NB: On visionOS each ImageDecoder is a thread of the app, one per WebContent that decodes images, so what a decoder
++//     process keeps is kept per thread there.
++static AK_PER_SERVICE_THREAD HashMap<int, RefPtr<ConnectionFromClient>> s_connections;
++static AK_PER_SERVICE_THREAD IDAllocator s_client_ids;
+ 
+-static i64 s_next_session_id { 1 };
+-static auto s_is_held_open_by_browser = ConnectionFromClient::IsHeldOpenByBrowser::No;
+-static size_t s_client_count { 0 };
++static AK_PER_SERVICE_THREAD i64 s_next_session_id { 1 };
++static AK_PER_SERVICE_THREAD auto s_is_held_open_by_browser = ConnectionFromClient::IsHeldOpenByBrowser::No;
++static AK_PER_SERVICE_THREAD size_t s_client_count { 0 };
+ 
+ static void exit_if_no_longer_needed()
+ {
+-    if (s_client_count == 0 && s_is_held_open_by_browser == ConnectionFromClient::IsHeldOpenByBrowser::No)
++    if (s_client_count == 0 && s_is_held_open_by_browser == ConnectionFromClient::IsHeldOpenByBrowser::No) {
++#if defined(AK_OS_VISIONOS)
++        // NB: The decoder is a thread of the app, whose loop ends here, rather than the app.
++        Core::EventLoop::current().quit(0);
++#else
+         Core::Process::terminate_immediately(0);
++#endif
++    }
+ }
+ 
+ void ConnectionFromClient::set_is_held_open_by_browser(IsHeldOpenByBrowser is_held_open)
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -19,6 +19,7 @@
+ #include <AK/Utf16String.h>
+ #include <AK/Utf16StringBuilder.h>
+ #include <LibCompositing/FontServiceClient.h>
++#include <LibAudio/ClientConnection.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibCore/Process.h>
+ #include <LibCore/StatsLog.h>
+@@ -37,6 +38,7 @@
+ #include <LibJS/Runtime/Object.h>
+ #include <LibUnicode/TimeZone.h>
+ #include <LibWeb/Bindings/MainThreadVM.h>
++#include <LibWeb/Compositor/RenderClock.h>
+ #include <LibWeb/CSS/CustomPropertyData.h>
+ #include <LibWeb/CSS/Parser/ErrorReporter.h>
+ #include <LibWeb/CSS/StyleComputer.h>
+@@ -65,6 +67,7 @@
+ #include <LibWeb/HTML/BroadcastChannel.h>
+ #include <LibWeb/HTML/BrowsingContext.h>
+ #include <LibWeb/HTML/EventLoop/EventLoop.h>
++#include <LibWeb/HTML/EventLoop/FrameCompletion.h>
+ #include <LibWeb/HTML/Focus.h>
+ #include <LibWeb/HTML/FormAssociatedElement.h>
+ #include <LibWeb/HTML/HTMLIFrameElement.h>
+@@ -118,7 +121,15 @@
+ #include <WebContent/WebContentCompositorHost.h>
+ #include <WebContent/WebDriverBiDi.h>
+ #include <WebContent/Worker/WorkerThread.h>
++#include <LibMediaClient/Client.h>
++#include <LibWeb/WebRTC/WebRTCAgent.h>
+ 
++#if defined(AK_OS_VISIONOS)
++#    include <pthread.h>
++
++extern "C" void paint_stage_forget_this_host();
++#endif
++
+ namespace WebContent {
+ 
+ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, bool enable_test_mode)
+@@ -148,9 +159,58 @@
+ 
+ void ConnectionFromClient::die()
+ {
++#if defined(AK_OS_VISIONOS)
++    // NB: The Hub closes this connection as the tab closes. The thread's event loop ends, and the service's main then
++    //     shuts the window agent down on this thread (shut_down_window_agent()).
++    Core::EventLoop::current().quit(0);
++#else
+     Core::Process::terminate_immediately(0);
++#endif
+ }
+ 
++void ConnectionFromClient::end_after_losing_client()
++{
++#if defined(AK_OS_VISIONOS)
++    // NB: Deep in a page's script there is no way back to the event loop, and the app must go on. The thread ends here,
++    //     and what its agent holds stays: rare, as the Hub closes a tab's connection only once the tab is gone.
++    warnln("WebContent lost its client while waiting on it; ending this WebContent's thread");
++    pthread_exit(nullptr);
++#else
++    Core::Process::terminate_immediately(0);
++#endif
++}
++
++#if defined(AK_OS_VISIONOS)
++void ConnectionFromClient::shut_down_window_agent()
++{
++    // As a worker's connection does (Worker/ConnectionFromClient.cpp): first what refers to cells of the heap from
++    // outside it, then the agent, then the connections the agent's last steps may still have used.
++    m_devtools_debugger = nullptr;
++    m_test_connection = nullptr;
++    m_requested_files.clear();
++    while (!m_input_event_queue.is_empty())
++        (void)m_input_event_queue.dequeue();
++    if (m_compositor_connection)
++        m_compositor_connection->on_compositor_lost = nullptr;
++    // NB: The pages' cells go with the heap. Their navigables destroy their compositor contexts as they are finalized,
++    //     through the page host's compositor host, the render clock and the compositor connection, which go after.
++    m_page_host->release_pages_for_shutdown();
++
++    Web::Bindings::shut_down_agent();
++
++    Web::Compositor::RenderClock::shut_down_for_this_thread();
++    paint_stage_forget_this_host();
++    m_page_host = PageHost::create(*this);
++
++    MediaClient::Client::set_transport_factory(nullptr);
++    Audio::ClientConnection::set_transport_factory(nullptr);
++    Web::WebRTC::WebRTCAgent::set_transport_factory(nullptr);
++    Web::HTML::FrameCompletion::forget_this_thread();
++    m_compositor_connection = nullptr;
++    transport().flush();
++}
++#endif
++
+ // What the main thread and each worker thread give up when the process is short of memory.
+ static void release_memory_of_this_thread()
+ {
+@@ -164,7 +224,8 @@
+ void ConnectionFromClient::release_memory()
+ {
+     // NB: The browser asks for more than one reason, and one release serves all requests that wait for it.
+-    static bool is_pending = false;
++    // NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app.
++    static AK_PER_SERVICE_THREAD bool is_pending = false;
+     if (is_pending)
+         return;
+     is_pending = true;
+@@ -182,6 +243,18 @@
+ 
+ void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
+ {
++#if defined(AK_OS_VISIONOS)
++    // A WebContent thread after the first shares the font provider and the plugin the first one installed (see
++    // FontPlugin::install()), so it makes neither: a second provider would start a thread and a connection to the font
++    // service only to be thrown away.
++    if (Web::Platform::FontPlugin::is_installed()) {
++        (void)handle;
++        (void)catalog;
++        (void)catalog_size;
++        (void)generation;
++        return;
++    }
++#endif
+     auto* font_provider = MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
+     Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(m_enable_test_mode, font_provider));
+ }
+@@ -1560,7 +1633,7 @@
+     auto response = send_sync_but_allow_failure<Messages::WebContentClient::ConnectToStorageArea>(page_id, storage_endpoint, environment_id);
+     if (!response) {
+         dbgln("WebContent client disconnected during ConnectToStorageArea. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        end_after_losing_client();
+     }
+     return { response->area_id(), response->take_keys(), response->take_values(), response->usage() };
+ }
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -64,6 +64,15 @@
+ 
+     virtual void die() override;
+ 
++#if defined(AK_OS_VISIONOS)
++    // On visionOS a WebContent is a thread of the app, which ends with its tab rather than with a process. Once its
++    // event loop has ended, this lets go of the pages and of the window agent, its VM and heap, on that thread.
++    void shut_down_window_agent();
++#endif
++
++    // The UI process is gone while this process waits on it. On visionOS that ends this WebContent's thread, not the app.
++    [[noreturn]] static void end_after_losing_client();
++
+     void request_file(Web::PageId page_id, Web::FileRequest);
+     void request_file_for_webdriver(Web::PageId page_id, u64 command_id, Web::FileRequest);
+ 
+--- a/Services/WebContent/main.cpp
++++ b/Services/WebContent/main.cpp
+@@ -358,7 +358,15 @@
+ 
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+     auto process_state = TRY(initialize_process(arguments));
++#if defined(AK_OS_VISIONOS)
++    // NB: On visionOS this runs on a thread of the app, which ends when the tab closes, so what the agent holds goes
++    //     with it rather than with a process.
++    auto exit_code = event_loop.exec();
++    process_state.client->shut_down_window_agent();
++    return exit_code;
++#else
+     return event_loop.exec();
++#endif
+ }
+ 
+ ErrorOr<void> connect_to_resource_loader(GC::Heap& heap, IPC::TransportHandle const& handle, Optional<int> client_id, Optional<Utf16String> const& top_level_site)
+--- a/Services/WebContent/PageClient.cpp
++++ b/Services/WebContent/PageClient.cpp
+@@ -180,7 +180,8 @@
+ PageClient::~PageClient() = default;
+ 
+ // How many pages of this process have a DevTools client.
+-static size_t s_pages_with_devtools_client = 0;
++// NB: Per WebContent thread on visionOS, where every WebContent is a thread of the app: it drives that thread's VM.
++static AK_PER_SERVICE_THREAD size_t s_pages_with_devtools_client = 0;
+ 
+ // Errors keep long stacks while a DevTools client or a WebDriver BiDi session may list their frames.
+ void PageClient::update_keeps_long_stack_traces()
+@@ -1699,7 +1700,7 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestCookie>(m_id, environment_id, url, source);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidRequestCookie. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+     return response->take_cookie();
+ }
+@@ -1709,7 +1710,7 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidSetCookie>(m_id, environment_id, url, cookie, source);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidSetCookie. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+ }
+ 
+@@ -1783,7 +1784,7 @@
+     auto response = test_connection->send_sync_but_allow_failure<Messages::WebContentTestClient::DidSimulateWorkerRequestServerConnectionLoss>(m_id);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidSimulateWorkerRequestServerConnectionLoss. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+ }
+ 
+@@ -1806,7 +1807,7 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidIsKnownHstsHost>(domain);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidIsKnownHstsHost. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+     return response->result();
+ }
+@@ -1816,7 +1817,7 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestStorageUsage>(m_id, environment_id);
+     if (!response) {
+         dbgln("WebContent client disconnected during DidRequestStorageUsage. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+     return response->usage();
+ }
+@@ -1863,7 +1864,7 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestNewWebView>(m_id, activate_tab, hints, current_navigable_id, name, no_opener == Web::HTML::TokenizedFeature::NoOpener::Yes, move(current_document_base_url));
+     if (!response) {
+         dbgln("WebContent client disconnected during DidRequestNewWebView. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+ 
+     if (!response->new_page_id().has_value())
+@@ -2457,7 +2458,7 @@
+     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::StartWorkerAgent>(m_id, move(request));
+     if (!response) {
+         dbgln("WebContent client disconnected during StartWorkerAgent. Exiting peacefully.");
+-        Core::Process::terminate_immediately(0);
++        ConnectionFromClient::end_after_losing_client();
+     }
+ 
+     // NB: The UI process notices a transport that nobody takes up, and tells the owners that their worker is gone.
+--- a/Services/WebContent/PageHost.cpp
++++ b/Services/WebContent/PageHost.cpp
+@@ -84,6 +84,17 @@
+     });
+ }
+ 
++#if defined(AK_OS_VISIONOS)
++void PageHost::release_pages_for_shutdown()
++{
++    for (auto& page : m_pages) {
++        page.value->page().cursor().set_send({});
++        page.value->page().hover_link().set_send({});
++    }
++    m_pages.clear();
++}
++#endif
++
+ PageHost::~PageHost()
+ {
+     // The pages' cursors and hovered links ask nothing more of the connection, which goes away with this.
+--- a/Services/WebContent/PageHost.h
++++ b/Services/WebContent/PageHost.h
+@@ -40,6 +40,12 @@
+     static NonnullOwnPtr<PageHost> create(ConnectionFromClient& client) { return adopt_own(*new PageHost(client)); }
+     virtual ~PageHost();
+ 
++#if defined(AK_OS_VISIONOS)
++    // Lets go of the pages, whose cells go with the heap of this WebContent's thread when its window agent shuts down.
++    // This host, and the compositor host its pages' navigables reach as they are finalized, stay until after that.
++    void release_pages_for_shutdown();
++#endif
++
+     void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state);
+     Optional<PageClient&> page(Web::PageId page_id);
+     PageClient& create_page(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> pending_root_navigable_id = {});
