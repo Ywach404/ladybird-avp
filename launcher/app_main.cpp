@@ -32,11 +32,18 @@
 
 namespace {
 
-// Whether path is non-empty, relative, and has no ".." component.
+// Whether path is non-empty, relative, made only of letters, digits, '.', '_', '-' and '/', and has no ".."
+// component. The URL parser would turn "%2e%2e" into "..", and a backslash into a slash, so only these characters pass.
 bool is_plain_relative_path(std::string const& path)
 {
     if (path.empty() || path[0] == '/')
         return false;
+    for (char c : path) {
+        bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-' || c == '/';
+        if (!allowed)
+            return false;
+    }
     size_t start = 0;
     while (start <= path.size()) {
         size_t end = path.find('/', start);
