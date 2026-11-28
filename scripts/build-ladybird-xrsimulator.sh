@@ -1,14 +1,20 @@
 #!/bin/sh
-# Configures Ladybird's own CMake build for the visionOS simulator and builds
-# its C++ libraries and service libraries as static archives (no
-# executables, no app, no Qt UI), then checks every object of every archive
-# for LC_BUILD_VERSION platform 12 (XROS_SIMULATOR), minos 26.0.
+# Configures Ladybird's own CMake build for the visionOS simulator (or, with
+# PLATFORM=xros, for the Apple Vision Pro) and builds its C++ libraries and
+# service libraries as static archives (no executables, no app, no Qt UI),
+# then checks every object of every archive for LC_BUILD_VERSION platform 12
+# (XROS_SIMULATOR) or 11 (XROS), minos 26.0.
 #
 # Usage: scripts/build-ladybird-xrsimulator.sh [target ...]
 #   default: every target in TARGETS below.
 #   CONFIGURE_ONLY=1 stops after CMake.
 #   VERIFY_ONLY=1 skips configure and build and only checks the archives.
 #   JOBS=n limits ninja's parallelism (default: ninja's own).
+#   PLATFORM=xrsimulator (the default) or xros (the device). The device
+#   build has its own dependency tree, source copy and build tree
+#   (build/vcpkg_installed-xros, build/ladybird-src-xros,
+#   build/ladybird-xros), so building one platform never re-exports or
+#   cleans the other's.
 #
 # Reproduces from a clean checkout: fetches upstream at the pin if missing,
 # builds the vcpkg dependency tree with scripts/build-deps-xrsimulator.sh if
@@ -35,11 +41,24 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LADYBIRD=$ROOT/third_party/ladybird
 PIN=30f24c932e5b0e45f13a39482ac89a4dc1e29ec1
-SRC=$ROOT/build/ladybird-src
-OUT=$ROOT/build/ladybird-xrsimulator
+PLATFORM=${PLATFORM:-xrsimulator}
+case $PLATFORM in
+    xrsimulator)
+        SRC=$ROOT/build/ladybird-src
+        RUST_TRIPLE=aarch64-apple-visionos-sim
+        MACHO_PLATFORM=12
+        ;;
+    xros)
+        SRC=$ROOT/build/ladybird-src-xros
+        RUST_TRIPLE=aarch64-apple-visionos
+        MACHO_PLATFORM=11
+        ;;
+    *) echo "error: PLATFORM must be xrsimulator or xros, not $PLATFORM" >&2; exit 1 ;;
+esac
+OUT=$ROOT/build/ladybird-$PLATFORM
 VCPKG_DIR=$ROOT/build/vcpkg
-INSTALLED=$ROOT/build/vcpkg_installed-xrsimulator
-TRIPLET=arm64-xrsimulator
+INSTALLED=$ROOT/build/vcpkg_installed-$PLATFORM
+TRIPLET=arm64-$PLATFORM
 TOOLCHAIN=1.98.0
 MINOS=26.0
 
@@ -89,7 +108,7 @@ git -C "$LADYBIRD" cat-file -e "$PIN^{commit}" 2>/dev/null || git -C "$LADYBIRD"
 
 # 2. The dependency tree, if it is not there yet.
 if [ ! -f "$INSTALLED/$TRIPLET/include/llvm-libc/shared/math.h" ] || [ ! -f "$INSTALLED/$TRIPLET/lib/libskia.a" ]; then
-    "$ROOT/scripts/build-deps-xrsimulator.sh"
+    PLATFORM=$PLATFORM "$ROOT/scripts/build-deps-xrsimulator.sh"
 fi
 
 # 3. A patched copy of the pinned tree, re-exported whenever a patch set
@@ -123,7 +142,7 @@ fi
 # (Meta/CMake/hsts_preload.cmake). Its cache sits outside the exported tree
 # so a re-export does not fetch it again. BROTLI_EXECUTABLE is cleared so
 # the licence file is not compressed by whatever brotli a Mac has on PATH.
-SDK=$(xcrun --sdk xrsimulator --show-sdk-path)
+SDK=$(xcrun --sdk "$PLATFORM" --show-sdk-path)
 PYTHON=${PYTHON:-$(command -v python3.12 || command -v /opt/homebrew/bin/python3 || command -v python3)}
 PKGCONF=$INSTALLED/arm64-osx/tools/pkgconf/pkgconf
 export PKG_CONFIG_LIBDIR=$INSTALLED/$TRIPLET/lib/pkgconfig:$INSTALLED/$TRIPLET/share/pkgconfig
@@ -149,7 +168,7 @@ if [ ! -f "$OUT/build.ninja" ]; then
         -DCMAKE_OSX_ARCHITECTURES=arm64 \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=$MINOS \
         -DCMAKE_MACOSX_BUNDLE=OFF \
-        -DRUST_TARGET_TRIPLE=aarch64-apple-visionos-sim \
+        -DRUST_TARGET_TRIPLE=$RUST_TRIPLE \
         -DENABLE_JS_JIT=OFF \
         -DBUILD_SHARED_LIBS=OFF \
         -DLADYBIRD_BASELINE_CPU_TARGET=OFF \
@@ -178,8 +197,8 @@ echo "built in $(( $(date +%s) - start )) s"
 
 fi
 
-# 6. Every object in every built archive: LC_BUILD_VERSION platform 12, minos
-# 26.0, none with LC_VERSION_MIN, and as many build version commands as the
+# 6. Every object in every built archive: LC_BUILD_VERSION platform 12 (11 on
+# the device), minos 26.0, none with LC_VERSION_MIN, and as many build version commands as the
 # archive has members (an object with no load command would otherwise pass).
 # The Rust archives that CMake folds into LibWeb and LibCompositing carry
 # the prebuilt std, whose objects are minos 1.0 (see rust/NOTES.md), so
@@ -212,7 +231,7 @@ for target in $TARGETS; do
     fi
     out=$(otool -l "$lib" 2>/dev/null)
     objects=$(printf '%s\n' "$out" | grep -c 'cmd LC_BUILD_VERSION' || true)
-    other=$(printf '%s\n' "$out" | awk '/cmd LC_BUILD_VERSION/{getline; getline; if ($1=="platform" && $2!="12") n++} END{print n+0}')
+    other=$(printf '%s\n' "$out" | awk -v want="$MACHO_PLATFORM" '/cmd LC_BUILD_VERSION/{getline; getline; if ($1=="platform" && $2!=want) n++} END{print n+0}')
     vmin=$(printf '%s\n' "$out" | grep -c 'cmd LC_VERSION_MIN' || true)
     minos=$(printf '%s\n' "$out" | awk '/cmd LC_BUILD_VERSION/{getline; getline; getline; if ($1=="minos") c[$2]++} END{for (k in c) printf "%s:%d ", k, c[k]}')
     members=$(ar t "$lib" | grep -vc SYMDEF || true)

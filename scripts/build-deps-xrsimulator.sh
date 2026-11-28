@@ -1,7 +1,13 @@
 #!/bin/sh
-# Builds Ladybird's vcpkg dependencies for the visionOS simulator (arm64).
+# Builds Ladybird's vcpkg dependencies for the visionOS simulator (arm64),
+# or for the Apple Vision Pro itself with PLATFORM=xros.
 #
 # Usage: scripts/build-deps-xrsimulator.sh [all | port ...]
+#   PLATFORM=xrsimulator (the default) or xros (the device): picks the
+#                 triplet (vcpkg/triplets/arm64-<PLATFORM>.cmake) and the
+#                 install tree, build/vcpkg_installed-<PLATFORM>. The same
+#                 patches serve both; they key on visionOS, not on the
+#                 simulator.
 #   all (the default): every dependency upstream's vcpkg.json lists for
 #                 macOS, with upstream's features, minus SKIPPED below.
 #   e.g.          scripts/build-deps-xrsimulator.sh skia 'harfbuzz[icu]' icu
@@ -19,7 +25,7 @@
 # the copy (upstream files are never edited in place), exports the vcpkg
 # ports patches/vcpkg-registry/ fixes and patches those copies, builds GNU
 # autotools for the host into build/host-tools, then installs into
-# build/vcpkg_installed-xrsimulator/. Check the result with
+# build/vcpkg_installed-<PLATFORM>/. Check the result with
 # scripts/check-deps-xrsimulator.sh and the *-smoke-xrsimulator.sh scripts.
 set -eu
 
@@ -29,9 +35,14 @@ PIN=30f24c932e5b0e45f13a39482ac89a4dc1e29ec1
 BUILD=$ROOT/build
 VCPKG_DIR=$BUILD/vcpkg
 OVERLAY=$BUILD/overlay-ports
-MANIFEST=$BUILD/manifest-xrsimulator
-INSTALLED=$BUILD/vcpkg_installed-xrsimulator
-TRIPLET=arm64-xrsimulator
+PLATFORM=${PLATFORM:-xrsimulator}
+case $PLATFORM in
+    xrsimulator|xros) ;;
+    *) echo "error: PLATFORM must be xrsimulator or xros, not $PLATFORM" >&2; exit 1 ;;
+esac
+MANIFEST=$BUILD/manifest-$PLATFORM
+INSTALLED=$BUILD/vcpkg_installed-$PLATFORM
+TRIPLET=arm64-$PLATFORM
 
 if [ $# -eq 0 ]; then
     set -- all

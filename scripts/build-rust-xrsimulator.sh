@@ -1,35 +1,52 @@
 #!/bin/sh
 # Builds Ladybird's Rust static libraries for the visionOS simulator
-# (aarch64-apple-visionos-sim), the way Meta/CMake/rust_crate.cmake invokes
+# (aarch64-apple-visionos-sim), or with PLATFORM=xros for the device
+# (aarch64-apple-visionos), the way Meta/CMake/rust_crate.cmake invokes
 # cargo, with the JS JIT off, then checks every object in every archive for
-# LC_BUILD_VERSION platform 12 (XROS_SIMULATOR), minos 26.0.
+# LC_BUILD_VERSION platform 12 (XROS_SIMULATOR) or 11 (XROS), minos 26.0.
 #
 # Usage: scripts/build-rust-xrsimulator.sh [crate ...]
 #   default: every crate in CRATES below, in order, except
 #            webrtcclient_service, which is built only when named: it does
 #            not build for visionOS yet (nix 0.26, see rust/NOTES.md).
 #   VERIFY_ONLY=1 skips the builds and only checks the archives.
+#   PLATFORM=xrsimulator (the default) or xros (the device).
 #
 # Needs rustup with toolchain 1.98.0 (upstream's rust-toolchain.toml) and its
-# aarch64-apple-visionos-sim target:
+# visionOS targets:
 #   rustup toolchain install 1.98.0 --profile minimal
 #   rustup target add aarch64-apple-visionos-sim --toolchain 1.98.0
+#   rustup target add aarch64-apple-visionos --toolchain 1.98.0
 #
 # Reproduces from a clean checkout: fetches upstream at the pin if missing,
 # exports the pinned tree (git archive, so nothing local leaks in) into
-# build/rust-src, applies patches/rust/*.patch there with patch -p1 (the
-# patches are written against upstream paths, upstream is never edited in
-# place), and builds into build/rust-xrsimulator.
+# build/rust-src (build/rust-src-xros for the device, so a build of one
+# platform never re-exports the tree under the other's), applies
+# patches/rust/*.patch there with patch -p1 (the patches are written against
+# upstream paths, upstream is never edited in place), and builds into
+# build/rust-<PLATFORM>.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LADYBIRD=$ROOT/third_party/ladybird
 PIN=30f24c932e5b0e45f13a39482ac89a4dc1e29ec1
-SRC=$ROOT/build/rust-src
-OUT=$ROOT/build/rust-xrsimulator
-TRIPLE=aarch64-apple-visionos-sim
-TRIPLE_US=aarch64_apple_visionos_sim
-TRIPLE_UP=AARCH64_APPLE_VISIONOS_SIM
+PLATFORM=${PLATFORM:-xrsimulator}
+case $PLATFORM in
+    xrsimulator)
+        SRC=$ROOT/build/rust-src
+        TRIPLE=aarch64-apple-visionos-sim
+        MACHO_PLATFORM=12
+        ;;
+    xros)
+        SRC=$ROOT/build/rust-src-xros
+        TRIPLE=aarch64-apple-visionos
+        MACHO_PLATFORM=11
+        ;;
+    *) echo "error: PLATFORM must be xrsimulator or xros, not $PLATFORM" >&2; exit 1 ;;
+esac
+OUT=$ROOT/build/rust-$PLATFORM
+TRIPLE_US=$(echo "$TRIPLE" | tr - _)
+TRIPLE_UP=$(echo "$TRIPLE_US" | tr '[:lower:]' '[:upper:]')
 TOOLCHAIN=1.98.0
 MINOS=26.0
 
@@ -98,10 +115,10 @@ fi
 # read it for visionOS, not MACOSX_DEPLOYMENT_TARGET. LADYBIRD_LINKS_AK
 # because the app links AK, which has the math functions. RUSTFLAGS is
 # RUSTC_TARGET_FLAGS of a cross build: -Dwarnings and no target-cpu.
-SDK=$(xcrun --sdk xrsimulator --show-sdk-path)
-CC_PATH=$(xcrun --sdk xrsimulator -f clang)
-CXX_PATH=$(xcrun --sdk xrsimulator -f clang++)
-AR_PATH=$(xcrun --sdk xrsimulator -f ar)
+SDK=$(xcrun --sdk "$PLATFORM" --show-sdk-path)
+CC_PATH=$(xcrun --sdk "$PLATFORM" -f clang)
+CXX_PATH=$(xcrun --sdk "$PLATFORM" -f clang++)
+AR_PATH=$(xcrun --sdk "$PLATFORM" -f ar)
 PYTHON=${PYTHON:-$(command -v python3.12 || command -v /opt/homebrew/bin/python3 || command -v python3)}
 export RUSTUP_TOOLCHAIN=$TOOLCHAIN
 export XROS_DEPLOYMENT_TARGET=$MINOS
@@ -190,12 +207,13 @@ if [ "${VERIFY_ONLY:-0}" != 1 ]; then
     done
 fi
 
-# 4. Every object in every archive: LC_BUILD_VERSION platform 12, minos 26.0.
+# 4. Every object in every archive: LC_BUILD_VERSION platform 12 (11 on the
+# device), minos 26.0.
 # otool -l prints a header line per member, "lib.a(member.o):".
 echo "checking archives in $LIBDIR"
 for lib in "$LIBDIR"/*.a; do
     [ -e "$lib" ] || continue
-    otool -l "$lib" | awk -v lib="$(basename "$lib")" -v minos="$MINOS" '
+    otool -l "$lib" | awk -v lib="$(basename "$lib")" -v minos="$MINOS" -v want="$MACHO_PLATFORM" '
         /^.*\(.*\):$/ { if (member != "") tally(); member = $0; platform = ""; os = ""; next }
         /cmd LC_BUILD_VERSION/ { inbv = 1; next }
         inbv && $1 == "platform" { platform = $2 }
@@ -203,7 +221,7 @@ for lib in "$LIBDIR"/*.a; do
         /cmd LC_VERSION_MIN/ { platform = "versionmin" }
         function tally() {
             total++
-            if (platform == "12" && os == minos) ok++
+            if (platform == want && os == minos) ok++
             else { bad++; key = (platform == "" ? "none" : platform) "/" (os == "" ? "none" : os); kinds[key]++
                    if (!(key in example)) example[key] = member }
         }
@@ -218,7 +236,7 @@ done
 # With BUILD_STD=1 every object must be 26.0; by default the prebuilt std's
 # objects are 1.0 and only reported.
 if [ "${BUILD_STD:-0}" = 1 ] && [ -s "$LOGS/off-target" ]; then
-    echo "archives with objects off platform 12 / minos $MINOS:"; cat "$LOGS/off-target"
+    echo "archives with objects off platform $MACHO_PLATFORM / minos $MINOS:"; cat "$LOGS/off-target"
     status=1
 fi
 [ ! -s "$LOGS/failed" ] || { echo "failed crates:"; cat "$LOGS/failed"; rm -f "$LOGS/failed"; exit 1; }
