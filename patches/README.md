@@ -48,3 +48,12 @@ region, at most 1 GiB per memory and 4 GiB for all memories of the
 process, so memories fit in the cage and leave half of it to
 JavaScript. 0021 opens fonts that only CoreText can draw by name on
 visionOS, as on macOS (PingFang, the fallback for Han). Reasoning in `docs/decisions.md`.
+
+0040 and rust 0040 let several WebContent threads run pages at once, one
+per tab, and let a tab's WebContent end with its thread: LibWeb's
+per-process state per thread (`AK_PER_SERVICE_THREAD`), the window
+agent's shutdown, a frame completion and render clock per WebContent, the
+Paint thread's poster per host thread, and thread exits in place of
+process exits. Rust 0041 gives LibGC's freed pages back with the Apple
+page protocol on every Apple OS, not macOS only. The audit behind them is
+in `docs/decisions.md`.
