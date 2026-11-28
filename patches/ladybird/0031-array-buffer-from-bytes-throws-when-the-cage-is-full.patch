@@ -16,6 +16,11 @@ rather than abort:
 - RTCEncodedAudioFrame::create_from_packet(), which nothing calls at this
   commit, gives the frame no data.
 
+A document whose body cannot be read, for a full cage or a network
+error, says so in a short message and still finishes loading, with its
+load event, where it stayed blank and an XML, text or media document
+never fired load. An HTML document that got part of its body keeps it.
+
 --- a/Libraries/LibJS/Runtime/ArrayBuffer.cpp
 +++ b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
 @@ -21,9 +21,9 @@ ThrowCompletionOr<GC::Ref<ArrayBuffer>> ArrayBuffer::create(Realm& realm, size_t
@@ -43,6 +48,48 @@ rather than abort:
      static GC::Ref<ArrayBuffer> create(Realm&, DataBlock);
  
      size_t byte_length() const;
+--- a/Libraries/LibWeb/DOM/DocumentLoading.cpp
++++ b/Libraries/LibWeb/DOM/DocumentLoading.cpp
+@@ -259,8 +259,11 @@ static WebIDL::ExceptionOr<GC::Ref<DOM::Document>> load_xml_document(HTML::Navig
+         }
+     });
+ 
+-    auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+-        dbgln("FIXME: Load html page with an error if read of body failed.");
++    // NB: A body read fails for a network error, or when the primitive storage cage, which the whole process shares
++    //     and a page can fill, has no room for a chunk of it. The document then says so and finishes loading, rather
++    //     than stay blank with no load event.
++    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(document), [](auto& document, JS::Value) {
++        convert_to_xml_error_document(document, "This page could not be loaded: its content could not be read."_utf16);
+     });
+ 
+     auto& realm = document->relevant_settings_object().realm();
+@@ -355,8 +358,11 @@ static WebIDL::ExceptionOr<GC::Ref<DOM::Document>> load_text_document(HTML::Navi
+         }
+     });
+ 
+-    auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+-        dbgln("FIXME: Load html page with an error if read of body failed.");
++    // NB: A body read fails for a network error, or when the primitive storage cage, which the whole process shares
++    //     and a page can fill, has no room for a chunk of it. The document then says so and finishes loading, rather
++    //     than stay blank with no load event.
++    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(document), [](auto& document, JS::Value) {
++        convert_to_xml_error_document(document, "This page could not be loaded: its content could not be read."_utf16);
+     });
+ 
+     auto& realm = document->relevant_settings_object().realm();
+@@ -456,7 +462,10 @@ static WebIDL::ExceptionOr<GC::Ref<DOM::Document>> load_media_document(HTML::Nav
+         navigation_params.response->body()->fully_read(
+             realm,
+             GC::create_function(GC::Heap::the(), GC::captures(stop_parsing), [](auto& stop_parsing, ByteBuffer) { stop_parsing->function()(); }),
+-            GC::create_function(GC::Heap::the(), [](JS::Value) { }),
++            // NB: As for the other documents, a body that cannot be read leaves an error message, and the load ends.
++            GC::create_function(GC::Heap::the(), GC::captures(document), [](auto& document, JS::Value) {
++                convert_to_xml_error_document(document, "This page could not be loaded: its content could not be read."_utf16);
++            }),
+             GC::Ref { realm.global_object() });
+     }
+ 
 --- a/Libraries/LibWeb/Fetch/Body.cpp
 +++ b/Libraries/LibWeb/Fetch/Body.cpp
 @@ -124,7 +124,7 @@ void BodyMixin::array_buffer(GC::Ref<WebIDL::Promise> promise) const
@@ -118,6 +165,38 @@ rather than abort:
      }));
      return promise.ptr();
  }
+--- a/Libraries/LibWeb/HTML/Parser/IncrementalDocumentParser.cpp
++++ b/Libraries/LibWeb/HTML/Parser/IncrementalDocumentParser.cpp
+@@ -12,6 +12,10 @@
+ #include <LibJS/Runtime/Value.h>
+ #include <LibTextCodec/Decoder.h>
+ #include <LibWeb/DOM/Document.h>
++#include <LibWeb/DOM/ElementFactory.h>
++#include <LibWeb/DOM/Text.h>
++#include <LibWeb/HTML/TagNames.h>
++#include <LibWeb/Namespace.h>
+ #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
+ #include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
+ #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+@@ -458,7 +462,17 @@ void IncrementalDocumentParser::process_body_error(JS::Value)
+         decode_and_process(undecoded_input_bytes().size());
+ 
+     discard_input_bytes();
+-    dbgln("FIXME: Load html page with an error if incremental read of body failed.");
++
++    // NB: A body read fails for a network error, or when the primitive storage cage, which the whole process shares
++    //     and a page can fill, has no room for a chunk of it. A document that got nothing at all says so, rather than
++    //     load blank; one that got part of its body keeps it.
++    if (!m_document->document_element()) {
++        auto html_element = MUST(DOM::create_element(*m_document, HTML::TagNames::html, Namespace::HTML));
++        auto body_element = MUST(DOM::create_element(*m_document, HTML::TagNames::body, Namespace::HTML));
++        MUST(html_element->append_child(body_element));
++        MUST(body_element->append_child(DOM::Text::create(*m_document, "This page could not be loaded: its content could not be read."_utf16)));
++        MUST(m_document->append_child(html_element));
++    }
+     HTMLParser::the_end(m_document, m_parser);
+ }
+ 
 --- a/Libraries/LibWeb/Streams/ReadableStream.cpp
 +++ b/Libraries/LibWeb/Streams/ReadableStream.cpp
 @@ -211,7 +211,11 @@ GC::Ref<WebIDL::Promise> ReadableStreamDefaultReader::read_all_bytes_deprecated(
