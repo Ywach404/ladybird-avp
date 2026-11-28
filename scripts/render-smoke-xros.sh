@@ -185,11 +185,23 @@ render() {
     rm -f "$log" "$png"
     # The launch call itself has once blocked for minutes before the process
     # ran (cause not known), so the render's wait starts once it returns.
+    # A launch straight after an install has failed with CoreDeviceError 3,
+    # "connection was invalidated", where the same command a little later
+    # worked, so a failed launch call is retried a few times.
     launch_start=$(date +%s)
     run=$name-$(date +%s)-$$
-    xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
-        --environment-variables "{\"LADYBIRD_AVP_RUN\": \"$run\"}" "$BUNDLE_ID" "$name" "$2" --timeout-s 60 \
-        > "$STAGE/$name-launch.log" 2>&1 || { cat "$STAGE/$name-launch.log"; return 1; }
+    attempt=1
+    until xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
+            --environment-variables "{\"LADYBIRD_AVP_RUN\": \"$run\"}" "$BUNDLE_ID" "$name" "$2" --timeout-s 60 \
+            > "$STAGE/$name-launch.log" 2>&1; do
+        echo "$name: launch attempt $attempt failed: $(grep -m1 -iE 'error|invalid' "$STAGE/$name-launch.log")"
+        if [ "$attempt" -ge 4 ]; then
+            cat "$STAGE/$name-launch.log"
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 3
+    done
     started=$(date +%s)
     echo "$name: launched (the launch call took $(( started - launch_start )) s)"
     state=waiting
@@ -200,7 +212,7 @@ render() {
                 state=done
                 break
             fi
-            if grep -qE '^\[launcher\] (error|screenshot failed)|VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR' "$log"; then
+            if grep -qE '^\[launcher\] (error|screenshot failed)|VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR|panicked at' "$log"; then
                 state=failed
                 break
             fi
@@ -226,10 +238,25 @@ render() {
     return 1
 }
 
-ok=0
-render local-file local || ok=1
+pages=local-file
+render local-file local || true
 if [ -n "$NETWORK_URL" ]; then
     host=$(printf '%s\n' "$NETWORK_URL" | sed -e 's|^[a-z]*://||' -e 's|[/:?#].*||' -e 's|\.|-|g')
-    render "$host" "$NETWORK_URL" || ok=1
+    pages="$pages $host"
+    render "$host" "$NETWORK_URL" || true
 fi
-exit $ok
+
+# The verdict comes from what is on disk, not from the render function's
+# status: a page without a fresh PNG fails the run.
+failed=0
+for page in $pages; do
+    if [ ! -s "$RENDERS/device-$page.png" ]; then
+        echo "FAILED: no renders/device-$page.png"
+        failed=$((failed + 1))
+    fi
+done
+if [ "$failed" -ne 0 ]; then
+    echo "$failed of $(echo $pages | wc -w | tr -d ' ') pages failed on the device"
+    exit 1
+fi
+echo "all pages rendered on the device"
