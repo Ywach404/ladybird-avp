@@ -6,10 +6,12 @@ Feedback arrays live in the cage, which the whole process shares and a
 page can fill. Their allocation was an expect, so a full cage ended the
 app at the next executable that moved to a feedback tier. Now
 ExecutableFeedback::new() and ensure_value_buckets() report the failure,
-set_interpreter_tier() keeps such an executable in the plain tier, which
-records no feedback, and refuses it to the JIT, compile() refuses an
-executable whose feedback cannot be made, and the snapshot does not
-inline a callee without feedback.
+and set_interpreter_tier() keeps such an executable in the plain tier,
+which records no feedback, and asks the VM to try the tier again once
+the next garbage collection is over, which may have freed room. Until
+then the JIT does not compile it: compile() puts an executable whose
+feedback cannot be made back in the plain tier, and the snapshot does
+not inline a callee without feedback.
 
 Only builds with the jit feature give executables feedback, so on
 visionOS, where the JIT is not built (rust 0020), none of this runs yet;
@@ -17,12 +19,25 @@ it was type checked with the jit feature for the host.
 
 --- a/Libraries/LibJS/Rust/src/bytecode/executable.rs
 +++ b/Libraries/LibJS/Rust/src/bytecode/executable.rs
-@@ -2059,29 +2059,42 @@ impl Executable {
+@@ -1328,6 +1328,10 @@ struct ExecutableRareData {
+     environment_shape_caches: ThinSlice<NullableMember<EnvironmentShape>>,
+     /// Whether LIBJS_JIT=dump-feedback printed the executable's feedback already.
+     has_dumped_feedback: Cell<bool>,
++    /// The tier the executable was to move to when there was no room in the cage for its feedback, which the VM tries
++    /// again after the next garbage collection (`Vm::retry_feedback_after_gc`).
++    #[cfg(feature = "jit")]
++    tier_without_feedback: Cell<Option<InterpreterTier>>,
+ }
+ 
+ /// A unit of bytecode: a script, a module, a function body or an eval, with what the interpreter needs to run it.
+@@ -2058,30 +2062,45 @@ impl Executable {
+     }
  
      /// Moves the executable's frames to the handlers of `tier`, the next time the interpreter enters one of them.
-     pub fn set_interpreter_tier(&self, tier: InterpreterTier) {
+-    pub fn set_interpreter_tier(&self, tier: InterpreterTier) {
 -        match tier {
 -            InterpreterTier::Plain => {}
++    pub fn set_interpreter_tier(&self, #[cfg_attr(not(feature = "jit"), allow(unused_variables))] vm: &Vm, tier: InterpreterTier) {
 +        let has_feedback = match tier {
 +            InterpreterTier::Plain => true,
              #[cfg(feature = "jit")]
@@ -44,14 +59,16 @@ it was type checked with the jit feature for the host.
 -        }
 +            _ => self.ensure_feedback_without_value_buckets().is_some(),
 +        };
-+        // NB: With no room in the cage for its feedback, the executable runs in the plain tier, which records none, and
-+        //     the JIT never compiles it.
++        // NB: With no room in the cage for its feedback, the executable runs in the plain tier, which records none and
++        //     checks no tier-up budget, until the VM tries the tier again after a garbage collection, which may have
++        //     freed room.
 +        #[cfg(feature = "jit")]
 +        let tier = if has_feedback {
 +            tier
 +        } else {
-+            self.set_jit_compile_state(crate::jit::code::CompileState::Refused);
++            self.rare_data().tier_without_feedback.set(Some(tier));
 +            self.head.tier_up_budget.set(i32::MAX);
++            vm.retry_feedback_after_gc();
 +            InterpreterTier::Plain
 +        };
 +        #[cfg(not(feature = "jit"))]
@@ -71,7 +88,7 @@ it was type checked with the jit feature for the host.
          }
          let property_lookup_cache_count =
              u32::try_from(self.head.property_lookup_caches.len()).expect("property lookup cache indices are 16-bit");
-@@ -2092,24 +2105,27 @@ impl Executable {
+@@ -2092,24 +2111,27 @@ impl Executable {
              call: cache_counts.call_feedback,
              keyed: cache_counts.keyed_feedback,
          };
@@ -105,6 +122,19 @@ it was type checked with the jit feature for the host.
      }
  
      fn point_interpreter_at_feedback(&self, feedback: &ExecutableFeedback) {
+@@ -2121,6 +2143,12 @@ impl Executable {
+         head.keyed.set(keyed);
+     }
+ 
++    /// The tier that the executable could not move to for want of room for its feedback, which is forgotten here.
++    #[cfg(feature = "jit")]
++    pub(crate) fn take_tier_without_feedback(&self) -> Option<InterpreterTier> {
++        self.rare_data.get().and_then(|rare_data| rare_data.tier_without_feedback.take())
++    }
++
+     pub fn has_dumped_feedback(&self) -> bool {
+         self.rare_data
+             .get()
 --- a/Libraries/LibJS/Rust/src/bytecode/feedback.rs
 +++ b/Libraries/LibJS/Rust/src/bytecode/feedback.rs
 @@ -17,7 +17,7 @@ use core::cell::{Cell, OnceCell};
@@ -235,6 +265,86 @@ it was type checked with the jit feature for the host.
      /// PrimitiveStorage::try_reserve(): `size` bytes in a reservation of `capacity` bytes of its own, which the
      /// storage can grow into without moving.
      pub fn reserve(size: usize, capacity: usize, zero_fill_new_bytes: ZeroFillNewBytes) -> Result<Self, OutOfMemory> {
+--- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+@@ -624,6 +624,9 @@ pub struct Vm {
+     /// The executables whose inline caches the sweep callback prunes. The list is weak: the callback drops the
+     /// executables that die.
+     executables: RefCell<Vec<Gc<Executable>>>,
++    /// Whether a task to give feedback to the executables that found no room for it is queued for after a collection.
++    #[cfg(feature = "jit")]
++    feedback_retry_queued: Cell<bool>,
+     static_property_lookup_caches: StaticPropertyLookupCaches,
+     keyed_property_lookup_cache: KeyedPropertyLookupCache,
+     prototype_transition_cache: Box<PrototypeTransitionCache>,
+@@ -815,6 +818,8 @@ impl Vm {
+             interrupt_exception: OnceCell::new(),
+             global_symbol_registry: OnceCell::new(),
+             executables: RefCell::new(Vec::new()),
++            #[cfg(feature = "jit")]
++            feedback_retry_queued: Cell::new(false),
+             static_property_lookup_caches: StaticPropertyLookupCaches::new(),
+             keyed_property_lookup_cache: KeyedPropertyLookupCache::new(),
+             prototype_transition_cache: Box::new(PrototypeTransitionCache::new()),
+@@ -1777,6 +1782,21 @@ impl Vm {
+     }
+ 
+     /// Has the JIT code that idled long enough in this collection flushed once the collection is over.
++    /// Tries again, once the next garbage collection is over, to move the executables that found no room in the
++    /// primitive storage cage for their feedback to the tier they were to move to: the collection may have freed
++    /// storage, a page's array buffers in particular.
++    #[cfg(feature = "jit")]
++    pub(crate) fn retry_feedback_after_gc(&self) {
++        if self.feedback_retry_queued.replace(true) {
++            return;
++        }
++        // SAFETY: The VM outlives its heap, whose collections run the task.
++        unsafe {
++            self.heap()
++                .enqueue_post_gc_task(retry_feedback_of_executables, core::ptr::from_ref(self).cast_mut().cast());
++        }
++    }
++
+     pub(crate) fn enqueue_code_flushing_task(&self) {
+         // SAFETY: The VM outlives its heap, whose collections run the task.
+         unsafe {
+@@ -1787,7 +1807,7 @@ impl Vm {
+ 
+     pub fn register_executable(&self, executable: Gc<Executable>) {
+         let (tier, tier_up_budget) = tier_up::initial_tier(&self.jit);
+-        executable.set_interpreter_tier(tier);
++        executable.set_interpreter_tier(self, tier);
+         executable.head.tier_up_budget.set(tier_up_budget);
+         executable.allocate_jit_entry_slot(self);
+         self.executables.borrow_mut().push(executable);
+@@ -2587,6 +2607,27 @@ unsafe extern "C" fn flush_idle_jit_code(context: *mut c_void) {
+     vm.code_flushing.flush_idle_jit_code(vm);
+ }
+ 
++#[cfg(feature = "jit")]
++unsafe extern "C" fn retry_feedback_of_executables(context: *mut c_void) {
++    // SAFETY: The task was enqueued with the VM as its context.
++    let vm = unsafe { &*context.cast::<Vm>() };
++    vm.feedback_retry_queued.set(false);
++    let executables = vm.executables.borrow().clone();
++    for executable in executables {
++        let Some(tier) = executable.take_tier_without_feedback() else {
++            continue;
++        };
++        // NB: A tier that still finds no room is noted again, and queues another try.
++        executable.set_interpreter_tier(vm, tier);
++        if executable.interpreter_tier() == tier {
++            executable
++                .head
++                .tier_up_budget
++                .set(crate::jit::tier_up::initial_tier_up_budget(&vm.jit));
++        }
++    }
++}
++
+ unsafe extern "C" fn enqueue_cleanup_jobs_of_finalization_registries_with_dead_cells(context: *mut c_void) {
+     // SAFETY: The task was enqueued with the VM as its context.
+     let vm = unsafe { &*context.cast::<Vm>() };
 --- a/Libraries/LibJS/Rust/src/jit/snapshot.rs
 +++ b/Libraries/LibJS/Rust/src/jit/snapshot.rs
 @@ -815,6 +815,8 @@ impl SnapshotBuilder<'_> {
@@ -266,21 +376,62 @@ it was type checked with the jit feature for the host.
          feedback.update_value_feedback();
          let call = self.snapshot.begin();
          for call in feedback.call() {
+--- a/Libraries/LibJS/Rust/src/jit/testing.rs
++++ b/Libraries/LibJS/Rust/src/jit/testing.rs
+@@ -107,7 +107,7 @@ fn prepare(vm: &Vm) -> ThrowCompletionOr<Value> {
+     if executable.jit_compile_state() == CompileState::Refused {
+         return Ok(Value::UNDEFINED);
+     }
+-    executable.set_interpreter_tier(InterpreterTier::Profiling);
++    executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
+     executable.head.tier_up_budget.set(i32::MAX);
+     Ok(Value::UNDEFINED)
+ }
 --- a/Libraries/LibJS/Rust/src/jit/tier_up.rs
 +++ b/Libraries/LibJS/Rust/src/jit/tier_up.rs
-@@ -462,6 +462,11 @@ fn compile(
+@@ -175,7 +175,7 @@ pub fn refuse_jit_compile(vm: &Vm, executable: &Executable) {
+     executable.set_jit_compile_state(CompileState::Refused);
+     executable.head.tier_up_budget.set(i32::MAX);
+     if !vm.jit.options.dump_feedback {
+-        executable.set_interpreter_tier(InterpreterTier::Unprofiled);
++        executable.set_interpreter_tier(vm, InterpreterTier::Unprofiled);
+     }
+ }
+ 
+@@ -245,14 +245,16 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
+                 //     inlines them, and needs their feedback.
+                 executable.set_jit_compile_state(CompileState::Refused);
+                 executable.head.tier_up_budget.set(i32::MAX);
+-                executable.set_interpreter_tier(InterpreterTier::Profiling);
++                executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
+                 return;
+             }
+             refuse_jit_compile(vm, &executable);
+             return;
+         }
+-        executable.set_interpreter_tier(InterpreterTier::Profiling);
+-        executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
++        executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
++        if executable.interpreter_tier() == InterpreterTier::Profiling {
++            executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
++        }
+         return;
+     }
+ 
+@@ -462,6 +464,12 @@ fn compile(
      sync: bool,
  ) {
      assert_eq!(executable.jit_compile_state(), CompileState::None);
-+    // NB: The snapshot reads the feedback, which may have no room in the cage. Then the code is not compiled.
++    // NB: The snapshot reads the feedback, which may have no room in the cage. Then the code is not compiled now: the
++    //     executable moves to the plain tier until a collection may have freed room (`Vm::retry_feedback_after_gc`).
 +    if executable.ensure_feedback().is_none() {
-+        refuse_jit_compile(vm, &executable);
++        executable.set_interpreter_tier(vm, InterpreterTier::Profiling);
 +        return;
 +    }
      executable.set_jit_compile_state(CompileState::Queued);
  
      // NB: Asking the realm watches its intrinsics anew with new sets where the old ones fired, which allocates, so it
-@@ -538,7 +543,9 @@ pub fn compile_now(vm: &Vm, function: Gc<EcmascriptFunctionObject>) -> bool {
+@@ -538,7 +546,9 @@ pub fn compile_now(vm: &Vm, function: Gc<EcmascriptFunctionObject>) -> bool {
          executable.detach_discarded_jit_code_if_unused(vm);
      }
      if executable.jit_compile_state() == CompileState::None {
