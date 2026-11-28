@@ -148,10 +148,10 @@ if /usr/libexec/PlistBuddy -c "Print :keychain-access-groups" "$ENT" >/dev/null 
     /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" -c "Add :keychain-access-groups array" \
         -c "Add :keychain-access-groups:0 string $TEAM.$BUNDLE_ID" "$ENT"
 fi
-# LibGC reserves one 64 GiB range of address space at startup (a 32 GiB
-# heap region aligned to its size). Without this entitlement an app on the
-# device gets at most about 14 GiB in one reservation, and WebContent aborts
-# in GC::BlockAllocator::heap_region_start() with ENOMEM. The team's
+# LibGC reserves its 32 GiB heap region at startup (patches/ladybird/0011
+# reserves it alone at an aligned address). Without this entitlement an app
+# on the device gets at most about 14 GiB in one reservation, and WebContent
+# aborts in GC::BlockAllocator::heap_region_start() with ENOMEM. The team's
 # wildcard profile cannot carry it; a profile for BUNDLE_ID itself can.
 if ! /usr/libexec/PlistBuddy -c "Print :com.apple.developer.kernel.extended-virtual-addressing" "$ENT" >/dev/null 2>&1; then
     echo "warning: $(basename "$PROFILE") does not grant com.apple.developer.kernel.extended-virtual-addressing;"
@@ -185,9 +185,9 @@ render() {
     rm -f "$log" "$png"
     # The launch call itself has once blocked for minutes before the process
     # ran (cause not known), so the render's wait starts once it returns.
-    # A launch straight after an install has failed with CoreDeviceError 3,
-    # "connection was invalidated", where the same command a little later
-    # worked, so a failed launch call is retried a few times.
+    # A launch call from this script has failed with CoreDeviceError 3,
+    # "connection was invalidated", where the same command by hand worked
+    # (cause not known), so a failed launch call is retried a few times.
     launch_start=$(date +%s)
     run=$name-$(date +%s)-$$
     attempt=1
