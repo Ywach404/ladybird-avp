@@ -11,7 +11,8 @@
  *
  * Usage (arguments after the bundle id in devicectl device process launch):
  *     <name> <url | local> [launcher options]
- * writes Documents/<name>.png and Documents/<name>.log. "local" is the smoke page copied into the bundle.
+ * writes Documents/<name>.png and Documents/<name>.log. "local" is the smoke page copied into the bundle, and
+ * "local:<file>" another page of tests/render-smoke, such as local:wasm.html.
  */
 
 #include <limits.h>
@@ -62,6 +63,8 @@ int main(int argc, char** argv)
     std::string url = argv[2];
     if (url == "local")
         url = "file://" + bundle + "/render-smoke/index.html";
+    else if (url.rfind("local:", 0) == 0)
+        url = "file://" + bundle + "/render-smoke/" + url.substr(6);
 
     std::vector<std::string> strings { argv[0], url, png_path };
     for (int i = 3; i < argc; ++i)

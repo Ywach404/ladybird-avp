@@ -6,7 +6,8 @@
  * which runs that service's own main on a thread of this process with one end of IPC::Transport::create_paired().
  * The main thread plays the Hub, the way upstream's headless mode runs the Hub with no UI.
  *
- * Usage: ladybird-avp-render <url> <png-path> [--width N] [--height N] [--settle-ms N] [--timeout-s N]
+ * Usage: ladybird-avp-render <url> <png-path> [--width N] [--height N] [--settle-ms N] [--timeout-s N] [--probe]
+ *     --probe logs the primitive storage cage and font fallback facts first (launcher/probe.cpp).
  */
 
 #include <AK/Atomic.h>
@@ -43,6 +44,9 @@ ErrorOr<int> webcontent_service_main(Main::Arguments);
 ErrorOr<int> compositor_service_main(Main::Arguments);
 ErrorOr<int> requestserver_service_main(Main::Arguments);
 ErrorOr<int> imagedecoder_service_main(Main::Arguments);
+
+// launcher/probe.cpp
+void run_launcher_probe();
 
 namespace {
 
@@ -154,6 +158,7 @@ struct Options {
     int height { 768 };
     int settle_ms { 500 };
     int timeout_s { 60 };
+    bool probe { false };
 };
 
 ErrorOr<Options> parse_options(int argc, char** argv)
@@ -180,11 +185,13 @@ ErrorOr<Options> parse_options(int argc, char** argv)
             TRY(number(options.settle_ms));
         else if (argument == "--timeout-s"sv)
             TRY(number(options.timeout_s));
+        else if (argument == "--probe"sv)
+            options.probe = true;
         else
             positional.append(argument);
     }
     if (positional.size() != 2)
-        return Error::from_string_literal("usage: ladybird-avp-render <url> <png-path> [--width N] [--height N] [--settle-ms N] [--timeout-s N]");
+        return Error::from_string_literal("usage: ladybird-avp-render <url> <png-path> [--width N] [--height N] [--settle-ms N] [--timeout-s N] [--probe]");
     options.url = positional[0];
     options.png_path = positional[1];
     return options;
@@ -196,6 +203,9 @@ ErrorOr<int> run(int argc, char** argv)
     auto url = URL::Parser::basic_parse(options.url);
     if (!url.has_value())
         return Error::from_string_literal("Not a URL");
+
+    if (options.probe)
+        run_launcher_probe();
 
     // Every launch LibWebView makes from here on comes to this process's threads.
     WebView::Process::set_in_process_service_launcher(start_service_thread);

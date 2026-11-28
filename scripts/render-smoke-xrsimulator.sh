@@ -10,7 +10,10 @@
 # on a booted Apple Vision Pro simulator. The PNGs land in renders/
 # (gitignored); a render is checked by eye. One thing is checked by script:
 # the local page puts the current year in its title, the launcher logs it,
-# and a year before 2026 (a clock reading zero) fails the run.
+# and a year before 2026 (a clock reading zero) fails the run. The local
+# page's run also passes --probe (launcher/probe.cpp: the cage and font
+# fallback facts, in its log). A third page, tests/render-smoke/wasm.html,
+# runs WebAssembly checks and fails the run unless its title says they passed.
 #
 # Usage: scripts/render-smoke-xrsimulator.sh [simulator-udid]
 #   NETWORK_URL=<url>  the network page (default https://example.com/);
@@ -56,11 +59,13 @@ UDID=${1:-$(xcrun simctl list devices booted | sed -n 's/.*Apple Vision Pro (\([
 [ -n "$UDID" ] || { echo "error: no booted Apple Vision Pro simulator; boot one or pass its UDID" >&2; exit 1; }
 echo "simulator $UDID"
 
-# render <name> <url>: renders the page REPEAT times, keeps the last PNG as
-# renders/<name>.png and each run's log in build/render-smoke.
+# render <name> <url> [launcher options]: renders the page REPEAT times,
+# keeps the last PNG as renders/<name>.png and each run's log in
+# build/render-smoke.
 render() {
     name=$1
     url=$2
+    shift 2
     pass=0
     i=1
     while [ "$i" -le "$REPEAT" ]; do
@@ -68,7 +73,7 @@ render() {
         log=$STAGE/$name-$i.log
         rm -f "$png"
         status=0
-        xcrun simctl spawn "$UDID" "$STAGE/bin/ladybird-avp-render" "$url" "$png" --timeout-s 30 > "$log" 2>&1 || status=$?
+        xcrun simctl spawn "$UDID" "$STAGE/bin/ladybird-avp-render" "$url" "$png" --timeout-s 30 "$@" > "$log" 2>&1 || status=$?
         clock=ok
         if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$name" = local-file ]; then
             # The local page writes its clock into its title, which the launcher logs. A clock that reads zero
@@ -79,9 +84,16 @@ render() {
             fi
             grep '^\[page\] title: render smoke clock' "$log" | tail -1 | sed "s/^/$name run $i: /"
         fi
+        if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$name" = wasm ]; then
+            # The WebAssembly page names its verdict in its title.
+            grep '^\[page\] title: wasm smoke' "$log" | tail -1 | sed "s/^/$name run $i: /"
+            grep -q '^\[page\] title: wasm smoke ok' "$log" || clock=bad-wasm
+        fi
         if [ "$status" -eq 0 ] && [ -s "$png" ] && [ "$clock" = ok ]; then
             pass=$((pass + 1))
             grep '^\[timing\]' "$log" | sed "s/^/$name run $i: /"
+        elif [ "$clock" = bad-wasm ]; then
+            echo "$name run $i: FAILED, the WebAssembly checks did not pass, see $log"
         elif [ "$clock" = bad ]; then
             echo "$name run $i: FAILED, the page's clock reads year '${year:-none}' (expected 2026 or later), see $log"
         else
@@ -95,7 +107,8 @@ render() {
 }
 
 ok=0
-render local-file "file://$ROOT/tests/render-smoke/index.html" || ok=1
+render local-file "file://$ROOT/tests/render-smoke/index.html" --probe || ok=1
+render wasm "file://$ROOT/tests/render-smoke/wasm.html" || ok=1
 if [ -n "$NETWORK_URL" ]; then
     host=$(printf '%s\n' "$NETWORK_URL" | sed -e 's|^[a-z]*://||' -e 's|[/:?#].*||' -e 's|\.|-|g')
     render "$host" "$NETWORK_URL" || ok=1

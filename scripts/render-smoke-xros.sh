@@ -12,7 +12,10 @@
 # launch writes Documents/<name>.png and Documents/<name>.log in the app's
 # data container; they are copied off to renders/device-<name>.png
 # (gitignored) and build/render-device/<name>.log. As on the simulator, a
-# local page whose clock reads a year before 2026 fails the run.
+# local page whose clock reads a year before 2026 fails the run. The local
+# page's launch also passes --probe (launcher/probe.cpp), and a third page,
+# tests/render-smoke/wasm.html, fails the run unless its title says its
+# WebAssembly checks passed.
 #
 # Usage: scripts/render-smoke-xros.sh [device]
 #   device: a devicectl device identifier or name; default the first
@@ -180,6 +183,8 @@ copy_from() {
 # wait runs out.
 render() {
     name=$1
+    page=$2
+    shift 2
     log=$STAGE/$name.log
     png=$RENDERS/device-$name.png
     rm -f "$log" "$png"
@@ -192,7 +197,7 @@ render() {
     run=$name-$(date +%s)-$$
     attempt=1
     until xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
-            --environment-variables "{\"LADYBIRD_AVP_RUN\": \"$run\"}" "$BUNDLE_ID" "$name" "$2" --timeout-s 60 \
+            --environment-variables "{\"LADYBIRD_AVP_RUN\": \"$run\"}" "$BUNDLE_ID" "$name" "$page" --timeout-s 60 "$@" \
             > "$STAGE/$name-launch.log" 2>&1; do
         echo "$name: launch attempt $attempt failed: $(grep -m1 -iE 'error|invalid' "$STAGE/$name-launch.log")"
         if [ "$attempt" -ge 4 ]; then
@@ -228,6 +233,10 @@ render() {
             state=bad-clock
         fi
     fi
+    if [ "$state" = done ] && [ "$name" = wasm ]; then
+        grep '^\[page\] title: wasm smoke' "$log" | tail -1 | sed "s/^/$name: /"
+        grep -q '^\[page\] title: wasm smoke ok' "$log" || state=wasm-checks-failed
+    fi
     if [ "$state" = done ] && copy_from "$name.png" "$png" && [ -s "$png" ]; then
         grep -E '^\[timing\]|^\[page\] title: render smoke clock' "$log" | tail -2 | sed "s/^/$name: /"
         echo "$name: rendered on the device in $(( $(date +%s) - started )) s wall; PNG $png"
@@ -238,8 +247,9 @@ render() {
     return 1
 }
 
-pages=local-file
-render local-file local || true
+pages="local-file wasm"
+render local-file local --probe || true
+render wasm local:wasm.html || true
 if [ -n "$NETWORK_URL" ]; then
     host=$(printf '%s\n' "$NETWORK_URL" | sed -e 's|^[a-z]*://||' -e 's|[/:?#].*||' -e 's|\.|-|g')
     pages="$pages $host"

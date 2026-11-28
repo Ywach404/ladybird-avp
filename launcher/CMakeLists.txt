@@ -29,7 +29,7 @@ set(service_sandboxes
     "${services_dir}/ImageDecoder/SandboxUnimplemented.cpp"
 )
 
-add_executable(ladybird-avp-render main.cpp ${service_mains} ${service_sandboxes})
+add_executable(ladybird-avp-render main.cpp probe.cpp ${service_mains} ${service_sandboxes})
 
 # The Hub is not one of the threads: the launcher's own main thread is the Hub, as it is in upstream's headless mode.
 set(template_executables WebContent Compositor RequestServer ImageDecoder Hub)
@@ -56,7 +56,7 @@ target_compile_options(ladybird-avp-render PRIVATE -Wno-exit-time-destructors)
 # is launched, not run with a command line, so app_main.cpp maps a launch onto the launcher's arguments and paths the
 # app can use, then calls the launcher's main(), renamed for this target (render_main_for_app.cpp). Every other setting
 # is copied from the launcher target, so the two cannot drift.
-add_executable(ladybird-avp-render-app app_main.cpp render_main_for_app.cpp ${service_mains} ${service_sandboxes})
+add_executable(ladybird-avp-render-app app_main.cpp render_main_for_app.cpp probe.cpp ${service_mains} ${service_sandboxes})
 foreach (property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
     get_target_property(values ladybird-avp-render ${property})
     if (values)
