@@ -329,8 +329,8 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // Ladybird keeps the scroll position in CSS pixels when it zooms, which keeps the top left of the page still;
         // the point between the hands is kept still instead, as a pinch promises. Wheel deltas reach the page divided
         // by the zoom, so this is the focus's move in points at the new level. It is sent once the page has drawn at
-        // the new zoom: a wheel event sent with the zoom met the old scroll offset in device pixels and landed at
-        // half the place at 200% (DEVLOG, L3).
+        // the new zoom, so that it meets the Compositor's scroll state at the new scale rather than racing the
+        // display list that brings it.
         let ratio = level / pinch.startLevel - 1
         pendingFocusScroll = (CGPoint(x: pinch.focus.x * ratio, y: pinch.focus.y * ratio), pinch.focus)
         targets.isSuspended = false

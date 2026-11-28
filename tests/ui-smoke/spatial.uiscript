@@ -69,6 +69,21 @@ press Actual Size
 wait 1000
 check zoom-reset devicePixelRatio === ratio0
 
+# A scroll after a zoom starts from where the page was (patches/rust/0050); before, it jumped by the ratio of the zooms.
+scroll 1000
+wait 800
+js return 'scrollY ' + (window.y1 = scrollY)
+zoom in
+wait 1000
+scroll 11
+wait 800
+check scroll-after-zoom Math.abs(scrollY - (y1 + 10)) <= 1
+zoom reset
+wait 1000
+scroll -1010
+wait 800
+check scrolled-back scrollY === 0
+
 # Pinch: about the top left, so that nothing scrolls, then the targets again at 150%.
 pinch 1.46 0 0
 wait 1500

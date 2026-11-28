@@ -48,3 +48,8 @@ region, at most 1 GiB per memory and 4 GiB for all memories of the
 process, so memories fit in the cage and leave half of it to
 JavaScript. 0021 opens fonts that only CoreText can draw by name on
 visionOS, as on macOS (PingFang, the fallback for Han). Reasoning in `docs/decisions.md`.
+
+Rust 0050 rescales the Compositor's known scroll offsets when the device
+pixels per CSS pixel change, so a page zoom keeps each scroll's CSS
+position instead of jumping at the next scroll. Upstream code, not
+visionOS specific. Reasoning in `docs/decisions.md` (L3).
