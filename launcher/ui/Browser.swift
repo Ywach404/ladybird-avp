@@ -58,14 +58,24 @@ final class Browser: NSObject, LBEngineDelegate {
             }
             return url
         }
-        return Bundle.main.url(forResource: "start", withExtension: "html", subdirectory: "start")?.absoluteString
+        return startPageURL
+    }
+
+    /// The start page in the bundle, which a new tab opens whatever the launch named.
+    static var startPageURL: String {
+        Bundle.main.url(forResource: "start", withExtension: "html", subdirectory: "start")?.absoluteString
             ?? "https://example.com/"
     }
 
     init(tab: TabID) {
         self.tab = tab
-        // A scripted launch starts where its script expects, not where the last run's window was.
-        initialURL = tab.url ?? (UIScript.isScripted ? nil : Tabs.savedURL(of: tab)) ?? Self.startURL
+        // A scripted launch starts where its script expects, not where the last run's windows were: a window it did not
+        // open itself (the first, or one the system restored, which Tabs.add closes) opens the launch's page.
+        if UIScript.isScripted {
+            initialURL = (Tabs.shared.isExpectingWindow ? tab.url : nil) ?? Self.startURL
+        } else {
+            initialURL = tab.url ?? Tabs.savedURL(of: tab) ?? Self.startURL
+        }
         super.init()
     }
 
@@ -96,7 +106,7 @@ final class Browser: NSObject, LBEngineDelegate {
     }
 
     func openNewTab() {
-        openWindow?(nil)
+        openWindow?(Self.startPageURL)
     }
 
     func engineRequestsNewWindow(withURL url: String) {

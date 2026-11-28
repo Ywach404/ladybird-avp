@@ -55,6 +55,9 @@ final class Tabs {
         expectedWindows += 1
     }
 
+    /// Whether this launch opened a window that has not shown up yet.
+    var isExpectingWindow: Bool { expectedWindows > 0 }
+
     // MARK: Addresses across launches
 
     private static func key(of tab: TabID) -> String { "tab.url.\(tab.id.uuidString)" }

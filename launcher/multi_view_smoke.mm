@@ -121,6 +121,9 @@ RGB pixel_of(CGImageRef image, size_t x, size_t y)
 @property (nonatomic, copy) NSString* title;
 @property (nonatomic) int frames;
 @property (nonatomic) int framesAtTitle;
+// After a reload, any frame since the reload counts: the page's last frame can arrive before its title does.
+@property (nonatomic) int framesAtReload;
+@property (nonatomic) BOOL reloaded;
 @property (nonatomic) BOOL lostWebContent;
 - (CGImageRef)latestFrame;
 - (void)forgetFrame;
@@ -150,7 +153,9 @@ RGB pixel_of(CGImageRef image, size_t x, size_t y)
 
 - (BOOL)hasLoaded
 {
-    return [_title hasPrefix:_titlePrefix] && _frames > _framesAtTitle;
+    if (![_title hasPrefix:_titlePrefix])
+        return NO;
+    return _reloaded ? _frames > _framesAtReload : _frames > _framesAtTitle;
 }
 
 - (void)engineDidPresentFrame:(CGImageRef)frame scale:(double)scale
@@ -352,11 +357,16 @@ struct Smoke {
             fail("after opening d, " + std::to_string(web_content_threads()) + " WebContent threads");
         snapshot(d, nil);
         // Fresh frames of the two that stayed: a reload repaints each, through the thread that hosts it.
-        a.title = nil;
-        c.title = nil;
+        for (auto* view : { a, c }) {
+            view.title = nil;
+            view.framesAtReload = view.frames;
+            view.reloaded = YES;
+        }
         [a.view reload];
         [c.view reload];
         wait_for_load({ a, c }, 60);
+        // NB: The frame that shows the page's last change may follow its title.
+        settle(0.5);
         snapshot(a, @"after");
         snapshot(c, @"after");
         for (auto* view : { a, c, d }) {
