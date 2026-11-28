@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>many links</title>
+<!-- The target collector's cost on a huge document: 100,000 links, made by script, in a column. -->
+<style>body { margin: 0; font: 14px Helvetica, sans-serif; } a { display: block; height: 18px; }</style>
+</head>
+<body>
+<script>
+  const started = performance.now();
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < 100000; i++) {
+    const link = document.createElement('a');
+    link.href = '#l' + i;
+    link.textContent = 'link ' + i;
+    fragment.appendChild(link);
+  }
+  document.body.appendChild(fragment);
+  document.title = 'many links: ' + document.links.length + ' in ' + Math.round(performance.now() - started) + ' ms';
+</script>
+</body>
+</html>

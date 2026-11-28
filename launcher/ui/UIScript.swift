@@ -33,6 +33,8 @@
 //   resign-keyboard        takes the keyboard from the page view, as the address field does when tapped
 //   focus-address          focuses the ornament's address field, as a tap on it does
 //   keyboard               logs whether the page view has the keyboard
+//   check-keyboard <who>   checks who has the keyboard: page or address
+//   check-target-count <n> asks the page for targets and checks that n views are shown
 
 import Foundation
 import ImageIO
@@ -222,6 +224,17 @@ enum UIScript {
             logKeyboard(browser: browser)
         case "keyboard":
             logKeyboard(browser: browser)
+        case "check-keyboard":
+            // Who has the keyboard: "page" (the page view, with the address field unfocused) or "address".
+            let pageHasIt = browser.pageView?.isFirstResponder == true && !browser.isAddressFieldFocused
+            let holder = browser.isAddressFieldFocused ? "address" : (pageHasIt ? "page" : "nobody")
+            check("keyboard-with-\(rest)", holder == rest, detail: "the keyboard is with \(holder)")
+        case "check-target-count":
+            // Asks the page again, then counts the views on screen.
+            _ = await freshTargets(browser: browser)
+            let shown = browser.pageView?.shownTargetFrames.count ?? -1
+            let expected = numbers.first.map(Int.init) ?? -1
+            check("target-count-\(expected)", shown == expected, detail: "\(shown) views shown, pool of \(browser.pageView?.targetViewPoolSize ?? -1)")
         default:
             log("[script] unknown command \(name)")
         }

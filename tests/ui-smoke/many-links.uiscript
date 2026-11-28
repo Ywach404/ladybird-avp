@@ -1,0 +1,18 @@
+# The target collector's cost on a page of 100,000 links (tests/ui-smoke/many-links.html).
+#
+#   START_URL=bundle:ui-smoke/many-links.html UI_SCRIPT_FILE=tests/ui-smoke/many-links.uiscript WAIT_S=240 \
+#       scripts/browser-xrsimulator.sh many-links
+wait 3000
+wait-load
+wait 5000
+log
+targets
+targets
+targets
+js return [performance.now(), document.querySelectorAll('a[href]').length, performance.now()].join(' ')
+js return [performance.now(), document.elementFromPoint(100, 100).localName, performance.now()].join(' ')
+# Past the first 3000 candidates in document order nothing is lit: the cap's known cost.
+scroll 60000
+wait 3000
+targets
+check-target-count 0
