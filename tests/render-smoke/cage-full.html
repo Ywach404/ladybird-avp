@@ -12,12 +12,15 @@
   #fill { margin: 0 28px 8px; font-size: 18px; }
   ul { margin: 0 28px; font-size: 16px; font-family: Courier; }
   li.bad { color: #b00020; }
+  #frames { position: absolute; right: 16px; top: 160px; }
+  iframe { display: block; width: 300px; height: 110px; border: 2px solid #1d3557; margin-bottom: 6px; background: white; }
 </style>
 </head>
 <body>
 <header><h1>A full primitive storage cage</h1></header>
 <p id="verdict">CAGE CHECKS DID NOT RUN</p>
 <p id="fill"></p>
+<div id="frames"><iframe id="frame-html"></iframe><iframe id="frame-text"></iframe><iframe id="frame-html-released"></iframe><iframe id="frame-text-released"></iframe></div>
 <ul id="checks"></ul>
 <script>
   // Every service of the app runs in one process, so one 8 GiB primitive storage cage holds the bytes of every
@@ -137,10 +140,71 @@
     });
   }
 
+  // IndexedDB requests whose result is a binary key make an ArrayBuffer of it: put returns the key, getKey finds it,
+  // and a cursor's update returns its key. With the cage full the request fails, as for any operation that fails.
+  let db = null;
+  function openDatabase() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open("cage-full-" + Date.now(), 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("s");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+  function idbRequest(makeRequest) {
+    return new Promise(resolve => {
+      const request = makeRequest(db.transaction("s", "readwrite").objectStore("s"));
+      request.onsuccess = () => resolve(request.result.byteLength);
+      request.onerror = event => { event.preventDefault(); resolve(request.error ? request.error.name : "error null"); };
+    });
+  }
+  function idbCursorUpdate() {
+    return new Promise(resolve => {
+      const cursorRequest = db.transaction("s", "readwrite").objectStore("s").openCursor();
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        if (!cursor) { resolve("no record"); return; }
+        const update = cursor.update("w");
+        update.onsuccess = () => resolve(update.result.byteLength);
+        update.onerror = event => { event.preventDefault(); resolve(update.error ? update.error.name : "error null"); };
+      };
+      cursorRequest.onerror = event => { event.preventDefault(); resolve("cursor " + cursorRequest.error.name); };
+    });
+  }
+  // A navigation reads its document's body into ArrayBuffers. With the cage full the frame shows an error message and
+  // still finishes loading; the screenshot shows what each frame got.
+  function navigateFrame(id, url) {
+    return new Promise(resolve => {
+      const frame = document.getElementById(id);
+      const timer = setTimeout(() => resolve("no load event"), 4000);
+      frame.onload = () => { clearTimeout(timer); resolve("load"); };
+      frame.src = url;
+    });
+  }
+
   window.hoard = [];
   async function run() {
     earlyResponse = new Response(text);
     await readEarly();
+    try {
+      db = await openDatabase();
+      // The record's binary key, in a transaction that has finished before the fill: a transaction holds its requests
+      // and their results until then, and a 1 MiB result freed later would give the checks room the fill did not
+      // leave.
+      await new Promise(resolve => {
+        const transaction = db.transaction("s", "readwrite");
+        transaction.objectStore("s").put("v", payload);
+        transaction.oncomplete = resolve;
+        transaction.onabort = resolve;
+      });
+    } catch (e) {
+      db = null;
+    }
+    const idbOperations = [
+      ["IndexedDB put with a binary key", () => db ? idbRequest(store => store.put("v", payload)) : "no database", MiB],
+      ["IndexedDB getKey of a binary key", () => db ? idbRequest(store => store.getKey(payload)) : "no database", MiB],
+      ["IndexedDB cursor update", () => db ? idbCursorUpdate() : "no database", MiB],
+    ];
     // 1. Fill the cage: large buffers first, then smaller ones into what is left, down to 128 KiB, which is still
     //    larger than a slab slot and so takes a range of the cage of its own.
     let filled = 0;
@@ -177,6 +241,10 @@
       await checkAsync("full: " + name, errorsWhenFull[name], op);
     // Its bytes were in the cage before the fill, as the chunk in its stream. Reading them leaves that chunk dead, so
     // the collection before the retry frees as much as the new buffer needs, and it succeeds.
+    for (const [name, op] of idbOperations)
+      await checkAsync("full: " + name, "UnknownError", op);
+    await checkAsync("full: frame navigation to an HTML page", "load", () => navigateFrame("frame-html", "index.html"));
+    await checkAsync("full: frame navigation to a text page", "load", () => navigateFrame("frame-text", "data:text/plain,a text page"));
     await checkAsync("full: Response made before the fill", MiB, async () => (await earlyResponse.arrayBuffer()).byteLength);
     check("full: FileReader result read after the fill", "RangeError", () => earlyReader.result.byteLength);
     check("full: new Function after the errors", 45, () => newSource()(10));
@@ -188,10 +256,14 @@
     for (const [name, op, size] of asyncOperations)
       await checkAsync("released: " + name, size, op);
     check("released: FileReader result read again", MiB, () => earlyReader.result.byteLength);
+    for (const [name, op, size] of idbOperations)
+      await checkAsync("released: " + name, size, op);
+    await checkAsync("released: frame navigation to an HTML page", "load", () => navigateFrame("frame-html-released", "index.html"));
+    await checkAsync("released: frame navigation to a text page", "load", () => navigateFrame("frame-text-released", "data:text/plain,a text page"));
     check("released: new Function", 45, () => newSource()(10));
   }
 
-  const EXPECTED_CHECKS = 2 + 3 + 4 + 9 + 2 + 1 + 4 + 9 + 1 + 1;
+  const EXPECTED_CHECKS = 2 + 3 + 4 + 9 + 3 + 2 + 2 + 1 + 4 + 9 + 1 + 3 + 2 + 1;
   run().catch(e => record("the checks themselves", "no error", errorName(e) + ": " + e)).then(() => {
     const list = document.getElementById("checks");
     let failed = 0;
