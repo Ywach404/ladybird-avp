@@ -26,6 +26,17 @@
  #    define AK_OS_IOS
  #    define AK_OS_BSD_GENERIC
  #endif
+--- a/AK/ThreadID.cpp
++++ b/AK/ThreadID.cpp
+@@ -24,7 +24,7 @@
+     return static_cast<u64>(gettid());
+ #elif defined(AK_OS_WINDOWS)
+     return GetCurrentThreadId();
+-#elif defined(AK_OS_MACOS)
++#elif defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     u64 thread_id { 0 };
+     pthread_threadid_np(nullptr, &thread_id);
+     return thread_id;
 --- a/Libraries/LibWebCommon/Loader/UserAgent.h
 +++ b/Libraries/LibWebCommon/Loader/UserAgent.h
 @@ -40,6 +40,8 @@

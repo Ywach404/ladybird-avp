@@ -20,6 +20,9 @@
 # through Meta/CMake/rust_crate.cmake, so scripts/build-rust-xrsimulator.sh
 # is not needed here; it stays the quick way to build the crates alone.
 #
+# No Qt: upstream has no switch for the UI alone, so patches/ladybird/0001
+# leaves UI/ and the Qt package search out when building for visionOS.
+#
 # No host tools build: at this pin every code generator Ladybird runs at
 # build time is a Python script under Meta/Generators, so nothing has to be
 # compiled for the Mac besides what vcpkg already built for arm64-osx.
@@ -147,7 +150,6 @@ if [ ! -f "$OUT/build.ninja" ]; then
         -DBUILD_SHARED_LIBS=OFF \
         -DLADYBIRD_BASELINE_CPU_TARGET=OFF \
         -DBROTLI_EXECUTABLE=BROTLI_EXECUTABLE-NOTFOUND \
-        -DENABLE_QT=OFF \
         -DLADYBIRD_ENABLE_CPPTRACE=OFF \
         -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF \
         -DLADYBIRD_ENABLE_SPARKLE=OFF \
@@ -184,18 +186,15 @@ fail=0
 targets_list=$(ninja -C "$OUT" -t targets all)
 for target in $TARGETS; do
     if [ "$target" = LibJSObjects ]; then
-        # Every LibJS object must be a member of LibWeb's archive.
-        web=$OUT/lib/liblagom-web.a
-        missing=0
-        for o in $(find "$OUT/Libraries/LibJS/CMakeFiles/LibJSObjects.dir" -name '*.o' 2>/dev/null); do
-            ar t "$web" 2>/dev/null | grep -qx "$(basename "$o")" || missing=$((missing + 1))
-        done
+        # Every LibJS object must be an input of LibWeb's archive, by path,
+        # not by name (LibWeb has objects of the same base names).
         count=$(find "$OUT/Libraries/LibJS/CMakeFiles/LibJSObjects.dir" -name '*.o' 2>/dev/null | wc -l | tr -d ' ')
-        if [ "$count" -eq 0 ] || [ "$missing" -ne 0 ]; then
-            printf 'FAIL %-26s %s objects, %s not in liblagom-web.a\n' "$target" "$count" "$missing"
+        inputs=$(ninja -C "$OUT" -t inputs lib/liblagom-web.a | grep -c 'LibJSObjects\.dir/.*\.o$' || true)
+        if [ "$count" -eq 0 ] || [ "$inputs" -ne "$count" ]; then
+            printf 'FAIL %-26s %s objects, %s of them inputs of liblagom-web.a\n' "$target" "$count" "$inputs"
             fail=1
         else
-            printf 'ok   %-26s %s objects, all in liblagom-web.a (checked there)\n' "$target" "$count"
+            printf 'ok   %-26s %s objects, all inputs of liblagom-web.a (checked there)\n' "$target" "$count"
         fi
         continue
     fi

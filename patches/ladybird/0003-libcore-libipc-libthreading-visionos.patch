@@ -1,3 +1,39 @@
+--- a/Libraries/LibCore/AnonymousBuffer.cpp
++++ b/Libraries/LibCore/AnonymousBuffer.cpp
+@@ -14,6 +14,8 @@
+ #if defined(AK_OS_MACOS)
+ #    include <mach/mach.h>
+ #    include <mach/mach_vm.h>
++#elif defined(AK_OS_VISIONOS)
++#    include <mach/mach.h>
+ #endif
+ 
+ namespace Core {
+@@ -69,14 +71,23 @@
+         return copy;
+     }
+ 
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+     // POSIX shared memory descriptors reject pread() on macOS. Copy through Mach so a concurrent truncation is reported
+     // as an error instead of raising SIGBUS while reading the mapping directly.
++#    if defined(AK_OS_VISIONOS)
++    // NB: The visionOS SDK refuses mach_vm.h; vm_read_overwrite() is the same call with the task's own word size.
++    vm_size_t copied_size = 0;
++
++    auto result = vm_read_overwrite(mach_task_self(),
++        reinterpret_cast<vm_address_t>(data<u8>() + offset), size,
++        reinterpret_cast<vm_address_t>(copy.data<void>()), &copied_size);
++#    else
+     mach_vm_size_t copied_size = 0;
+ 
+     auto result = mach_vm_read_overwrite(mach_task_self(),
+         reinterpret_cast<mach_vm_address_t>(data<u8>() + offset), size,
+         reinterpret_cast<mach_vm_address_t>(copy.data<void>()), &copied_size);
++#    endif
+ 
+     if (result != KERN_SUCCESS || copied_size != size)
+         return Error::from_string_literal("Failed to snapshot anonymous buffer");
 --- a/Libraries/LibCore/CMakeLists.txt
 +++ b/Libraries/LibCore/CMakeLists.txt
 @@ -81,7 +81,7 @@
