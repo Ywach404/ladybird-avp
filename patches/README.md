@@ -18,3 +18,13 @@ Findings and reasoning in `rust/NOTES.md`.
 simulator build of its libraries, applied after `rust/` by
 `scripts/build-ladybird-xrsimulator.sh` to a copy in `build/ladybird-src`.
 Reasoning in `docs/decisions.md`.
+
+0006 runs the services as threads on visionOS: LibWebView hands each
+connected helper launch to a launcher the app installs
+(`Process::set_in_process_service_launcher`), a service thread takes its
+transport from `IPC::set_startup_transport_for_current_thread`, and the
+process globals two services would collide on are kept first-wins or turned
+off (one WebContent, no site isolation, no spare process). It also adds
+`launcher/` to the CMake tree when `LADYBIRD_AVP_LAUNCHER_DIR` is set. 0007
+gives visionOS its system font directory and CoreText drawing in the
+Compositor. Reasoning for both in `docs/decisions.md`.
