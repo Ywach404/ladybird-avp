@@ -85,12 +85,32 @@ final class Browser: NSObject, LBEngineDelegate {
         isTextInputActive = isActive
         // A page that focuses one of its fields by script (input.focus(), autofocus) does not take the keyboard from
         // the address field the user is typing in; a tap on the page's field does (PageUIView.tap(at:)).
-        if isActive && isAddressFieldFocused && pageView?.wasTappedRecently != true {
+        if isActive && isAddressFieldFocused {
             pageView?.isTextInputActive = true
-            UIScript.log("[ui] keyboard: the page focused a field; the address field keeps the keyboard")
+            takeKeyboardIfTapLandedOnFocusedField()
             return
         }
         pageView?.setKeyboardShown(isActive)
+    }
+
+    /// While the address field has the keyboard, the page gets it only for a tap, in the last second, that landed on
+    /// the field the page has focused, so that a page focusing a field by script, on a tap or not, cannot take it.
+    func takeKeyboardIfTapLandedOnFocusedField() {
+        guard let tap = pageView?.recentTapInCSSPixels else {
+            UIScript.log("[ui] keyboard: the page focused a field; the address field keeps the keyboard")
+            return
+        }
+        let body = "const hit = document.elementFromPoint(\(tap.x), \(tap.y)), focused = document.activeElement; return String(!!hit && !!focused && (hit === focused || focused.contains(hit) || hit.contains(focused)));"
+        engine.evaluate(functionBody: body) { [weak self] answer in
+            MainActor.assumeIsolated {
+                guard let self, self.isTextInputActive, self.isAddressFieldFocused else { return }
+                if answer == "true" {
+                    self.pageView?.setKeyboardShown(true)
+                } else {
+                    UIScript.log("[ui] keyboard: the page's focused field is not where the tap landed; the address field keeps the keyboard")
+                }
+            }
+        }
     }
 
     func engineRequestsAlert(_ message: String) {

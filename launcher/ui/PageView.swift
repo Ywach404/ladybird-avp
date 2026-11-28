@@ -12,6 +12,9 @@ struct PageView: UIViewRepresentable {
         view.didTakeKeyboard = { [weak browser] in
             browser?.isAddressFieldFocused = false
         }
+        view.confirmTapOnFocusedField = { [weak browser] in
+            browser?.takeKeyboardIfTapLandedOnFocusedField()
+        }
         return view
     }
 
@@ -208,24 +211,33 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // focused it, so a report that soon after a tap is the user's doing, and may take the keyboard from the address
     // field; one at any other time is the page's.
     private var lastTap = Date.distantPast
-    var wasTappedRecently: Bool { Date().timeIntervalSince(lastTap) < 1 }
+    private var lastTapPoint = CGPoint.zero
+
+    /// Where the last tap landed, in the page's CSS pixels, if it was within the last second.
+    var recentTapInCSSPixels: CGPoint? {
+        guard Date().timeIntervalSince(lastTap) < 1, zoomLevel > 0 else { return nil }
+        return CGPoint(x: lastTapPoint.x / zoomLevel, y: lastTapPoint.y / zoomLevel)
+    }
 
     /// A tap where the user looked and pinched: a click there, and the keyboard again if it lands in the focused field.
     func tap(at point: CGPoint) {
         lastTap = Date()
+        lastTapPoint = point
         stopMomentum()
         click(at: point)
         // A tap on the field that already has focus changes nothing the engine reports, so the keyboard, dismissed
         // by the user or taken by the address bar meanwhile, is asked for again here.
-        if isTextInputActive && (!isFirstResponder || isKeyboardTakenElsewhere) {
-            // Still first responder of its own window while the ornament's field has the keyboard: resigning
-            // first is what makes becoming first responder again bring the keyboard back here.
-            if isFirstResponder {
-                resignFirstResponder()
-            }
+        if isTextInputActive && isKeyboardTakenElsewhere {
+            // The address field has the keyboard: it moves only if this tap landed on the page's focused field.
+            confirmTapOnFocusedField?()
+        } else if isTextInputActive && !isFirstResponder {
             setKeyboardShown(true)
         }
     }
+
+    // Set by the page view's owner: checks that the field the page has focused is where the last tap landed, and
+    // brings the keyboard to the page if it is.
+    var confirmTapOnFocusedField: (() -> Void)?
 
     func click(at point: CGPoint) {
         engine.click(x: point.x, y: point.y)
@@ -495,6 +507,11 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     func setKeyboardShown(_ shown: Bool) {
         isTextInputActive = shown
         if shown {
+            // Still first responder of its own window while the ornament's field has the keyboard: resigning first is
+            // what makes becoming first responder again bring the keyboard back here.
+            if isKeyboardTakenElsewhere && isFirstResponder {
+                resignFirstResponder()
+            }
             let became = becomeFirstResponder()
             if became {
                 isKeyboardTakenElsewhere = false
