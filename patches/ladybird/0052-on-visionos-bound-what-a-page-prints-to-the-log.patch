@@ -1,0 +1,165 @@
+LibJS, LibWeb: on visionOS, bound what a page prints to the log.
+
+Every page of the visionOS app writes its console output and its
+uncaught exceptions to the app's one log file, which the launch scripts
+read. A newline in a page's text started a line of the page's choosing,
+so a page could write what looks like a crash marker at the start of a
+line; a page logging in a loop, or throwing a huge message, filled the
+file. On visionOS the terminal escaping now escapes newlines too and cuts
+the text at 1000 bytes, at a whole code point, and console messages and
+uncaught exceptions are printed at most 20 lines a second for all pages
+together, with a count of what was left out once the next second starts.
+DevTools still gets every message and every exception.
+
+--- a/Libraries/LibJS/Console.h
++++ b/Libraries/LibJS/Console.h
+@@ -66,6 +66,10 @@
+     // tab are written as escapes (\x1b): Written as they are, they would take effect there, e.g. clearing the screen.
+     static ByteString escape_for_terminal(StringView);
+     static ByteString escape_for_terminal(Utf16View);
++
++    // Whether a page's console output or uncaught exception may be printed now: always, except on visionOS, where
++    // every page of the app writes to one log file, and a page printing in a loop would fill it.
++    static bool may_print_page_output();
+     void report_exception(Utf16View name, Utf16View message, JS::ErrorData const&, bool) const;
+     void report_exception(Utf16View name, Utf16View message, Utf16View filename, u32 line, u32 column, bool in_promise) const;
+ };
+--- a/Libraries/LibJS/Console.cpp
++++ b/Libraries/LibJS/Console.cpp
+@@ -6,7 +6,9 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <AK/StringBuilder.h>
++#include <AK/Time.h>
+ #include <AK/Utf8View.h>
+ #include <LibJS/Console.h>
+ #include <LibJS/EmbeddingABIConversions.h>
+@@ -164,8 +166,14 @@
+ 
+ static bool is_terminal_control_character(u32 code_point)
+ {
++#ifdef AK_OS_VISIONOS
++    // The visionOS app's log is a file whose lines its launch scripts read, so a page must not start a line of its own.
++    if (code_point == '\t')
++        return false;
++#else
+     if (code_point == '\n' || code_point == '\t')
+         return false;
++#endif
+     return code_point < 0x20 || (code_point >= 0x7f && code_point < 0xa0);
+ }
+ 
+@@ -179,7 +187,43 @@
+         else
+             builder.append_code_point(code_point);
+     }
++#ifdef AK_OS_VISIONOS
++    // And a page's line is cut short, at a whole code point.
++    static constexpr size_t maximum_length = 1000;
++    if (builder.length() > maximum_length) {
++        auto text = builder.string_view();
++        size_t length = maximum_length;
++        while (length > 0 && (static_cast<u8>(text[length]) & 0xc0) == 0x80)
++            --length;
++        return ByteString::formatted("{} ... ({} bytes cut)", text.substring_view(0, length), text.length() - length);
++    }
++#endif
+     return builder.to_byte_string();
++}
++
++#ifdef AK_OS_VISIONOS
++static Atomic<i64> s_page_output_window_start_ms { 0 };
++static Atomic<u32> s_page_output_lines_in_window { 0 };
++static Atomic<u32> s_page_output_lines_dropped { 0 };
++#endif
++
++bool Console::may_print_page_output()
++{
++#ifdef AK_OS_VISIONOS
++    // At most 20 lines a second for all pages together; what is left out is counted once the next second starts.
++    auto now = MonotonicTime::now_coarse().milliseconds();
++    auto start = s_page_output_window_start_ms.load();
++    if (now - start >= 1000 && s_page_output_window_start_ms.compare_exchange_strong(start, now)) {
++        s_page_output_lines_in_window.store(0);
++        if (auto dropped = s_page_output_lines_dropped.exchange(0); dropped > 0)
++            dbgln("(page output: {} lines not logged)", dropped);
++    }
++    if (s_page_output_lines_in_window.fetch_add(1) >= 20) {
++        s_page_output_lines_dropped.fetch_add(1);
++        return false;
++    }
++#endif
++    return true;
+ }
+ 
+ ByteString Console::escape_for_terminal(StringView text)
+@@ -194,6 +238,8 @@
+ 
+ static void print_debug_message(Console::LogLevel log_level, StringView escaped_output)
+ {
++    if (!Console::may_print_page_output())
++        return;
+     switch (log_level) {
+     case Console::LogLevel::Debug:
+         dbgln("\033[32;1m(js debug)\033[0m {}", escaped_output);
+--- a/Libraries/LibWeb/HTML/Scripting/ExceptionReporter.cpp
++++ b/Libraries/LibWeb/HTML/Scripting/ExceptionReporter.cpp
+@@ -32,6 +32,7 @@
+         return;
+ 
+     auto& console = realm.intrinsics().console_object()->console();
++    auto const print = JS::Console::may_print_page_output();
+ 
+     if (value.is_object()) {
+         auto& object = value.as_object();
+@@ -41,12 +42,15 @@
+         if (name.is_accessor() || message.is_accessor()) {
+             // The result is not going to be useful, let's just print the value. This affects DOMExceptions, for example.
+             if (auto exception = Bindings::dom_exception_report_details(object); exception.has_value()) {
+-                dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("{}: {}", exception->name, exception->message)));
++                if (print)
++                    dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("{}: {}", exception->name, exception->message)));
+             } else {
+-                dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("{}", JS::Value(&object))));
++                if (print)
++                    dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("{}", JS::Value(&object))));
+             }
+         } else {
+-            dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("[{}] {}", name, message)));
++            if (print)
++                dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("[{}] {}", name, message)));
+         }
+         if (auto const* error_data = object.error_data()) {
+             Utf16String exception_name;
+@@ -59,12 +63,14 @@
+                 exception_message = message.to_utf16_string_without_side_effects();
+             }
+             auto stack = error_data->stack_string(JS::CompactTraceback::Yes);
+-            dbgln("{}", JS::Console::escape_for_terminal(stack.utf16_view()));
++            if (print)
++                dbgln("{}", JS::Console::escape_for_terminal(stack.utf16_view()));
+             console.report_exception(exception_name, exception_message, *error_data, error_in_promise == ErrorInPromise::Yes);
+             return;
+         }
+     } else {
+-        dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("{}", value)));
++        if (print)
++            dbgln("\033[31;1mUnhandled JavaScript exception{}:\033[0m {}", error_in_promise == ErrorInPromise::Yes ? " (in promise)" : "", JS::Console::escape_for_terminal(ByteString::formatted("{}", value)));
+     }
+ 
+     auto utf16_message = value.to_utf16_string_without_side_effects();
+@@ -175,8 +181,10 @@
+         }
+         // 3. Otherwise, the user agent may report exception to a developer console.
+         else if (has_precomputed_error_info) {
+-            dbgln("\033[31;1mUnhandled JavaScript exception:\033[0m {}", JS::Console::escape_for_terminal(error_info.message.utf16_view()));
+-            dbgln("    at {}:{}:{}", JS::Console::escape_for_terminal(error_info.filename.utf16_view()), error_info.lineno, error_info.colno);
++            if (JS::Console::may_print_page_output()) {
++                dbgln("\033[31;1mUnhandled JavaScript exception:\033[0m {}", JS::Console::escape_for_terminal(error_info.message.utf16_view()));
++                dbgln("    at {}:{}:{}", JS::Console::escape_for_terminal(error_info.filename.utf16_view()), error_info.lineno, error_info.colno);
++            }
+             realm.intrinsics().console_object()->console().report_exception("Error"_utf16, error_info.message, error_info.filename, error_info.lineno, error_info.colno, false);
+         } else {
+             report_exception_to_console(exception, realm, ErrorInPromise::No);
