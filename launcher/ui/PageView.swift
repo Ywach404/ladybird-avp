@@ -50,9 +50,11 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // The page's zoom as the engine last reported it, and the pinch under way, if any.
     private(set) var zoomLevel = 1.0
     private var pinch: Pinch?
-    private var isAwaitingZoomedFrame = false
-    private var isZoomReported = false
-    private var pendingFocusScroll: (delta: CGPoint, at: CGPoint)?
+    // A pinch's zoom, from its release until a frame drawn at it is shown; the scaled frame stays up meanwhile.
+    private var pendingZoom: PendingZoom?
+    private var pinchGeneration = 0
+    // The zoom the frame on screen was drawn at.
+    private var shownFrameLevel = 1.0
 
     init(engine: LBEngine) {
         self.engine = engine
@@ -121,11 +123,10 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         CATransaction.setDisableActions(true)
         frameLayer.contentsScale = scale
         frameLayer.contents = frame
-        // A pinch's scaled frame stays until the page has laid out at the new zoom.
-        if isAwaitingZoomedFrame && isZoomReported && pinch == nil {
-            isAwaitingZoomedFrame = false
-            frameLayer.transform = CATransform3DIdentity
-            sendPendingFocusScroll()
+        // A pinch's scaled frame stays until WebContent has taken the new zoom; frames on their way before that, drawn
+        // at the old zoom, do not end it (see endPinch).
+        if let pendingZoom, pendingZoom.isAcknowledged, pinch == nil {
+            finishPendingZoom(generation: pendingZoom.generation)
         }
         CATransaction.commit()
         targets.pageDidChange()
@@ -314,7 +315,16 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // the zoom snaps to Ladybird's own steps of 10% and the page lays out once.
     private struct Pinch {
         var startLevel: Double
+        // The zoom the frame on screen was drawn at, which the preview scales from.
+        var frameLevel: Double
         var focus: CGPoint
+    }
+
+    private struct PendingZoom {
+        var level: Double
+        var generation: Int
+        var fallback: DispatchWorkItem
+        var isAcknowledged = false
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -339,13 +349,17 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     func beginPinch(at focus: CGPoint) {
         stopMomentum()
         targets.isSuspended = true
-        pinch = Pinch(startLevel: zoomLevel, focus: focus)
+        setTargetsLit(false)
+        // A pinch that starts before the last one's frame arrived goes on from that pinch's level, over the frame
+        // still scaled for it.
+        let frameLevel = pendingZoom.map { _ in shownFrameLevel } ?? zoomLevel
+        pinch = Pinch(startLevel: pendingZoom?.level ?? zoomLevel, frameLevel: frameLevel, focus: focus)
     }
 
     func changePinch(scale: Double) {
         guard let pinch else { return }
         let level = Self.clampedZoom(pinch.startLevel * scale)
-        setFrameScale(level / pinch.startLevel, about: pinch.focus)
+        setFrameScale(level / pinch.frameLevel, about: pinch.focus)
     }
 
     func endPinch(scale: Double) {
@@ -355,41 +369,61 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let level = Self.snappedZoom(pinch.startLevel * scale)
         UIScript.log("[ui] pinch: zoom \(pinch.startLevel) to \(level)")
         guard level != pinch.startLevel else {
-            setFrameScale(1, about: pinch.focus)
+            if pendingZoom == nil {
+                setFrameScale(1, about: pinch.focus)
+            } else {
+                setFrameScale(level / pinch.frameLevel, about: pinch.focus)
+            }
             targets.isSuspended = false
             return
         }
-        setFrameScale(level / pinch.startLevel, about: pinch.focus)
-        isAwaitingZoomedFrame = true
-        isZoomReported = false
+        setFrameScale(level / pinch.frameLevel, about: pinch.focus)
         engine.setZoom(level)
         // Ladybird keeps the scroll position in CSS pixels when it zooms, which keeps the top left of the page still;
-        // the point between the hands is kept still instead, as a pinch promises. Wheel deltas reach the page divided
-        // by the zoom, so this is the focus's move in points at the new level. It is sent once the page has drawn at
-        // the new zoom, so that it meets the Compositor's scroll state at the new scale rather than racing the
-        // display list that brings it.
-        let ratio = level / pinch.startLevel - 1
-        pendingFocusScroll = (CGPoint(x: pinch.focus.x * ratio, y: pinch.focus.y * ratio), pinch.focus)
+        // the point between the hands is kept still instead, as a pinch promises. A point p points from the top left
+        // is p / zoom CSS pixels into the page, so the viewport moves by the difference between the two zooms. It goes
+        // straight to the viewport (0051), right behind the zoom on the same connection: as a wheel event it would
+        // reach the page's wheel listeners and could scroll a nested scroller under the point instead.
+        let delta = 1 / pinch.startLevel - 1 / level
+        engine.scrollViewport(byX: pinch.focus.x * delta, y: pinch.focus.y * delta)
         targets.isSuspended = false
-        // If the page never sends a frame at the new zoom, the scaled one is not left up.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, self.isAwaitingZoomedFrame, self.pinch == nil else { return }
-            self.isAwaitingZoomedFrame = false
-            self.setFrameScale(1, about: .zero)
-            self.sendPendingFocusScroll()
+
+        pendingZoom?.fallback.cancel()
+        pinchGeneration += 1
+        let generation = pinchGeneration
+        // If no frame at the new zoom comes within a second, the scaled one is not left up.
+        let fallback = DispatchWorkItem { [weak self] in
+            self?.finishPendingZoom(generation: generation)
+        }
+        pendingZoom = PendingZoom(level: level, generation: generation, fallback: fallback)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: fallback)
+        // A frame says nothing about the zoom it was drawn at (its device pixel ratio is the view's, at every zoom),
+        // and update_zoom runs on the Hub before WebContent has even read the new level. What does say it: an answer
+        // from WebContent to a script sent after the zoom on the same connection, which it handles in order, so the
+        // answer comes after the page has the new zoom and has asked to be drawn again. A frame recorded before
+        // that and still with the Compositor can end the preview one frame early: the gap left, which only a zoom
+        // carried with each frame would close.
+        engine.evaluate(functionBody: "return '';") { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.pendingZoom?.generation == generation else { return }
+                self.pendingZoom?.isAcknowledged = true
+            }
         }
     }
 
-    private func sendPendingFocusScroll() {
-        guard let (delta, point) = pendingFocusScroll else { return }
-        pendingFocusScroll = nil
-        scroll(by: delta, at: point, phase: .changed)
-        scroll(by: .zero, at: point, phase: .ended)
+    private func finishPendingZoom(generation: Int) {
+        guard let pendingZoom, pendingZoom.generation == generation, pinch == nil else { return }
+        pendingZoom.fallback.cancel()
+        self.pendingZoom = nil
+        shownFrameLevel = pendingZoom.level
+        setFrameScale(1, about: .zero)
     }
 
     func pageDidChangeZoom(to level: Double) {
         zoomLevel = level
-        isZoomReported = true
+        if pendingZoom == nil && pinch == nil {
+            shownFrameLevel = level
+        }
         targets.discardTargets()
         targets.pageDidChange()
     }

@@ -1,0 +1,55 @@
+WebContent: let the UI scroll the top-level viewport by a distance, with
+no wheel event.
+
+A pinch zoom on visionOS keeps the point between the hands still, which
+takes a scroll right after the zoom. Sent as a wheel event it reaches the
+page's wheel listeners, which may cancel it or act on it, and it scrolls
+whatever scroller is under the point, which may be a nested one rather
+than the page. scroll_viewport_by scrolls the viewport only, as a scroll
+key does once it reaches the viewport, by a distance in CSS pixels.
+
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -288,6 +288,8 @@
+     notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|
+     set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled) =|
+     set_zoom_level(Web::PageId page_id, double zoom_level) =|
++    // Scrolls the top-level viewport by a distance in CSS pixels, as a scroll key does, with no wheel event.
++    scroll_viewport_by(Web::PageId page_id, double delta_x, double delta_y) =|
+     set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second) =|
+     set_screen_shows_high_dynamic_range(Web::PageId page_id, bool screen_shows_high_dynamic_range) =|
+     set_frame_rate_capped(Web::PageId page_id, bool capped) =|
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -279,6 +279,7 @@
+     virtual void notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) override;
+     virtual void set_is_scripting_enabled(Web::PageId page_id, bool) override;
+     virtual void set_zoom_level(Web::PageId page_id, double zoom_level) override;
++    virtual void scroll_viewport_by(Web::PageId page_id, double delta_x, double delta_y) override;
+     virtual void set_maximum_frames_per_second(Web::PageId page_id, double) override;
+     virtual void set_screen_shows_high_dynamic_range(Web::PageId page_id, bool) override;
+     virtual void set_frame_rate_capped(Web::PageId page_id, bool) override;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -3612,6 +3612,21 @@
+         page->set_zoom_level(zoom_level);
+ }
+ 
++// A UI that keeps a point still across a zoom scrolls the viewport itself: a wheel event would reach the page's wheel
++// listeners and could scroll a nested scroller under the point instead.
++void ConnectionFromClient::scroll_viewport_by(Web::PageId page_id, double delta_x, double delta_y)
++{
++    auto page = this->page(page_id);
++    if (!page.has_value() || !page->page().has_local_traversable())
++        return;
++    if (!isfinite(delta_x) || !isfinite(delta_y))
++        return;
++    auto traversable = page->page().local_traversable();
++    if (!traversable->active_document())
++        return;
++    traversable->scroll_viewport_by_delta({ Web::CSSPixels(delta_x), Web::CSSPixels(delta_y) }, Web::Bindings::ScrollBehavior::Instant, Web::Painting::ScrollKind::Relative);
++}
++
+ void ConnectionFromClient::set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second)
+ {
+     if (auto page = this->page(page_id); page.has_value())

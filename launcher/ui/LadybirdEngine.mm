@@ -842,8 +842,15 @@ ErrorOr<void> run_hub(StartRequest const& request)
     post_to_hub([zoomLevel](VisionWebView& view) { view.set_zoom_for_host(zoomLevel); });
 }
 
+- (void)scrollViewportByX:(double)deltaX y:(double)deltaY
+{
+    verify_main_thread();
+    post_to_hub([deltaX, deltaY](VisionWebView& view) { view.page().async_scroll_viewport_by(deltaX, deltaY); });
+}
+
 - (void)evaluateFunctionBody:(NSString*)body completion:(void (^)(NSString* _Nullable))completion
 {
+    verify_main_thread();
     if (!_pendingScripts)
         _pendingScripts = [NSMutableDictionary dictionary];
     u64 tag = ++_nextScriptTag;

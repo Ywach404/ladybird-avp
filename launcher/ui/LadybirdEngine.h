@@ -93,6 +93,9 @@ NS_SWIFT_UI_ACTOR
 - (void)zoomOut;
 - (void)resetZoom;
 - (void)setZoomLevel:(double)zoomLevel NS_SWIFT_NAME(setZoom(_:));
+// Scrolls the page's own viewport by a distance in CSS pixels, with no wheel event: what the page's wheel listeners
+// and nested scrollers must not see, such as keeping a pinch's focus still across a zoom (patches/ladybird/0051).
+- (void)scrollViewportByX:(double)deltaX y:(double)deltaY NS_SWIFT_NAME(scrollViewport(byX:y:));
 
 // Runs a function body in the top-level document, through the path DevTools' console uses, and hands back what it
 // returns, as a string. nil if it threw, or if no answer came within a few seconds (a page that navigated away, or
