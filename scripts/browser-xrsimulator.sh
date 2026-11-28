@@ -1,0 +1,75 @@
+#!/bin/sh
+# Runs the browser in the visionOS simulator: builds and bundles the app
+# (scripts/build-app.sh), installs it, launches it, and keeps a screenshot of
+# the simulator's view (renders/ui-sim-<name>.png) and the app's log
+# (build/app-xrsimulator/<name>.log).
+#
+# With UI_SCRIPT set, the launch runs that script (launcher/ui/UIScript.swift
+# lists the commands) and its snapshots are copied to renders/ui-sim-*.png
+# too. The simulator's command line cannot pinch or type, so the script calls
+# what the gestures and the keyboard call; it proves the bridge and the
+# engine, not the gesture recognizers.
+#
+# Usage: scripts/browser-xrsimulator.sh [name] [simulator-udid]
+#   START_URL=<url | bundle:path>  the first page (default: the start page).
+#   UI_SCRIPT="cmd; cmd; ..."      commands to run once the window is up.
+#   WAIT_S=n                       how long to wait (default 30; with a
+#                                  script, until it logs done or this runs out).
+#   SKIP_BUILD=1                   use the app already built.
+#   LADYBIRD_AVP_SCALE=n           pixels per point instead of the window's.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+NAME=${1:-session}
+STAGE=$ROOT/build/app-xrsimulator
+RENDERS=$ROOT/renders
+WAIT_S=${WAIT_S:-30}
+BUNDLE_ID=local.port.ladybird
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+    PLATFORM=xrsimulator "$ROOT/scripts/build-app.sh"
+else
+    PLATFORM=xrsimulator SKIP_BUILD=1 "$ROOT/scripts/build-app.sh" > /dev/null
+fi
+
+UDID=${2:-$(xcrun simctl list devices booted | sed -n 's/.*Apple Vision Pro (\([0-9A-F-]*\)) (Booted).*/\1/p' | head -1)}
+[ -n "$UDID" ] || { echo "error: no booted Apple Vision Pro simulator; boot one or pass its UDID" >&2; exit 1; }
+echo "simulator $UDID"
+
+xcrun simctl install "$UDID" "$STAGE/ladybird-avp.app"
+DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)
+rm -f "$DATA/Documents/"*.png "$DATA/Documents/ui.log"
+
+run=$NAME-$(date +%s)-$$
+SIMCTL_CHILD_LADYBIRD_AVP_RUN=$run \
+SIMCTL_CHILD_LADYBIRD_AVP_START_URL=${START_URL:-} \
+SIMCTL_CHILD_LADYBIRD_AVP_UI_SCRIPT=${UI_SCRIPT:-} \
+SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
+    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" > /dev/null
+start=$(date +%s)
+log=$DATA/Documents/ui.log
+while [ $(( $(date +%s) - start )) -lt "$WAIT_S" ]; do
+    if [ -n "${UI_SCRIPT:-}" ] && grep -q '^\[script\] done' "$log" 2>/dev/null; then
+        break
+    fi
+    if grep -qE 'VERIFICATION FAILED|ASSERTION FAILED|UNEXPECTED ERROR|panicked at' "$log" 2>/dev/null; then
+        echo "FAILED: the app aborted"
+        break
+    fi
+    sleep 1
+done
+[ -n "${UI_SCRIPT:-}" ] || sleep 2
+
+mkdir -p "$RENDERS"
+cp "$log" "$STAGE/$NAME.log"
+xcrun simctl io "$UDID" screenshot "$RENDERS/ui-sim-$NAME.png" > /dev/null 2>&1
+for png in "$DATA/Documents/"*.png; do
+    [ -f "$png" ] || continue
+    cp "$png" "$RENDERS/ui-sim-$NAME-$(basename "$png")"
+done
+grep -E '^\[script\]|^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$STAGE/$NAME.log" | sed "s/^/$NAME: /"
+echo "$NAME: screenshot $RENDERS/ui-sim-$NAME.png, log $STAGE/$NAME.log"
+if ! pgrep -f "ladybird-avp.app/ladybird-avp" > /dev/null; then
+    echo "$NAME: FAILED, the app is no longer running"
+    exit 1
+fi
