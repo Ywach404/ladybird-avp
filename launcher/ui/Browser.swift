@@ -3,6 +3,7 @@
 import Foundation
 import Observation
 
+@MainActor
 @Observable
 final class Browser: NSObject, LBEngineDelegate {
     var url = ""

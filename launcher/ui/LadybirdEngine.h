@@ -38,6 +38,7 @@ typedef NS_ENUM(NSInteger, LBKey) {
 @property (nonatomic, readonly) BOOL isEnabled;
 @end
 
+NS_SWIFT_UI_ACTOR
 @protocol LBEngineDelegate <NSObject>
 // The page's newest frame, already copied out of the backing store the Compositor paints into. Its pixels are
 // `scale` per point.
@@ -57,6 +58,7 @@ typedef NS_ENUM(NSInteger, LBKey) {
 - (void)engineDidChangeZoomLevel:(double)zoomLevel;
 @end
 
+NS_SWIFT_UI_ACTOR
 @interface LBEngine : NSObject
 
 @property (class, nonatomic, readonly) LBEngine* shared;

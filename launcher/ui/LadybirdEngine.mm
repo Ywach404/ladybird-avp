@@ -40,6 +40,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 
 #include <functional>
 #include <mutex>
@@ -583,6 +584,13 @@ private:
     BOOL m_text_input_active { NO };
 };
 
+// Every entry point of LBEngine is the main thread's (LadybirdEngine.h); a call from another thread would race the
+// state that only the main thread touches, so it stops here rather than corrupting it.
+void verify_main_thread()
+{
+    VERIFY(pthread_main_np());
+}
+
 void run_queued_work()
 {
     std::vector<std::function<void(VisionWebView&)>> work;
@@ -662,6 +670,7 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale
 {
+    verify_main_thread();
     if (_started)
         return;
     _started = YES;
@@ -682,69 +691,82 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)loadInput:(NSString*)text
 {
+    verify_main_thread();
     std::string input = text.UTF8String;
     post_to_hub([input](VisionWebView& view) { view.open_input(input); });
 }
 
 - (void)goBack
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.traverse_the_history_by_delta(-1); });
 }
 
 - (void)goForward
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.traverse_the_history_by_delta(1); });
 }
 
 - (void)reload
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.reload(); });
 }
 
 - (void)stopLoading
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.stop_loading(); });
 }
 
 - (void)resizeToWidth:(double)width height:(double)height scale:(double)scale
 {
+    verify_main_thread();
     post_to_hub([=](VisionWebView& view) { view.resize(width, height, scale); });
 }
 
 - (void)clickAtX:(double)x y:(double)y
 {
+    verify_main_thread();
     post_to_hub([=](VisionWebView& view) { view.click(x, y); });
 }
 
 - (void)scrollByX:(double)deltaX y:(double)deltaY atX:(double)x y:(double)y phase:(LBScrollPhase)phase
 {
+    verify_main_thread();
     post_to_hub([=](VisionWebView& view) { view.scroll(deltaX, deltaY, x, y, phase); });
 }
 
 - (void)insertText:(NSString*)text
 {
+    verify_main_thread();
     std::string string = text.UTF8String;
     post_to_hub([string](VisionWebView& view) { view.commit_text_from_input_method(to_utf16(string)); });
 }
 
 - (void)pressKey:(LBKey)key
 {
+    verify_main_thread();
     post_to_hub([key](VisionWebView& view) { view.press_key(key); });
 }
 
 - (void)answerAlert
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.alert_closed(); });
 }
 
 - (void)answerConfirm:(BOOL)accepted
 {
+    verify_main_thread();
     bool answer = accepted;
     post_to_hub([answer](VisionWebView& view) { view.confirm_closed(answer); });
 }
 
 - (void)answerPrompt:(NSString*)text
 {
+    verify_main_thread();
     bool has_text = text != nil;
     std::string string = has_text ? text.UTF8String : "";
     post_to_hub([has_text, string](VisionWebView& view) {
@@ -757,32 +779,38 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)answerSelect:(NSInteger)identifier
 {
+    verify_main_thread();
     auto id = static_cast<u32>(identifier);
     post_to_hub([id](VisionWebView& view) { view.answer_select(id); });
 }
 
 - (void)dismissSelect
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.answer_select({}); });
 }
 
 - (void)zoomIn
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.zoom_in(); });
 }
 
 - (void)zoomOut
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.zoom_out(); });
 }
 
 - (void)resetZoom
 {
+    verify_main_thread();
     post_to_hub([](VisionWebView& view) { view.reset_zoom(); });
 }
 
 - (void)setZoomLevel:(double)zoomLevel
 {
+    verify_main_thread();
     post_to_hub([zoomLevel](VisionWebView& view) { view.set_zoom_for_host(zoomLevel); });
 }
 
@@ -803,6 +831,7 @@ ErrorOr<void> run_hub(StartRequest const& request)
 
 - (void)finishScript:(u64)tag result:(NSString*)result
 {
+    verify_main_thread();
     auto completion = _pendingScripts[@(tag)];
     if (!completion)
         return;
