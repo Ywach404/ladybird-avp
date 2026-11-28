@@ -2,7 +2,7 @@
 # Checks the visionOS simulator dependency tree built by
 # build-deps-xrsimulator.sh:
 #
-#  1. every Mach-O object in every static archive (and any dylib) under the
+#  1. every member of every static archive (and any dylib) under the
 #     installed lib/ carries LC_BUILD_VERSION platform 12 (XROS_SIMULATOR)
 #     and none carries an LC_VERSION_MIN_* command, which would mean an
 #     object was built for another Apple platform;
@@ -25,20 +25,28 @@ for lib in "$PREFIX"/lib/*.a "$PREFIX"/lib/*.dylib; do
     other=$(printf '%s\n' "$out" | awk '/cmd LC_BUILD_VERSION/{getline; getline; if ($1=="platform" && $2!="12") n++} END{print n+0}')
     vmin=$(printf '%s\n' "$out" | grep -c 'cmd LC_VERSION_MIN' || true)
     minos=$(printf '%s\n' "$out" | awk '/cmd LC_BUILD_VERSION/{getline; getline; getline; if ($1=="minos") print $2}' | sort -u | tr '\n' ' ')
+    # Every member must carry the load command: an object with none at all
+    # would otherwise pass the platform test silently.
+    members=$objects
+    case $lib in
+        *.a) members=$(ar t "$lib" | grep -vc SYMDEF || true) ;;
+    esac
     status=ok
-    if [ "$objects" -eq 0 ] || [ "$other" -ne 0 ] || [ "$vmin" -ne 0 ]; then
+    if [ "$objects" -eq 0 ] || [ "$objects" -ne "$members" ] || [ "$other" -ne 0 ] || [ "$vmin" -ne 0 ]; then
         status=FAIL
         fail=1
     fi
-    printf '%-4s %-32s objects %5s  other-platform %s  version-min %s  minos %s\n' \
-        "$status" "$(basename "$lib")" "$objects" "$other" "$vmin" "$minos"
+    printf '%-4s %-32s objects %5s/%-5s other-platform %s  version-min %s  minos %s\n' \
+        "$status" "$(basename "$lib")" "$objects" "$members" "$other" "$vmin" "$minos"
 done
 
 # Only ports that are installed now count; buildtrees of removed ports stay
 # behind with whatever they found at the time. CMake's configure log (yaml)
 # lists every candidate path it searched, so it is not checked: the cache
 # holds what was actually found.
-ports=$(ls "$PREFIX/../vcpkg/info" | sed 's/_[^_]*_arm64-xrsimulator.list$//' | sort -u)
+# Info files are <port>_<version>_<triplet>.list; port names have no
+# underscores, versions can (angle_chromium_7258).
+ports=$(ls "$PREFIX/../vcpkg/info" | grep '_arm64-xrsimulator\.list$' | sed 's/_.*//' | sort -u)
 hits=$(
     {
         grep -rlE --include='*.pc' --include='*.cmake' '/opt/homebrew/(include|lib|Cellar|opt)' \
