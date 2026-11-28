@@ -1,0 +1,23 @@
+LibJS: give the interpreter layout the primitive storage cage mask of
+the visionOS cage, 8 GiB - 1 (ladybird 0020), so a masked offset stays
+inside the reservation. Keyed on CARGO_CFG_TARGET_OS: the build script
+runs on the host.
+
+--- a/Libraries/LibJS/Rust/build.rs
++++ b/Libraries/LibJS/Rust/build.rs
+@@ -123,8 +123,13 @@
+     let address_sanitizer = env::var_os("CARGO_FEATURE_ADDRESS_SANITIZER").is_some();
+     let configuration = layout_table::LayoutConfiguration {
+         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
+-        // Mirrors GC::PrimitiveStorage::default_cage_size.
+-        primitive_storage_cage_offset_mask: 4 * TIB - 1,
++        // Mirrors GC::PrimitiveStorage::default_cage_size, which is 8 GiB on visionOS, where an app has about 64 GiB
++        // of address space. The build script runs on the host, so the target's OS comes from Cargo, not from cfg!.
++        primitive_storage_cage_offset_mask: if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("visionos") {
++            8 * GIB - 1
++        } else {
++            4 * TIB - 1
++        },
+         // Instrumented frames need more room before the stack is considered exhausted.
+         vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
+     };

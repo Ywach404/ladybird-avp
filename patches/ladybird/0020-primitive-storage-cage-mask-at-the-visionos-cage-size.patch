@@ -1,0 +1,37 @@
+--- a/Libraries/LibGC/PrimitiveStorage.h
++++ b/Libraries/LibGC/PrimitiveStorage.h
+@@ -31,7 +31,13 @@
+         Yes,
+     };
+ 
++#if defined(AK_OS_VISIONOS)
++    // A visionOS app has about 64 GiB of address space, so the cage is reserved at 8 GiB there (ensure_cage), and the
++    // offset mask follows it: a masked offset, however corrupted, stays inside the reservation.
++    static constexpr size_t default_cage_size = 8ull * GiB;
++#else
+     static constexpr size_t default_cage_size = 4ull * TiB;
++#endif
+     static_assert(is_power_of_two(default_cage_size));
+     static constexpr size_t cage_offset_mask = default_cage_size - 1;
+     // NB: JIT code accesses typed array elements at a masked offset plus a
+--- a/Libraries/LibGC/PrimitiveStorage.cpp
++++ b/Libraries/LibGC/PrimitiveStorage.cpp
+@@ -76,13 +76,13 @@
+     // A visionOS app gets at most 64 GiB of address space in one reservation, even with the
+     // extended-virtual-addressing entitlement, and the GC's heap region takes 32 GiB of it, so the 4 TiB cage and its
+     // 32 GiB guard cannot be reserved. The cage is reserved at 8 GiB instead. Every offset the allocator hands out is
+-    // checked against m_cage_size (allocate_cage_range), so storage stays inside the reservation. The offset mask
+-    // stays 4 TiB - 1, as the interpreter's layout expects; it now bounds a corrupted offset to 4 TiB rather than to
+-    // the reservation, which only the JIT relies on, and the JIT is not built for visionOS. The guard only has to
+-    // cover a fixed-width access at the top edge.
++    // checked against m_cage_size (allocate_cage_range), so storage stays inside the reservation, and the offset mask
++    // is the cage's own size minus one (default_cage_size is 8 GiB here), so a corrupted offset that the interpreter
++    // or mask_offset() masks also lands inside it. The guard only has to cover a fixed-width access at the top edge:
++    // the JIT, whose accesses add a 32-bit index after the mask, is not built for visionOS.
+     static constexpr size_t visionos_cage_size = 8ull * GiB;
+     static constexpr size_t visionos_cage_guard_size = 2ull * MiB;
+-    static_assert(visionos_cage_size <= PrimitiveStorage::default_cage_size);
++    static_assert(PrimitiveStorage::cage_offset_mask + 1 == visionos_cage_size, "a masked offset must stay inside the cage's reservation");
+     m_cage_size = visionos_cage_size;
+     Checked<size_t> reservation_size = m_cage_size;
+     reservation_size += visionos_cage_guard_size;
