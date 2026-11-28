@@ -13,7 +13,14 @@ count of bytes, because the allocator is first fit over free ranges: a
 count can allow an allocation that no free range can hold, and the
 ceiling keeps the reserve one free range at the top.
 
-The reserve is 0 elsewhere, so other platforms are unchanged.
+Small storage shares 64 KiB slabs. A slab belongs to the kind of storage
+that made it, and each kind only takes slots of its own slabs, so a page
+cannot use up the slots of slabs the engine made in the reserve.
+
+Only interpreter feedback asks for the reserve (rust 0030), and only
+builds with the JIT make feedback, so on visionOS today the reserve is
+headroom nothing uses. The reserve is 0 elsewhere, so other platforms
+are unchanged.
 
 --- a/Libraries/LibGC/CAPI.cpp
 +++ b/Libraries/LibGC/CAPI.cpp
@@ -74,16 +81,19 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
  {
      auto size_class_index = small_size_class_index(size);
      VERIFY(size_class_index.has_value());
-@@ -121,7 +124,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+@@ -119,9 +122,9 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     TRY(ensure_cage());
+ 
      auto slot_size = small_slot_size_for_class(*size_class_index);
-     auto& slabs_with_free_slots = m_small_slabs_with_free_slots[*size_class_index];
+-    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[*size_class_index];
++    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[to_underlying(use_engine_reserve)][*size_class_index];
      if (slabs_with_free_slots.is_empty())
 -        return allocate_from_new_slab(*size_class_index, slot_size);
 +        return allocate_from_new_slab(*size_class_index, slot_size, use_engine_reserve);
  
      auto slab_index = slabs_with_free_slots.last();
      auto& slab = m_small_slabs[*size_class_index][slab_index];
-@@ -141,7 +144,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+@@ -141,17 +144,17 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
      };
  }
  
@@ -92,18 +102,27 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
  {
      auto& slabs = m_small_slabs[size_class_index];
      if (slabs.size() >= NumericLimits<u16>::max())
-@@ -151,7 +154,9 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
-     auto& slabs_with_free_slots = m_small_slabs_with_free_slots[size_class_index];
+         return Error::from_errno(ENOMEM);
+ 
+     // Every slab of the class can be on the list at once, and deallocation must not fail to put one there.
+-    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[size_class_index];
++    auto& slabs_with_free_slots = m_small_slabs_with_free_slots[to_underlying(use_engine_reserve)][size_class_index];
      TRY(slabs_with_free_slots.try_ensure_capacity(slabs.size() + 1));
  
 -    auto slab_offset = TRY(allocate_cage_range(small_slab_size));
-+    // NB: The free slots of a slab in the reserve serve any storage of its size class later. That is at most a slab's
-+    //     worth per class at a time, and only the engine makes new slabs there.
 +    auto slab_offset = TRY(allocate_cage_range(small_slab_size, use_engine_reserve));
      auto commit_result = Core::System::commit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector);
      if (commit_result.is_error()) {
          release_cage_range(slab_offset, small_slab_size);
-@@ -186,7 +191,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+@@ -166,6 +169,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+     slab.slot_size = slot_size;
+     slab.slot_count = static_cast<u32>(small_slab_size / slot_size);
+     slab.used_slot_count = 1;
++    slab.use_engine_reserve = use_engine_reserve;
+     slab.free_slots.ensure_capacity(slab.slot_count);
+     for (u32 slot = slab.slot_count - 1; slot > 0; --slot)
+         slab.free_slots.unchecked_append(slot);
+@@ -186,7 +190,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
      };
  }
  
@@ -112,7 +131,7 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
  {
      TRY(ensure_cage());
  
-@@ -197,7 +202,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+@@ -197,7 +201,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
      if (reservation_size.has_overflow())
          return Error::from_errno(ENOMEM);
  
@@ -121,7 +140,7 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
      auto committed_size = round_up_to_page(size);
      if (committed_size > 0) {
          auto commit_result = Core::System::commit_memory(m_cage_base + offset, committed_size, Core::System::MemoryTag::GarbageCollector);
-@@ -216,17 +221,21 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
+@@ -216,17 +220,21 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
      };
  }
  
@@ -144,7 +163,7 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
  
          auto offset = range.offset;
          m_free_ranges[i].offset += reservation_size;
-@@ -239,7 +248,7 @@ ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservat
+@@ -239,7 +247,7 @@ ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservat
      auto next_offset = align_up_to(m_next_offset, page_size());
      Checked<size_t> new_next_offset = next_offset;
      new_next_offset += reservation_size;
@@ -153,7 +172,16 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
          return Error::from_errno(ENOMEM);
  
      m_next_offset = new_next_offset.value();
-@@ -415,10 +424,10 @@ u8* PrimitiveStorage::Allocator::data(Allocation const& allocation, size_t byte_
+@@ -305,7 +313,7 @@ void PrimitiveStorage::Allocator::deallocate(Allocation& allocation)
+         auto& slab = slabs[small_allocation->slab_index];
+         VERIFY(slab.free_slots.size() < slab.slot_count);
+         if (slab.free_slots.is_empty())
+-            m_small_slabs_with_free_slots[small_allocation->size_class_index].unchecked_append(small_allocation->slab_index);
++            m_small_slabs_with_free_slots[to_underlying(slab.use_engine_reserve)][small_allocation->size_class_index].unchecked_append(small_allocation->slab_index);
+         slab.free_slots.unchecked_append(small_allocation->slot_index);
+         VERIFY(slab.used_slot_count > 0);
+         --slab.used_slot_count;
+@@ -415,10 +423,10 @@ u8* PrimitiveStorage::Allocator::data(Allocation const& allocation, size_t byte_
      return m_cage_base + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
  }
  
@@ -215,7 +243,11 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
          ErrorOr<void> resize(Allocation&, size_t old_size, size_t new_size, ZeroFillNewBytes);
          ErrorOr<Allocation> reallocate(Allocation const&, size_t old_size, size_t new_size, size_t new_capacity, ZeroFillNewBytes, bool force_large);
          void deallocate(Allocation&);
-@@ -132,10 +147,10 @@ private:
+@@ -129,13 +144,14 @@ private:
+             size_t slot_size { 0 };
+             u32 slot_count { 0 };
+             u32 used_slot_count { 0 };
++            UseEngineReserve use_engine_reserve { UseEngineReserve::No };
              Vector<u32> free_slots;
          };
  
@@ -230,7 +262,7 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
          ErrorOr<void> commit_large_storage(Allocation&, size_t new_size);
          void decommit_large_storage(Allocation const&);
          void release_cage_range(size_t offset, size_t size);
-@@ -146,6 +161,9 @@ private:
+@@ -146,11 +162,17 @@ private:
  
          u8* m_cage_base { nullptr };
          size_t m_cage_size { 0 };
@@ -240,3 +272,13 @@ The reserve is 0 elsewhere, so other platforms are unchanged.
          size_t m_next_offset { 0 };
          Vector<FreeRange> m_free_ranges;
          Vector<Slab> m_small_slabs[13];
+-        // The indices of the slabs of each size class that have a free slot, so that allocation never visits a full one.
+-        Vector<u16> m_small_slabs_with_free_slots[13];
++        // The indices of the slabs of each size class that have a free slot, so that allocation never visits a full one:
++        // [0] for the slabs of storage that leaves the engine's reserve alone, [1] for the slabs of the engine's own
++        // storage. Each kind only takes slots of its own slabs, so a page cannot fill the slabs the engine made, which
++        // may lie in the reserve.
++        Vector<u16> m_small_slabs_with_free_slots[2][13];
+     };
+ 
+     struct Entry {
