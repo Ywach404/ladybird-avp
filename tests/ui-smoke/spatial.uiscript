@@ -24,18 +24,22 @@ tap-target 7
 wait 800
 check tap-wrapped-second-line location.hash === '#wrapped'
 
-# The page's own text field: typing and return, then the keyboard again after the address field took it.
+# The page's own text field: typing and return, then the keyboard again after the ornament's address field took it
+# (the page view stays first responder of its own window meanwhile; the tap must take the keyboard back).
 tap 220 190
 wait 500
 type hello
 key return
 wait 400
 check typed-into-page document.title === 'targets: enter in hello'
-resign-keyboard
-wait 400
+focus-address
 tap 220 190
 wait 500
-log
+keyboard
+type !
+key return
+wait 400
+check keyboard-back-in-page document.title === 'targets: enter in hello!'
 
 # The ornament, through its controls' own actions (the buttons are drawn from the same list).
 controls
@@ -119,4 +123,24 @@ snapshot scrolled
 scroll -1800
 wait 1200
 targets
+
+# Momentum: a flick keeps the page going past the drag and then stops, at 100% and at 150%.
+js return 'scrollY ' + (window.y2 = scrollY)
+fling 300 2000
+wait 2500
+js return 'scrollY ' + (window.y3 = scrollY)
+check fling-momentum y3 - y2 > 800
+wait 500
+check fling-settles scrollY === y3
+pinch 1.5 0 0
+wait 1500
+js return 'scrollY ' + (window.y4 = scrollY) + ' at ' + devicePixelRatio / ratio0
+fling 300 2000
+wait 2500
+js return 'scrollY ' + (window.y5 = scrollY)
+check fling-momentum-zoomed y5 - y4 > 500
+zoom reset
+wait 1000
+scroll -3000
+wait 1000
 log
