@@ -58,3 +58,7 @@ visionOS specific. Reasoning in `docs/decisions.md` (L3).
 keep a pinch's focus still by scrolling the top-level viewport, with no
 wheel event for the page's listeners or a nested scroller to take.
 Reasoning in `docs/decisions.md` (L3).
+
+0052 bounds what a page prints to the log on visionOS: newlines escaped,
+1000 bytes a message, 20 console or exception lines a second for all
+pages together. Reasoning in `docs/decisions.md` (L3).
