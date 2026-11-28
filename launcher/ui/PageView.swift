@@ -135,7 +135,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // MARK: Targets
 
     func pageDidNavigate() {
-        targets.discardTargets()
+        targets.discardTargets(isNavigation: true)
         // A history.pushState changes the address and may draw nothing new, so the page is asked again here too.
         targets.pageDidChange()
     }

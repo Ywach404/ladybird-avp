@@ -81,8 +81,12 @@ final class PageTargetTracker {
     /// A new frame was shown: something on the page may have moved. The page is asked once things settle for a
     /// moment, and at least once a second while it never does (an animation), so that a busy page is not asked at
     /// its frame rate; the script runs in the JavaScript interpreter on the page's own thread.
+    /// While the page waits for an answer to an alert, a confirm, a prompt or a <select>, its script is paused
+    /// inside a nested event loop, and a run then would execute in the middle of it; none is asked for.
+    var isPageWaitingForUser = false
+
     func pageDidChange() {
-        guard !isSuspended else { return }
+        guard !isSuspended, !isPageWaitingForUser else { return }
         if Date() < backoffUntil {
             isStale = true
             return
@@ -100,13 +104,17 @@ final class PageTargetTracker {
 
     /// The page is gone (a navigation) or about to move (a gesture): its boxes go at once, and any answer still on
     /// its way is for the old page.
-    func discardTargets() {
+    func discardTargets(isNavigation: Bool = false) {
         generation += 1
-        // An answer to a run dropped by a navigation may never come; the next page is asked afresh.
-        isRequestInFlight = false
+        // An answer to a run dropped by a navigation may never come, and the next page owes nothing to the last
+        // one's backoff. A gesture keeps both: the run in flight still answers, and a page stuck before the gesture
+        // is stuck after it.
+        if isNavigation {
+            isRequestInFlight = false
+            backoff = 0
+            backoffUntil = .distantPast
+        }
         isStale = false
-        backoff = 0
-        backoffUntil = .distantPast
         trailingWork?.cancel()
         firstUnansweredChange = nil
         lastReport = nil
@@ -123,20 +131,30 @@ final class PageTargetTracker {
         isStale = false
         firstUnansweredChange = nil
         let asked = generation
+        requestCount += 1
+        let request = requestCount
         engine.evaluate(functionBody: Self.collector) { [weak self] result in
             // The engine completes on the main thread (LadybirdEngine.h); the Objective-C block type cannot say so.
             MainActor.assumeIsolated {
-                self?.finishRefresh(result: result, asked: asked, completion: completion)
+                self?.finishRefresh(result: result, asked: asked, request: request, completion: completion)
             }
         }
     }
 
-    private func finishRefresh(result: String?, asked: Int, completion: ((PageTargetReport?) -> Void)?) {
+    private var requestCount = 0
+
+    private func finishRefresh(result: String?, asked: Int, request: Int, completion: ((PageTargetReport?) -> Void)?) {
+        // The latest run has answered, whatever page it was for.
+        if request == requestCount {
+            isRequestInFlight = false
+        }
         guard asked == generation else {
             completion?(nil)
+            if isStale || request == requestCount {
+                pageDidChange()
+            }
             return
         }
-        isRequestInFlight = false
         let report = result.flatMap { decode($0) }
         if report == nil {
             // What the page showed before may have moved since; an answer that cannot be believed lights nothing.
@@ -145,8 +163,9 @@ final class PageTargetTracker {
             backoff = min(max(backoff * 2, 2), 60)
             backoffUntil = Date().addingTimeInterval(backoff)
             DispatchQueue.main.asyncAfter(deadline: .now() + backoff + 0.01) { [weak self] in
-                guard let self, self.isStale else { return }
-                self.pageDidChange()
+                // Asked again once the backoff is over, also on a page that has drawn nothing since (a static page
+                // whose one answer was lost would otherwise stay unlit).
+                self?.pageDidChange()
             }
         } else {
             backoff = 0

@@ -22,8 +22,12 @@ final class Browser: NSObject, LBEngineDelegate {
     }
 
     // What the page waits for the user to answer.
-    var dialog: PageDialog?
-    var selectOptions: [LBSelectOption]?
+    var dialog: PageDialog? {
+        didSet { pageView?.targets.isPageWaitingForUser = dialog != nil || selectOptions != nil }
+    }
+    var selectOptions: [LBSelectOption]? {
+        didSet { pageView?.targets.isPageWaitingForUser = dialog != nil || selectOptions != nil }
+    }
 
     // Frames go straight to the page view rather than through observed state, so that a frame does not make SwiftUI
     // look at the window again.
