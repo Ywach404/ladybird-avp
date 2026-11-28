@@ -53,6 +53,8 @@ typedef NS_ENUM(NSInteger, LBKey) {
 - (void)engineRequestsPrompt:(NSString*)message defaultText:(NSString*)defaultText;
 // A <select> was opened. The page waits until answerSelect: is called.
 - (void)engineRequestsSelect:(NSArray<LBSelectOption*>*)options;
+// The page's zoom, 1 for 100%: after the zoom controls, a pinch, or a navigation to a host with a zoom of its own.
+- (void)engineDidChangeZoomLevel:(double)zoomLevel;
 @end
 
 @interface LBEngine : NSObject
@@ -82,6 +84,19 @@ typedef NS_ENUM(NSInteger, LBKey) {
 - (void)answerPrompt:(nullable NSString*)text;
 - (void)answerSelect:(NSInteger)identifier;
 - (void)dismissSelect;
+
+// Ladybird's own page zoom, as Cmd+ and Cmd- are on the desktop: the page lays out again at the new size, so text
+// stays sharp. Each change is kept for the page's host, as the desktop keeps it.
+- (void)zoomIn;
+- (void)zoomOut;
+- (void)resetZoom;
+- (void)setZoomLevel:(double)zoomLevel NS_SWIFT_NAME(setZoom(_:));
+
+// Runs a function body in the top-level document, through the path DevTools' console uses, and hands back what it
+// returns, as a string. nil if it threw, or if no answer came within a few seconds (a page that navigated away, or
+// one busy for that long). The completion runs on the main thread.
+- (void)evaluateFunctionBody:(NSString*)body completion:(void (^)(NSString* _Nullable result))completion
+    NS_SWIFT_NAME(evaluate(functionBody:completion:));
 
 @end
 

@@ -11,6 +11,7 @@ final class Browser: NSObject, LBEngineDelegate {
     var canGoBack = false
     var canGoForward = false
     var isTextInputActive = false
+    var zoomLevel = 1.0
 
     // What the page waits for the user to answer.
     var dialog: PageDialog?
@@ -45,6 +46,7 @@ final class Browser: NSObject, LBEngineDelegate {
 
     func engineDidChangeURL(_ url: String) {
         self.url = url
+        pageView?.pageDidNavigate()
     }
 
     func engineDidChangeTitle(_ title: String) {
@@ -55,6 +57,11 @@ final class Browser: NSObject, LBEngineDelegate {
         self.isLoading = isLoading
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
+    }
+
+    func engineDidChangeZoomLevel(_ zoomLevel: Double) {
+        self.zoomLevel = zoomLevel
+        pageView?.pageDidChangeZoom(to: zoomLevel)
     }
 
     func engineDidChangeTextInputActive(_ isActive: Bool) {
@@ -81,6 +88,79 @@ final class Browser: NSObject, LBEngineDelegate {
 
     @ObservationIgnored private var selectWasAnswered = false
 
+    // MARK: Actions
+
+    // What the window's controls do, named so that a scripted session takes the same path as a tap on them.
+
+    func goBack() {
+        engine.goBack()
+    }
+
+    func goForward() {
+        engine.goForward()
+    }
+
+    func reloadOrStop() {
+        if isLoading {
+            engine.stopLoading()
+        } else {
+            engine.reload()
+        }
+    }
+
+    /// Opens what was typed in the address bar: a URL, a host, or words to search for.
+    func open(_ input: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            engine.loadInput(trimmed)
+        }
+    }
+
+    func zoomIn() {
+        engine.zoomIn()
+    }
+
+    func zoomOut() {
+        engine.zoomOut()
+    }
+
+    func resetZoom() {
+        engine.resetZoom()
+    }
+
+    // MARK: Controls
+
+    /// The window's buttons, as data: the ornament draws one button from each, and a scripted session presses them
+    /// by label. visionOS hosts an ornament outside the window's own views, where neither a script nor the
+    /// accessibility tree of an app with no assistive technology running can reach its buttons, so this is the one
+    /// place both read from.
+    var navigationControls: [BrowserControl] {
+        [
+            BrowserControl(label: "Back", systemImage: "chevron.backward", isEnabled: canGoBack, perform: goBack),
+            BrowserControl(label: "Forward", systemImage: "chevron.forward", isEnabled: canGoForward, perform: goForward),
+            isLoading
+                ? BrowserControl(label: "Stop", systemImage: "xmark", isEnabled: true, perform: reloadOrStop)
+                : BrowserControl(label: "Reload", systemImage: "arrow.clockwise", isEnabled: true, perform: reloadOrStop),
+        ]
+    }
+
+    var zoomOutControl: BrowserControl {
+        BrowserControl(label: "Zoom Out", systemImage: "minus.magnifyingglass", isEnabled: zoomLevel > 0.3, perform: zoomOut)
+    }
+
+    /// Shown as the zoom level itself, which resets it when tapped, as Safari's does.
+    var actualSizeControl: BrowserControl {
+        BrowserControl(label: "Actual Size", systemImage: "1.magnifyingglass", isEnabled: true, perform: resetZoom)
+    }
+
+    var zoomInControl: BrowserControl {
+        BrowserControl(label: "Zoom In", systemImage: "plus.magnifyingglass", isEnabled: zoomLevel < 5, perform: zoomIn)
+    }
+
+    var controls: [BrowserControl] {
+        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl]
+    }
+
     func choose(_ identifier: Int) {
         selectWasAnswered = true
         selectOptions = nil
@@ -95,6 +175,16 @@ final class Browser: NSObject, LBEngineDelegate {
             engine.dismissSelect()
         }
     }
+}
+
+/// One of the window's buttons.
+struct BrowserControl: Identifiable {
+    var label: String
+    var systemImage: String
+    var isEnabled: Bool
+    var perform: () -> Void
+
+    var id: String { label }
 }
 
 enum PageDialog: Equatable {

@@ -17,6 +17,20 @@
 //   log <text>             a line in the log
 //   answer <ok|cancel>     the dialog the page opened
 //   choose <n>             the n-th choice of the open <select>
+//   tap <x> <y>            a tap as the recognizer sends it: a click, and the keyboard again in a focused field
+//   wait-load              until the page stops loading (10 s at most)
+//   js <body>              a function body run in the page; logs what it returns
+//   check <name> <expr>    logs "[check] PASS name" if the expression is true in the page, FAIL otherwise
+//   targets                asks the page for its targets now, and logs them
+//   check-targets <expr>   compares the target views with the boxes the page's expression lists, as
+//                          {"ratio": devicePixelRatio, "boxes": [[left, top, width, height], ...]} in CSS pixels
+//   tap-target <n>         a tap at the centre of the n-th target view on screen
+//   pinch <scale> [x y]    a two-handed pinch by scale about a point (default the view's centre)
+//   zoom <in|out|reset>    the ornament's zoom buttons' actions
+//   controls               logs the ornament's controls, by label
+//   press <label>          what the ornament's button with that label does, unless it is disabled
+//   address <text>         what the address field does on return; "#name" is this page's address with that fragment
+//   resign-keyboard        takes the keyboard from the page view, as the address field does when tapped
 
 import Foundation
 import ImageIO
@@ -107,9 +121,131 @@ enum UIScript {
                 return log("[script] no such choice")
             }
             browser.choose(options[index].identifier)
+        case "tap":
+            guard numbers.count == 2 else { return log("[script] tap needs x y") }
+            browser.pageView?.tap(at: CGPoint(x: numbers[0], y: numbers[1]))
+        case "wait-load":
+            for _ in 0..<100 where browser.isLoading {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        case "js":
+            let result = await evaluate(rest, browser: browser)
+            log("[script] js => \(result ?? "nil (threw or no answer)")")
+        case "check":
+            var parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return log("[script] check needs a name and an expression") }
+            let checkName = parts.removeFirst()
+            let result = await evaluate("return String(\(parts[0]));", browser: browser)
+            check(checkName, result == "true", detail: result ?? "nil")
+        case "targets":
+            await logTargets(browser: browser)
+        case "check-targets":
+            await checkTargets(expression: rest, browser: browser)
+        case "tap-target":
+            let frames = browser.pageView?.shownTargetFrames ?? []
+            guard let index = numbers.first.map(Int.init), frames.indices.contains(index) else {
+                return log("[script] no target \(rest); \(frames.count) shown")
+            }
+            let frame = frames[index]
+            log("[script] tapping target \(index) at \(describe(frame))")
+            browser.pageView?.tap(at: CGPoint(x: frame.midX, y: frame.midY))
+        case "pinch":
+            guard let view = browser.pageView, let scale = numbers.first else { return log("[script] pinch needs a scale") }
+            let focus = numbers.count >= 3 ? CGPoint(x: numbers[1], y: numbers[2]) : CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            view.beginPinch(at: focus)
+            for step in 1...10 {
+                view.changePinch(scale: 1 + (scale - 1) * Double(step) / 10)
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            view.endPinch(scale: scale)
+        case "zoom":
+            switch rest {
+            case "in": browser.zoomIn()
+            case "out": browser.zoomOut()
+            case "reset": browser.resetZoom()
+            default: log("[script] zoom in, out or reset")
+            }
+        case "controls":
+            log("[script] controls: \(browser.controls.map { "\($0.label)\($0.isEnabled ? "" : " (disabled)")" }.joined(separator: ", "))")
+        case "press":
+            guard let control = browser.controls.first(where: { $0.label == rest }) else {
+                return check("press \(rest)", false, detail: "no control with that label")
+            }
+            guard control.isEnabled else {
+                return check("press \(rest)", false, detail: "the control is disabled")
+            }
+            log("[script] pressed \(rest)")
+            control.perform()
+        case "address":
+            // The address field's own submit: the field itself is in the ornament, out of a script's reach.
+            // "#name" stands for the page's own address with that fragment, which a script cannot know beforehand.
+            let text = rest.hasPrefix("#") ? (browser.url.split(separator: "#", maxSplits: 1).first.map(String.init) ?? "") + rest : rest
+            log("[script] address: \(text)")
+            browser.open(text)
+        case "resign-keyboard":
+            // What the address field taking the keyboard does to the page view.
+            browser.pageView?.resignFirstResponder()
+            log("[script] page view is first responder: \(browser.pageView?.isFirstResponder ?? false)")
         default:
             log("[script] unknown command \(name)")
         }
+    }
+
+    private static func evaluate(_ body: String, browser: Browser) async -> String? {
+        await withCheckedContinuation { continuation in
+            browser.engine.evaluate(functionBody: body) { continuation.resume(returning: $0) }
+        }
+    }
+
+    private static func check(_ name: String, _ passed: Bool, detail: String) {
+        log("[check] \(passed ? "PASS" : "FAIL") \(name): \(detail)")
+    }
+
+    private static func describe(_ rect: CGRect) -> String {
+        String(format: "%.0f,%.0f %.0fx%.0f", rect.minX, rect.minY, rect.width, rect.height)
+    }
+
+    private static func freshTargets(browser: Browser) async -> PageTargetReport? {
+        guard let view = browser.pageView else { return nil }
+        return await withCheckedContinuation { continuation in
+            view.targets.refresh { continuation.resume(returning: $0) }
+        }
+    }
+
+    private static func logTargets(browser: Browser) async {
+        guard let report = await freshTargets(browser: browser) else { return log("[script] targets: no answer") }
+        let shown = browser.pageView?.shownTargetFrames ?? []
+        log("[script] targets: \(report.elementCount) elements, \(report.targets.count) boxes, \(shown.count) views shown, page took \(String(format: "%.1f", report.pageMilliseconds)) ms")
+        for (index, frame) in shown.prefix(40).enumerated() {
+            log("[script]   target \(index): \(describe(frame)) element \(report.targets[index].element)")
+        }
+    }
+
+    // The page lists the boxes it expects with its own code, which counts differently from the collector; every box
+    // must have a target view over its centre, and the two counts must agree.
+    private static func checkTargets(expression: String, browser: Browser) async {
+        struct Expected: Decodable {
+            var ratio: Double
+            var boxes: [[Double]]
+        }
+        guard let report = await freshTargets(browser: browser) else { return check("targets", false, detail: "no answer from the collector") }
+        guard let json = await evaluate("return JSON.stringify(\(expression));", browser: browser),
+              let expected = try? JSONDecoder().decode(Expected.self, from: Data(json.utf8)),
+              let view = browser.pageView else {
+            return check("targets", false, detail: "no answer from the page's own list")
+        }
+        let shown = view.shownTargetFrames
+        let pointsPerCSSPixel = expected.ratio / view.pixelsPerPoint
+        var missing: [String] = []
+        for box in expected.boxes where box.count == 4 {
+            let centre = CGPoint(x: (box[0] + box[2] / 2) * pointsPerCSSPixel, y: (box[1] + box[3] / 2) * pointsPerCSSPixel)
+            if !shown.contains(where: { $0.contains(centre) }) {
+                missing.append(String(format: "%.0f,%.0f", centre.x, centre.y))
+            }
+        }
+        log("[script] targets: collector \(report.elementCount) elements in \(shown.count) views; the page counts \(expected.boxes.count); zoom \(browser.zoomLevel), devicePixelRatio \(expected.ratio)")
+        check("targets", missing.isEmpty && report.elementCount == expected.boxes.count,
+              detail: "collector \(report.elementCount), page \(expected.boxes.count), centres without a view: \(missing.isEmpty ? "none" : missing.joined(separator: " "))")
     }
 
     private static func snapshot(browser: Browser, name: String) {

@@ -71,7 +71,9 @@ set_source_files_properties(ui/LadybirdEngine.mm PROPERTIES COMPILE_OPTIONS "-fo
 set(ui_swift_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/App.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/Browser.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/BrowserToolbar.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/BrowserWindow.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageTargets.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageView.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/UIScript.swift"
 )

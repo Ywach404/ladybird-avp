@@ -13,6 +13,11 @@
 # Usage: scripts/browser-xrsimulator.sh [name] [simulator-udid]
 #   START_URL=<url | bundle:path>  the first page (default: the start page).
 #   UI_SCRIPT="cmd; cmd; ..."      commands to run once the window is up.
+#   UI_SCRIPT_FILE=<path>          the same, one command per line, from a file
+#                                  (lines starting with # are left out);
+#                                  tests/ui-smoke/spatial.uiscript is one.
+#   SHOW_TARGETS=1                 outline the gaze targets, so that a
+#                                  screenshot shows where they are.
 #   WAIT_S=n                       how long to wait (default 30; with a
 #                                  script, until it logs done or this runs out).
 #   SKIP_BUILD=1                   use the app already built.
@@ -20,6 +25,9 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -n "${UI_SCRIPT_FILE:-}" ]; then
+    UI_SCRIPT=$(grep -v '^[[:space:]]*#' "$UI_SCRIPT_FILE" | grep -v '^[[:space:]]*$' | tr '\n' ';')
+fi
 NAME=${1:-session}
 STAGE=$ROOT/build/app-xrsimulator
 RENDERS=$ROOT/renders
@@ -45,6 +53,7 @@ SIMCTL_CHILD_LADYBIRD_AVP_RUN=$run \
 SIMCTL_CHILD_LADYBIRD_AVP_START_URL=${START_URL:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_UI_SCRIPT=${UI_SCRIPT:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
+SIMCTL_CHILD_LADYBIRD_AVP_SHOW_TARGETS=${SHOW_TARGETS:-} \
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" > /dev/null
 start=$(date +%s)
 log=$DATA/Documents/ui.log
@@ -67,9 +76,15 @@ for png in "$DATA/Documents/"*.png; do
     [ -f "$png" ] || continue
     cp "$png" "$RENDERS/ui-sim-$NAME-$(basename "$png")"
 done
-grep -E '^\[script\]|^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$STAGE/$NAME.log" | sed "s/^/$NAME: /"
+grep -E '^\[script\]|^\[check\]|^\[targets\]|^\[frames\]|^\[ui\]|VERIFICATION|ASSERTION|UNEXPECTED|panicked' "$STAGE/$NAME.log" | sed "s/^/$NAME: /"
 echo "$NAME: screenshot $RENDERS/ui-sim-$NAME.png, log $STAGE/$NAME.log"
+passed=$(grep -c '^\[check\] PASS' "$STAGE/$NAME.log" || true)
+failed=$(grep -c '^\[check\] FAIL' "$STAGE/$NAME.log" || true)
+if [ $(( passed + failed )) -gt 0 ]; then
+    echo "$NAME: checks: $passed passed, $failed failed"
+fi
 if ! pgrep -f "ladybird-avp.app/ladybird-avp" > /dev/null; then
     echo "$NAME: FAILED, the app is no longer running"
     exit 1
 fi
+[ "$failed" -eq 0 ] || exit 1

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>targets</title>
+<!--
+  The gaze targets check (scripts/browser-xrsimulator.sh with a script, see DEVLOG.md). The page marks every element
+  it expects a target view over with data-target, and lists the ones on screen with its own code (expectedTargets),
+  so that the browser's collector is compared with a count it did not make.
+
+  On screen at the start, at zoom 100%:
+    six links in a row          y 20..60
+    a link that wraps to two lines, y 90..150 (one element, two boxes)
+    a text field                x 20..420, y 170..210
+    a button, a select, a div with onclick, a span with role=button, y 230..270
+  Not targets, also on screen:
+    a link with display:none, a link with visibility:hidden, a link under an opaque div, a disabled button
+  Further down (top 2000), two links that come on screen after a scroll.
+-->
+<style>
+  body { margin: 0; font: 18px Helvetica, sans-serif; height: 4000px; background: #fdfbf5; }
+  .row { position: absolute; left: 20px; display: flex; gap: 20px; }
+  .row a { display: block; width: 120px; height: 40px; line-height: 40px; text-align: center; background: #dde8ff; border-radius: 8px; }
+  #wrap { position: absolute; left: 20px; top: 90px; width: 260px; line-height: 30px; margin: 0; }
+  #field { position: absolute; left: 20px; top: 170px; width: 400px; height: 40px; box-sizing: border-box; }
+  .controls { top: 230px; }
+  .controls > * { height: 40px; min-width: 120px; box-sizing: border-box; }
+  #cover { position: absolute; left: 600px; top: 170px; width: 200px; height: 40px; background: #c33; color: white; }
+  #covered { position: absolute; left: 610px; top: 175px; }
+  #far { top: 2000px; }
+  #status { position: absolute; left: 20px; top: 300px; font-size: 20px; }
+</style>
+</head>
+<body>
+<div class="row" style="top:20px">
+  <a data-target href="#link-1">one</a>
+  <a data-target href="#link-2">two</a>
+  <a data-target href="#link-3">three</a>
+  <a data-target href="#link-4">four</a>
+  <a data-target href="#link-5">five</a>
+  <a data-target href="#link-6">six</a>
+  <a href="#hidden" style="display:none">hidden</a>
+  <a href="#invisible" style="visibility:hidden">invisible</a>
+</div>
+<p id="wrap">Some text before <a data-target href="#wrapped">a link long enough to wrap</a> onto a second line.</p>
+<input data-target id="field" placeholder="type here">
+<a id="covered" href="#covered">covered link</a>
+<div id="cover">a banner over it</div>
+<div class="row controls">
+  <button data-target onclick="note('button')">button</button>
+  <select data-target><option>one</option><option>two</option></select>
+  <div data-target onclick="note('div')" style="background:#eee">div onclick</div>
+  <span data-target role="button" style="background:#eee">role=button</span>
+  <button disabled>disabled</button>
+</div>
+<div class="row" id="far">
+  <a data-target href="#far-1">far one</a>
+  <a data-target href="#far-2">far two</a>
+</div>
+<div id="status">status: loaded</div>
+<script>
+  function note(text) {
+    document.getElementById('status').textContent = 'status: ' + text;
+    document.title = 'targets: ' + text;
+  }
+  window.addEventListener('hashchange', () => note('hash ' + location.hash));
+  document.getElementById('field').addEventListener('keydown', e => { if (e.key === 'Enter') note('enter in ' + e.target.value); });
+  // The boxes the page expects target views over: the first box of each marked element on screen, in CSS pixels.
+  function expectedTargets() {
+    const boxes = [];
+    for (const element of document.querySelectorAll('[data-target]')) {
+      const box = element.getClientRects()[0];
+      if (!box || box.bottom <= 0 || box.top >= innerHeight || box.right <= 0 || box.left >= innerWidth) continue;
+      boxes.push([box.left, box.top, box.width, box.height]);
+    }
+    return { ratio: devicePixelRatio, boxes };
+  }
+</script>
+</body>
+</html>

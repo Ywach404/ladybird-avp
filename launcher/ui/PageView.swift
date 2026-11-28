@@ -17,7 +17,12 @@ struct PageView: UIViewRepresentable {
 
 // UIKit rather than SwiftUI gestures: a recognizer reports where a pinch landed in the view's own points, and a pan its
 // velocity, which the scroll's momentum needs. On visionOS both fire for an indirect pinch where the user looks.
-final class PageUIView: UIView, UIKeyInput {
+//
+// The page's links and controls each get a transparent subview with a hover effect (PageTargets.swift), which is how
+// they light up under the user's gaze. They are subviews of this view, not a SwiftUI layer over it, because a
+// recognizer also sees the touches that land on its view's subviews: a tap on a link is the same tap as anywhere on
+// the page, and a drag that starts on one still scrolls.
+final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private let engine: LBEngine
     private var hasStarted = false
     private var pendingResize: DispatchWorkItem?
@@ -25,16 +30,42 @@ final class PageUIView: UIView, UIKeyInput {
     private var momentum: Momentum?
     private(set) var shownFrame: CGImage?
 
+    // The frame sits in a layer of its own, under the target views, so that a pinch can scale it alone.
+    private let frameLayer = CALayer()
+
+    private var targetViews: [UIView] = []
+    private(set) lazy var targets = PageTargetTracker(engine: engine, pixelsPerPoint: { [unowned self] in self.pixelsPerPoint }) { [unowned self] targets in
+        self.showTargets(targets)
+    }
+    // A launch may outline the targets, so that a screenshot shows where the hover effects are.
+    private let outlinesTargets = ProcessInfo.processInfo.environment["LADYBIRD_AVP_SHOW_TARGETS"] == "1"
+
+    // The page's zoom as the engine last reported it, and the pinch under way, if any.
+    private(set) var zoomLevel = 1.0
+    private var pinch: Pinch?
+    private var isAwaitingZoomedFrame = false
+    private var isZoomReported = false
+    private var pendingFocusScroll: (delta: CGPoint, at: CGPoint)?
+
     init(engine: LBEngine) {
         self.engine = engine
         super.init(frame: .zero)
         backgroundColor = .white
         clipsToBounds = true
         // A frame keeps its own size until the page catches up with a resize, so it is pinned to the top left rather
-        // than stretched.
-        layer.contentsGravity = .topLeft
+        // than stretched. The anchor is the top left too, so that a pinch's scale is simple to place.
+        frameLayer.contentsGravity = .topLeft
+        frameLayer.anchorPoint = .zero
+        layer.addSublayer(frameLayer)
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(didTap(_:))))
-        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(didPan(_:))))
+        // One hand scrolls; two hands zoom. A pan that took both would scroll while the page zooms.
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(didPan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        addGestureRecognizer(pan)
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(didPinch(_:)))
+        pinch.delegate = self
+        addGestureRecognizer(pinch)
     }
 
     @available(*, unavailable)
@@ -44,7 +75,7 @@ final class PageUIView: UIView, UIKeyInput {
 
     // Pixels per point. visionOS reports the window's scale through the trait collection; a launch may set another to
     // measure what painting fewer pixels saves.
-    private var scale: Double {
+    var pixelsPerPoint: Double {
         if let override = ProcessInfo.processInfo.environment["LADYBIRD_AVP_SCALE"], let value = Double(override), value > 0 {
             return value
         }
@@ -54,11 +85,16 @@ final class PageUIView: UIView, UIKeyInput {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        frameLayer.bounds = CGRect(origin: .zero, size: bounds.size)
+        frameLayer.position = .zero
+        CATransaction.commit()
         let size = bounds.size
         guard size.width >= 1, size.height >= 1 else { return }
         if !hasStarted {
             hasStarted = true
-            engine.start(url: Browser.startURL, width: size.width, height: size.height, scale: scale)
+            engine.start(url: Browser.startURL, width: size.width, height: size.height, scale: pixelsPerPoint)
             return
         }
         // A window being resized lays out on every step; the page is told once the size settles for a moment.
@@ -66,7 +102,7 @@ final class PageUIView: UIView, UIKeyInput {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let size = self.bounds.size
-            self.engine.resize(width: size.width, height: size.height, scale: self.scale)
+            self.engine.resize(width: size.width, height: size.height, scale: self.pixelsPerPoint)
         }
         pendingResize = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
@@ -76,9 +112,53 @@ final class PageUIView: UIView, UIKeyInput {
         shownFrame = frame
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.contentsScale = scale
-        layer.contents = frame
+        frameLayer.contentsScale = scale
+        frameLayer.contents = frame
+        // A pinch's scaled frame stays until the page has laid out at the new zoom.
+        if isAwaitingZoomedFrame && isZoomReported && pinch == nil {
+            isAwaitingZoomedFrame = false
+            frameLayer.transform = CATransform3DIdentity
+            sendPendingFocusScroll()
+        }
         CATransaction.commit()
+        targets.pageDidChange()
+    }
+
+    // MARK: Targets
+
+    func pageDidNavigate() {
+        targets.discardTargets()
+    }
+
+    private func showTargets(_ targets: [PageTarget]) {
+        while targetViews.count < targets.count {
+            let view = UIView()
+            view.backgroundColor = .clear
+            if outlinesTargets {
+                view.layer.borderColor = UIColor.systemPink.cgColor
+                view.layer.borderWidth = 2
+            }
+            addSubview(view)
+            targetViews.append(view)
+        }
+        for (index, view) in targetViews.enumerated() {
+            guard index < targets.count else {
+                view.isHidden = true
+                continue
+            }
+            let target = targets[index]
+            view.frame = target.frame
+            if view.layer.cornerRadius != target.cornerRadius || view.hoverStyle == nil {
+                view.layer.cornerRadius = target.cornerRadius
+                view.hoverStyle = UIHoverStyle(shape: .rect(cornerRadius: target.cornerRadius))
+            }
+            view.isHidden = false
+        }
+    }
+
+    /// The target views on screen now, in the order the page listed them.
+    var shownTargetFrames: [CGRect] {
+        targetViews.filter { !$0.isHidden }.map(\.frame)
     }
 
     // MARK: Pointer
@@ -87,8 +167,13 @@ final class PageUIView: UIView, UIKeyInput {
     var isTextInputActive = false
 
     @objc private func didTap(_ recognizer: UITapGestureRecognizer) {
+        tap(at: recognizer.location(in: self))
+    }
+
+    /// A tap where the user looked and pinched: a click there, and the keyboard again if it lands in the focused field.
+    func tap(at point: CGPoint) {
         stopMomentum()
-        click(at: recognizer.location(in: self))
+        click(at: point)
         // A tap on the field that already has focus changes nothing the engine reports, so the keyboard, dismissed
         // by the user or taken by the address bar meanwhile, is asked for again here.
         if isTextInputActive && !isFirstResponder {
@@ -106,18 +191,23 @@ final class PageUIView: UIView, UIKeyInput {
         case .began:
             stopMomentum()
             lastPanTranslation = .zero
+            targets.isSuspended = true
+            targets.discardTargets()
         case .changed:
             let translation = recognizer.translation(in: self)
             let delta = CGPoint(x: translation.x - lastPanTranslation.x, y: translation.y - lastPanTranslation.y)
             lastPanTranslation = translation
+            // The hand that started a scroll may be one of the two that then pinch; the page holds still meanwhile.
+            guard pinch == nil else { return }
             // The page moves with the hand, as a touch scroll does: a hand moving up scrolls the page down.
             scroll(by: CGPoint(x: -delta.x, y: -delta.y), at: location, phase: .changed)
         case .ended, .cancelled:
             // As the Qt view sends a touchpad's: when a flick hands the scroll over to momentum, the end of the
             // gesture waits until the momentum runs out.
             let velocity = recognizer.velocity(in: self)
-            if recognizer.state != .ended || !startMomentum(velocity: CGPoint(x: -velocity.x, y: -velocity.y), at: location) {
+            if recognizer.state != .ended || pinch != nil || !startMomentum(velocity: CGPoint(x: -velocity.x, y: -velocity.y), at: location) {
                 scroll(by: .zero, at: location, phase: .ended)
+                targets.isSuspended = pinch != nil
             }
         default:
             break
@@ -176,6 +266,115 @@ final class PageUIView: UIView, UIKeyInput {
         momentum.link?.invalidate()
         self.momentum = nil
         scroll(by: .zero, at: momentum.location, phase: .ended)
+        targets.isSuspended = pinch != nil
+    }
+
+    // MARK: Zoom
+
+    // A two-handed pinch zooms the page with Ladybird's own page zoom, which lays the page out again, so text is drawn
+    // sharp at the new size rather than a bitmap stretched. Laying out on every step of a pinch would be too slow on
+    // the CPU, so while the hands move the frame shown is scaled about the point between them, and when they let go
+    // the zoom snaps to Ladybird's own steps of 10% and the page lays out once.
+    private struct Pinch {
+        var startLevel: Double
+        var focus: CGPoint
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    @objc private func didPinch(_ recognizer: UIPinchGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            beginPinch(at: recognizer.location(in: self))
+        case .changed:
+            changePinch(scale: recognizer.scale)
+        case .ended:
+            endPinch(scale: recognizer.scale)
+        case .cancelled, .failed:
+            endPinch(scale: 1)
+        default:
+            break
+        }
+    }
+
+    func beginPinch(at focus: CGPoint) {
+        stopMomentum()
+        targets.isSuspended = true
+        targets.discardTargets()
+        pinch = Pinch(startLevel: zoomLevel, focus: focus)
+    }
+
+    func changePinch(scale: Double) {
+        guard let pinch else { return }
+        let level = Self.clampedZoom(pinch.startLevel * scale)
+        setFrameScale(level / pinch.startLevel, about: pinch.focus)
+    }
+
+    func endPinch(scale: Double) {
+        guard let pinch else { return }
+        self.pinch = nil
+        let level = Self.snappedZoom(pinch.startLevel * scale)
+        UIScript.log("[ui] pinch: zoom \(pinch.startLevel) to \(level)")
+        guard level != pinch.startLevel else {
+            setFrameScale(1, about: pinch.focus)
+            targets.isSuspended = false
+            return
+        }
+        setFrameScale(level / pinch.startLevel, about: pinch.focus)
+        isAwaitingZoomedFrame = true
+        isZoomReported = false
+        engine.setZoom(level)
+        // Ladybird keeps the scroll position in CSS pixels when it zooms, which keeps the top left of the page still;
+        // the point between the hands is kept still instead, as a pinch promises. Wheel deltas reach the page divided
+        // by the zoom, so this is the focus's move in points at the new level. It is sent once the page has drawn at
+        // the new zoom: a wheel event sent with the zoom met the old scroll offset in device pixels and landed at
+        // half the place at 200% (DEVLOG, L3).
+        let ratio = level / pinch.startLevel - 1
+        pendingFocusScroll = (CGPoint(x: pinch.focus.x * ratio, y: pinch.focus.y * ratio), pinch.focus)
+        targets.isSuspended = false
+        // If the page never sends a frame at the new zoom, the scaled one is not left up.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.isAwaitingZoomedFrame, self.pinch == nil else { return }
+            self.isAwaitingZoomedFrame = false
+            self.setFrameScale(1, about: .zero)
+            self.sendPendingFocusScroll()
+        }
+    }
+
+    private func sendPendingFocusScroll() {
+        guard let (delta, point) = pendingFocusScroll else { return }
+        pendingFocusScroll = nil
+        scroll(by: delta, at: point, phase: .changed)
+        scroll(by: .zero, at: point, phase: .ended)
+    }
+
+    func pageDidChangeZoom(to level: Double) {
+        zoomLevel = level
+        isZoomReported = true
+        targets.discardTargets()
+        targets.pageDidChange()
+    }
+
+    private func setFrameScale(_ scale: Double, about focus: CGPoint) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var transform = CATransform3DMakeTranslation(-focus.x, -focus.y, 0)
+        transform = CATransform3DConcat(transform, CATransform3DMakeScale(scale, scale, 1))
+        transform = CATransform3DConcat(transform, CATransform3DMakeTranslation(focus.x, focus.y, 0))
+        frameLayer.transform = transform
+        CATransaction.commit()
+    }
+
+    // Ladybird's limits, 30% to 500%.
+    static func clampedZoom(_ level: Double) -> Double {
+        min(max(level, 0.3), 5)
+    }
+
+    // The nearest of Ladybird's own steps of 10%, which its zoom in and zoom out also land on.
+    static func snappedZoom(_ level: Double) -> Double {
+        clampedZoom((level * 10).rounded() / 10)
     }
 
     // MARK: Keyboard
