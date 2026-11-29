@@ -24,6 +24,8 @@ final class Browser: NSObject, LBEngineDelegate {
     var isAddressFieldFocused = false {
         didSet { pageView?.isKeyboardTakenElsewhere = isAddressFieldFocused }
     }
+    /// Whether the zoom level's tick mark picker is open (a hold on the zoom level in the toolbar).
+    var isZoomPickerShown = false
 
     // What the page waits for the user to answer.
     var dialog: PageDialog? {
@@ -270,6 +272,11 @@ final class Browser: NSObject, LBEngineDelegate {
 
     func resetZoom() {
         engine.resetZoom()
+    }
+
+    /// Zooms the page to a level of its own (the zoom picker's), kept for the host as - and + keep theirs.
+    func setZoom(_ level: Double) {
+        engine.setZoom(PageUIView.clampedZoom(level))
     }
 
     // MARK: Controls

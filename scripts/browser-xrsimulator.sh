@@ -18,6 +18,9 @@
 #                                  tests/ui-smoke/spatial.uiscript is one.
 #   SHOW_TARGETS=1                 outline the gaze targets, so that a
 #                                  screenshot shows where they are.
+#   SHOW_HOVER=1                   outline the ornament's hover shapes, which
+#                                  the simulator's command line cannot show,
+#                                  so that a screenshot shows any that are cut.
 #   WAIT_S=n                       how long to wait (default 30; with a
 #                                  script, until it logs done or this runs out).
 #   SKIP_BUILD=1                   use the app already built.
@@ -61,6 +64,7 @@ SIMCTL_CHILD_LADYBIRD_AVP_START_URL=${START_URL:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_UI_SCRIPT=${UI_SCRIPT:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SHOW_TARGETS=${SHOW_TARGETS:-} \
+SIMCTL_CHILD_LADYBIRD_AVP_SHOW_HOVER=${SHOW_HOVER:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_WINDOW_HEIGHT=${WINDOW_HEIGHT:-} \
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" > /dev/null
 # A crash marker counts only at the start of a line, where AK's verification

@@ -19,6 +19,14 @@ struct BrowserWindow: View {
                     .accessibilityHidden(!isShown)
             }
         }
+        // A tab of another window let go of anywhere on this one comes in, in front (WindowDropDelegate). The tab bar's
+        // own drops sit inside this one and win over it, for placing a tab at a gap.
+        .overlay {
+            if window.isTabDropTargeted {
+                WindowDropHighlight()
+            }
+        }
+        .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window))
         // The controls float above the page in an ornament, as Safari's do: the tabs on top, then the toolbar of the
         // tab in front. Above rather than below: the address is where a look at a browser starts, and below the window
         // are the system's own window controls, which an ornament there would crowd.
@@ -31,6 +39,9 @@ struct BrowserWindow: View {
                 }
             }
             .padding(.bottom, 16)
+            // The ornament's glass, the toolbar and the gaps between them take a dropped tab as the page does.
+            .contentShape(.rect)
+            .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window))
         }
         .modifier(PageDialogs(browser: window.selected, promptText: $promptText))
         .task {
@@ -38,6 +49,69 @@ struct BrowserWindow: View {
                 UIScript.runIfRequested(browser: browser)
             }
         }
+    }
+}
+
+/// A tab of this app let go of anywhere on a window (its page, or its ornament outside a tab bar's own targets). A tab of
+/// another window comes in at the end of the tab bar, in front, with its view and WebContent, so nothing reloads; the
+/// window it left closes if that was its last tab. A tab let go of over its own window stays where it is and comes to
+/// the front, and its window shows no highlight for it.
+struct WindowDropDelegate: DropDelegate {
+    let window: TabWindowModel
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.ladybirdTab]) && Tabs.shared.draggedTab?.window != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        window.isTabDropTargeted = Tabs.shared.draggedTab?.window !== window
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        window.isTabDropTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        window.isTabDropTargeted = false
+        guard let browser = Tabs.shared.draggedTab, browser.window != nil else { return false }
+        Tabs.shared.draggedTab = nil
+        withAnimation {
+            Self.drop(browser, on: window)
+        }
+        return true
+    }
+
+    /// What the drop does, apart from the drag's own bookkeeping; a scripted session calls it too.
+    static func drop(_ browser: Browser, on window: TabWindowModel) {
+        UIScript.log("[ui] drop on window \(Tabs.shared.index(of: window)): tab \(browser.engine.identifier)")
+        if browser.window === window {
+            window.select(browser)
+        } else {
+            window.place(browser, at: window.tabs.count)
+        }
+    }
+}
+
+/// The highlight of a window a tab can be let go of on: a border inside the window's own edge, and a label, both
+/// drawn inside the window, so that nothing about its shape cuts them off.
+private struct WindowDropHighlight: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 36, style: .continuous)
+                .strokeBorder(.tint, lineWidth: 6)
+                .padding(12)
+            Label("Move Tab Here", systemImage: "rectangle.stack.badge.plus")
+                .font(.title2)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 16)
+                .background(.regularMaterial, in: .capsule)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 }
 

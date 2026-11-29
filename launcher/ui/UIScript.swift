@@ -27,6 +27,10 @@
 //   tap-target <n>         a tap at the centre of the n-th target view on screen
 //   pinch <scale> [x y]    a two-handed pinch by scale about a point (default the view's centre)
 //   zoom <in|out|reset>    the ornament's zoom buttons' actions
+//   zoom-picker <open|close>  the zoom level's tick mark picker, as a hold on the zoom level opens it
+//   zoom-pick <i> [<i> ...]  what the picker's slider does as it reaches each detent i in turn (0 is 30%), 300 ms
+//                          apart, as a scrub across them
+//   check-zoom <percent>   waits up to 3 s for the tab's zoom to be that, then checks it
 //   controls               logs the ornament's controls, by label
 //   press <label>          what the ornament's button with that label does, unless it is disabled
 //   address <text>         what the address field does on return; "#name" is this page's address with that fragment
@@ -53,6 +57,9 @@
 //   check-tab-index <n>    checks that the current tab is the n-th of its window's tab bar
 //   drop-in-window <w> <p> what letting go of the current tab over window w's tab bar does, at the gap before its p-th
 //                          tab; the tab stays the current one
+//   drop-on-window <w>     what letting go of the current tab anywhere on window w (its page or its ornament) does;
+//                          the tab stays the current one
+//   drop-highlight <w> <on|off>  lights window w as a tab held over it does, for a screenshot
 //   drag-out [late | into <w>]  what letting go of the current tab in space does: the drag's item is made (and
 //                          checked to carry the tab type, which the tab bars' drop targets take, and the activity), and
 //                          the scene the system opens for its activity is asked for; "late" forgets the drag first, so
@@ -185,6 +192,18 @@ enum UIScript {
             // A window left with no tab closes on the next turns of the run loop.
             try? await Task.sleep(for: .milliseconds(500))
             log("[script] dropped; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "drop-on-window":
+            guard let browser = current, let number, tabs.windows.indices.contains(number) else {
+                check("drop-on-window \(argument)", false, detail: "\(tabs.windows.count) windows open")
+                return true
+            }
+            WindowDropDelegate.drop(browser, on: tabs.windows[number])
+            // A window left with no tab closes on the next turns of the run loop.
+            try? await Task.sleep(for: .milliseconds(500))
+            log("[script] dropped on a window; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "drop-highlight":
+            guard let number, tabs.windows.indices.contains(number) else { return true }
+            tabs.windows[number].isTabDropTargeted = words.count > 2 && words[2] == "on"
         case "drag-out":
             guard let browser = current else { return true }
             let before = tabs.windows.count
@@ -386,6 +405,20 @@ enum UIScript {
             case "reset": browser.resetZoom()
             default: log("[script] zoom in, out or reset")
             }
+        case "zoom-picker":
+            browser.isZoomPickerShown = rest == "open"
+            try? await Task.sleep(for: .milliseconds(800))
+        case "zoom-pick":
+            for index in numbers.map({ Int($0) }) {
+                ZoomPicker.choose(index, for: browser)
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        case "check-zoom":
+            let expected = (numbers.first ?? -1) / 100
+            for _ in 0..<30 where abs(browser.zoomLevel - expected) > 0.001 {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            check("zoom-\(rest)", abs(browser.zoomLevel - expected) <= 0.001, detail: "zoom \(browser.zoomLevel)")
         case "controls":
             log("[script] controls: \(browser.controls.map { "\($0.label)\($0.isEnabled ? "" : " (disabled)")" }.joined(separator: ", "))")
         case "press":

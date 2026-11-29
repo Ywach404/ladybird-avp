@@ -73,11 +73,13 @@ set(ui_swift_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/Browser.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/BrowserToolbar.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/BrowserWindow.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/HoverOutline.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageTargets.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageView.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/TabBar.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/Tabs.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/UIScript.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/ZoomPicker.swift"
 )
 if (CMAKE_OSX_SYSROOT MATCHES "XRSimulator")
     set(ui_swift_target "arm64-apple-xros${CMAKE_OSX_DEPLOYMENT_TARGET}-simulator")

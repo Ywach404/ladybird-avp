@@ -34,6 +34,8 @@ final class TabWindowModel {
     let id: UUID
     private(set) var tabs: [Browser] = []
     private(set) var selected: Browser?
+    /// Whether a tab of another window is held over this one, which lights it (WindowDropDelegate).
+    var isTabDropTargeted = false
 
     /// The start page tab the window was opened with when nothing asked for a page, which a tab dragged out into
     /// space replaces if the drop's activity reaches the window after the tab was made (TabWindow).
@@ -133,6 +135,8 @@ final class TabWindowModel {
     /// it is before the drop. A tab of this window moves there; a tab of another window leaves that one (which closes
     /// if it was its last) and comes in at that gap, in front, with its view and WebContent, so nothing reloads.
     func place(_ browser: Browser, at position: Int) {
+        // A drop on the tab bar's own targets may end the drag without the window's target hearing that it left.
+        isTabDropTargeted = false
         if let from = tabs.firstIndex(where: { $0 === browser }) {
             move(browser, to: position > from ? position - 1 : position)
             return

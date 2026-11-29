@@ -6,8 +6,9 @@
 // when the tabs do not fit, and keeps the tab in front in view.
 //
 // One system drag does what Safari's tab bar does with a pinch and a pull: let go over a tab bar, the tab moves there
-// (in its own window, or into another one), at the gap shown by a marker; let go in space, it becomes a window of its
-// own (Tabs.dragItem). The tab itself is a Button, so that the pinch, the hold for its menu, the gaze highlight and
+// (in its own window, or into another one), at the gap shown by a marker; let go anywhere else on another window, it
+// goes in at the end of that window's bar (WindowDropDelegate); let go in space, it becomes a window of its own
+// (Tabs.dragItem). The tab itself is a Button, so that the pinch, the hold for its menu, the gaze highlight and
 // the drag all land on the whole capsule: before, only the close button was a control, and a hold anywhere else on
 // the tab presumably reached the scroll view instead, which would be why the menu opened only near the X and a drag
 // never lifted (to be confirmed on the headset).
@@ -31,7 +32,12 @@ struct TabBar: View {
                                 .id(browser.id)
                         }
                     }
-                    .padding(.horizontal, 4)
+                    // Room inside the scroll view, which cuts off whatever is drawn past its bounds, for every tab's gaze
+                    // highlight and the lift a drag gives it: without it the tabs sat flush with the bar's top and the
+                    // highlight was cut on the headset. Clipping stays on (no scrollClipDisabled), since a row too long
+                    // for the bar would otherwise draw past the glass and under the New Tab button.
+                    .padding(.vertical, Self.highlightRoom)
+                    .padding(.horizontal, Self.highlightRoom)
                 }
                 // A row that fits does not pan, so a pinch that moves a tab is the tab's drag and not the row's scroll.
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
@@ -48,9 +54,14 @@ struct TabBar: View {
                 ControlButton(control: browser.newTabControl)
             }
         }
-        .padding(8)
+        // Less padding around the row than around the toolbar's controls, as the row carries its own room inside.
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
         .glassBackgroundEffect(in: .capsule)
     }
+
+    /// The margin left around every tab inside the scroll view, for its highlight.
+    static let highlightRoom: CGFloat = 8
 }
 
 private struct TabButton: View {
@@ -90,10 +101,11 @@ private struct TabButton: View {
                 }
             }
             // Room for the close button, which sits over the capsule rather than in the label: a button inside a
-            // button's label gets none of its own taps.
-            .padding(.leading, 12)
-            .padding(.trailing, 40)
-            .padding(.vertical, 8)
+            // button's label gets none of its own taps. The capsule is as tall as the system's smallest comfortable
+            // target, and the close button fits inside it, so neither highlight reaches past the tab.
+            .padding(.leading, 14)
+            .padding(.trailing, Self.closeSize + Self.closeInset + 2)
+            .frame(height: Self.height)
             .background(isSelected ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.clear), in: .capsule)
             .contentShape(.capsule)
         }
@@ -101,6 +113,7 @@ private struct TabButton: View {
         .buttonBorderShape(.capsule)
         .contentShape(.hoverEffect, .capsule)
         .hoverEffect(.highlight)
+        .hoverOutline(.capsule)
         .contextMenu {
             Button("Move to New Window", systemImage: "macwindow.badge.plus") {
                 window.moveToNewWindow(browser)
@@ -127,12 +140,18 @@ private struct TabButton: View {
             Button {
                 window.close(browser)
             } label: {
+                // A circle of a fixed size inside the tab: the borderless button this was took the system's 44 point
+                // platter on a tab shorter than that, and its highlight was cut off at the top and bottom of the bar.
                 Image(systemName: "xmark")
                     .imageScale(.small)
+                    .frame(width: Self.closeSize, height: Self.closeSize)
+                    .contentShape(.circle)
             }
-            .buttonStyle(.borderless)
-            .buttonBorderShape(.circle)
-            .padding(.trailing, 4)
+            .buttonStyle(.plain)
+            .contentShape(.hoverEffect, .circle)
+            .hoverEffect(.highlight)
+            .hoverOutline(.circle)
+            .padding(.trailing, Self.closeInset)
             .accessibilityLabel("Close Tab")
         }
         .overlay(alignment: dropSide == .trailing ? .trailing : .leading) {
@@ -150,6 +169,12 @@ private struct TabButton: View {
             location.x < width / 2 ? index : index + 1
         }, side: $dropSide, width: width))
     }
+
+    static let height: CGFloat = 44
+    /// The close button keeps the system's 44 point target, as a circle on the capsule's end cap: as tall as the tab,
+    /// so its highlight stays inside the tab and the row's room.
+    static let closeSize: CGFloat = 44
+    static let closeInset: CGFloat = 0
 
     private var label: String {
         if !browser.title.isEmpty {

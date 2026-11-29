@@ -1,0 +1,38 @@
+# The zoom level's tick mark picker (L3): opening it leaves the zoom as it is, on a detent or between two; each detent
+# the slider reaches zooms the page live, at a level of Ladybird's own 10% grid, so - and + go on from it in steps of
+# 10%; out of range picks clamp to 30% and 500%. A hold on the zoom level and the slider's pinch need a hand; this
+# drives what they call (Browser.isZoomPickerShown, ZoomPicker.choose), and ends with the picker open for the
+# screenshot.
+#
+#   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/zoom-picker.uiscript WINDOW_HEIGHT=520 \
+#       WAIT_S=120 scripts/browser-xrsimulator.sh zoom-picker
+wait 2500
+wait-load
+check-zoom 100
+zoom-picker open
+check-zoom 100
+zoom-pick 6 7 8 9
+check-zoom 150
+check picked-150 Math.abs(devicePixelRatio - 3) < 0.01
+zoom in
+check-zoom 160
+zoom-picker close
+zoom-picker open
+check-zoom 160
+zoom-pick 0
+check-zoom 30
+zoom-pick -4
+check-zoom 30
+zoom-pick 15
+check-zoom 500
+zoom-pick 99
+check-zoom 500
+zoom out
+check-zoom 490
+zoom reset
+check-zoom 100
+zoom-pick 7
+check-zoom 120
+check picked-120 Math.abs(devicePixelRatio - 2.4) < 0.01
+zoom-picker close
+zoom-picker open

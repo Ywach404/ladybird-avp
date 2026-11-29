@@ -62,19 +62,34 @@ struct BrowserToolbar: View {
                 browser.open(browser.addressText)
             }
             .frame(minWidth: 360, idealWidth: 620, maxWidth: 720)
+            .hoverOutline(.rect(cornerRadius: 12))
             .accessibilityLabel("Address")
     }
 
     private var zoomButtons: some View {
         HStack(spacing: 4) {
             ControlButton(control: browser.zoomOutControl)
-            Button(action: browser.actualSizeControl.perform) {
+            // A tap resets the zoom, as Safari's does; a hold opens the tick mark picker (ZoomPicker). A Button still
+            // acts when the hold is let go of, so its action does nothing while the picker that hold opened is up.
+            Button {
+                guard !browser.isZoomPickerShown else { return }
+                browser.actualSizeControl.perform()
+            } label: {
                 Text(browser.zoomLevel, format: .percent.precision(.fractionLength(0)))
                     .monospacedDigit()
                     .frame(minWidth: 56)
             }
-            .accessibilityLabel(browser.actualSizeControl.label)
             .buttonBorderShape(.capsule)
+            .hoverOutline(.capsule)
+            .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in
+                UIScript.log("[ui] zoom picker opened")
+                browser.isZoomPickerShown = true
+            })
+            .popover(isPresented: $browser.isZoomPickerShown) {
+                ZoomPicker(browser: browser)
+            }
+            .accessibilityLabel(browser.actualSizeControl.label)
+            .accessibilityAction(named: "Zoom Levels") { browser.isZoomPickerShown = true }
             ControlButton(control: browser.zoomInControl)
         }
     }
@@ -89,6 +104,7 @@ struct ControlButton: View {
         }
         .labelStyle(.iconOnly)
         .buttonBorderShape(.circle)
+        .hoverOutline(.circle)
         .disabled(!control.isEnabled)
         .help(control.label)
     }

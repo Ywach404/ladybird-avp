@@ -1,0 +1,58 @@
+# A tab let go of anywhere on a window (L3): over its own window it stays where it is; over another window's page or
+# ornament it comes in at the end of that window's tab bar, in front, with its page (a marker set in it survives) and
+# no WebContent added or lost; the window it was the last tab of closes. The gesture needs a hand; this drives what
+# the window's drop target calls (WindowDropDelegate.drop), and ends with the drop highlight lit for the screenshot.
+#
+#   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/window-drop.uiscript WINDOW_HEIGHT=520 \
+#       WAIT_S=200 scripts/browser-xrsimulator.sh window-drop
+wait 2500
+wait-load
+check-windows 1
+js window.marker = 9; return 'marked'
+press New Tab
+check-tabs 2
+check-web-content 2
+press New Window
+check-windows 2
+check-web-content 3
+window 0
+select-tab 0
+check marked window.marker === 9
+drop-on-window 0
+check-windows 2
+check-tabs 3
+check-window-tabs 2
+check-tab-index 0
+check-selected
+check own-window-kept window.marker === 9
+drop-on-window 1
+check-windows 2
+check-tabs 3
+check-web-content 3
+check-window-tabs 2
+check-tab-index 1
+check-selected
+check dropped-anywhere-without-reload window.marker === 9 && document.title === 'tabs #first'
+window 0
+check-window-tabs 1
+window 1
+drop-on-window 0
+check-windows 2
+check-window-tabs 2
+check-tab-index 1
+check-selected
+check dropped-back-without-reload window.marker === 9
+window 1
+check-window-tabs 1
+drop-on-window 0
+check-windows 1
+check-tabs 3
+check-web-content 3
+check-window-tabs 3
+check-tab-index 2
+check-selected
+check last-tab-start-page location.pathname.endsWith('/start/start.html')
+select-tab 1
+check still-marked window.marker === 9
+drop-highlight 0 on
+wait 800
