@@ -3,10 +3,20 @@
 // In the ornament rather than in the window: the page keeps the whole window, as it does with the toolbar, and the
 // tabs sit just above the address, where the eyes go to change page, as Safari's tab bar sits in its toolbar on
 // visionOS. Each tab lights under the user's gaze, shows its icon and title, and has a close button; the row scrolls
-// when the tabs do not fit, and keeps the tab in front in view. Dragging a tab out of the row makes a window of it
-// where the system allows that, and the tab's menu has the same as Move to New Window.
+// when the tabs do not fit, and keeps the tab in front in view.
+//
+// One system drag does what Safari's tab bar does with a pinch and a pull: let go over a tab bar, the tab moves there
+// (in its own window, or into another one), at the gap shown by a marker; let go in space, it becomes a window of its
+// own (Tabs.dragItem). The tab itself is a Button, so that the pinch, the hold for its menu, the gaze highlight and
+// the drag all land on the whole capsule: before, only the close button was a control, and a hold anywhere else on
+// the tab presumably reached the scroll view instead, which would be why the menu opened only near the X and a drag
+// never lifted (to be confirmed on the headset).
+//
+// The forum sample for dragging out into a window drags from window content; a drag lifting out of an ornament has
+// not been tried. If the headset will not lift it, the tab's menu has Move to New Window, which does the same.
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TabBar: View {
     let window: TabWindowModel
@@ -16,13 +26,15 @@ struct TabBar: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(window.tabs, id: \.id) { browser in
-                            TabButton(browser: browser, isSelected: browser === window.selected, window: window)
+                        ForEach(Array(window.tabs.enumerated()), id: \.element.id) { index, browser in
+                            TabButton(browser: browser, index: index, isSelected: browser === window.selected, window: window)
                                 .id(browser.id)
                         }
                     }
                     .padding(.horizontal, 4)
                 }
+                // A row that fits does not pan, so a pinch that moves a tab is the tab's drag and not the row's scroll.
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .onChange(of: window.selected?.id, initial: true) { _, id in
                     if let id {
                         withAnimation { proxy.scrollTo(id) }
@@ -30,6 +42,8 @@ struct TabBar: View {
                 }
             }
             .frame(maxWidth: 1100)
+            // Let go past the last tab, or on the bar's own glass: the end of the row.
+            .onDrop(of: [.ladybirdTab], delegate: TabDropDelegate(window: window, position: { _ in window.tabs.count }, side: .constant(nil)))
             if let browser = window.selected {
                 ControlButton(control: browser.newTabControl)
             }
@@ -41,50 +55,52 @@ struct TabBar: View {
 
 private struct TabButton: View {
     let browser: Browser
+    let index: Int
     let isSelected: Bool
     let window: TabWindowModel
+    @State private var width: CGFloat = 0
+    /// Which side of this tab a dragged tab would go in at, while one is over it.
+    @State private var dropSide: HorizontalEdge?
 
     var body: some View {
-        HStack(spacing: 6) {
-            Group {
-                if let favicon = browser.favicon {
-                    Image(decorative: favicon, scale: 1)
-                        .resizable()
-                        .interpolation(.medium)
-                } else {
-                    Image(systemName: "globe")
-                        .resizable()
+        Button {
+            window.select(browser)
+        } label: {
+            HStack(spacing: 6) {
+                Group {
+                    if let favicon = browser.favicon {
+                        Image(decorative: favicon, scale: 1)
+                            .resizable()
+                            .interpolation(.medium)
+                    } else {
+                        Image(systemName: "globe")
+                            .resizable()
+                    }
+                }
+                .frame(width: 16, height: 16)
+                Text(label)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 60, maxWidth: 180, alignment: .leading)
+                if browser.isUnloaded {
+                    Image(systemName: "moon.zzz")
+                        .imageScale(.small)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Unloaded")
                 }
             }
-            .frame(width: 16, height: 16)
-            Text(label)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(minWidth: 60, maxWidth: 180, alignment: .leading)
-            if browser.isUnloaded {
-                Image(systemName: "moon.zzz")
-                    .imageScale(.small)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Unloaded")
-            }
-            Button {
-                window.close(browser)
-            } label: {
-                Image(systemName: "xmark")
-                    .imageScale(.small)
-            }
-            .buttonStyle(.borderless)
-            .buttonBorderShape(.circle)
-            .accessibilityLabel("Close Tab")
+            // Room for the close button, which sits over the capsule rather than in the label: a button inside a
+            // button's label gets none of its own taps.
+            .padding(.leading, 12)
+            .padding(.trailing, 40)
+            .padding(.vertical, 8)
+            .background(isSelected ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.clear), in: .capsule)
+            .contentShape(.capsule)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(isSelected ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.clear), in: .capsule)
-        .contentShape(.capsule)
+        .buttonStyle(.plain)
+        .buttonBorderShape(.capsule)
+        .contentShape(.hoverEffect, .capsule)
         .hoverEffect(.highlight)
-        .onTapGesture {
-            window.select(browser)
-        }
         .contextMenu {
             Button("Move to New Window", systemImage: "macwindow.badge.plus") {
                 window.moveToNewWindow(browser)
@@ -94,13 +110,45 @@ private struct TabButton: View {
                 window.close(browser)
             }
         }
-        .draggable(Tabs.shared.dragValue(for: browser)) {
-            Text(label)
-                .padding(8)
-                .glassBackgroundEffect()
+        .onDrag {
+            Tabs.shared.dragItem(for: browser)
+        } preview: {
+            Label(label, systemImage: "globe")
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: .capsule)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel(label)
+        .accessibilityValue(browser.isUnloaded ? "Unloaded" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAction(named: "Close Tab") { window.close(browser) }
+        .overlay(alignment: .trailing) {
+            Button {
+                window.close(browser)
+            } label: {
+                Image(systemName: "xmark")
+                    .imageScale(.small)
+            }
+            .buttonStyle(.borderless)
+            .buttonBorderShape(.circle)
+            .padding(.trailing, 4)
+            .accessibilityLabel("Close Tab")
+        }
+        .overlay(alignment: dropSide == .trailing ? .trailing : .leading) {
+            if dropSide != nil {
+                Capsule()
+                    .fill(.tint)
+                    .frame(width: 3)
+                    .padding(.vertical, 4)
+                    .offset(x: dropSide == .trailing ? 5 : -5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onDrop(of: [.ladybirdTab], delegate: TabDropDelegate(window: window, position: { location in
+            location.x < width / 2 ? index : index + 1
+        }, side: $dropSide, width: width))
     }
 
     private var label: String {
@@ -108,5 +156,41 @@ private struct TabButton: View {
             return browser.title
         }
         return URL(string: browser.url.isEmpty ? browser.initialURL : browser.url)?.host() ?? "New Tab"
+    }
+}
+
+/// A tab of this app let go of over a tab bar: it goes in at the gap the pinch is nearest. The tab is the one this
+/// process's drag started with (Tabs.draggedTab); a drag from anywhere else carries no tab and is turned down.
+private struct TabDropDelegate: DropDelegate {
+    let window: TabWindowModel
+    /// The gap before which the tab goes in, for where the drag is over the target.
+    let position: (CGPoint) -> Int
+    /// Which side of the target lights while the drag is over it (nil for a target that shows nothing).
+    @Binding var side: HorizontalEdge?
+    var width: CGFloat = 0
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.ladybirdTab]) && Tabs.shared.draggedTab?.window != nil
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        side = info.location.x < width / 2 ? .leading : .trailing
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        side = nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        side = nil
+        guard let browser = Tabs.shared.draggedTab, browser.window != nil else { return false }
+        Tabs.shared.draggedTab = nil
+        let position = position(info.location)
+        UIScript.log("[ui] drop: tab \(browser.engine.identifier) at \(position) of window \(Tabs.shared.index(of: window))")
+        withAnimation {
+            window.place(browser, at: position)
+        }
+        return true
     }
 }

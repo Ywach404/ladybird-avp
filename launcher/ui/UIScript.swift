@@ -49,6 +49,15 @@
 //   close-tab              closes the current tab; the tab its window shows then, or the first open one, is current
 //   close-window           closes the current tab's window, with every tab in it
 //   move-to-new-window     the tab menu's Move to New Window for the current tab, which stays the current one
+//   move-tab <n>           what dragging the current tab along its own tab bar does: it ends up n-th there
+//   check-tab-index <n>    checks that the current tab is the n-th of its window's tab bar
+//   drop-in-window <w> <p> what letting go of the current tab over window w's tab bar does, at the gap before its p-th
+//                          tab; the tab stays the current one
+//   drag-out [late | into <w>]  what letting go of the current tab in space does: the drag's item is made (and
+//                          checked to carry the tab type, which the tab bars' drop targets take, and the activity), and
+//                          the scene the system opens for its activity is asked for; "late" forgets the drag first, so
+//                          that only the activity reaching the new window can bring the tab in; "into <w>" hands the
+//                          activity to window w's existing scene instead. The tab stays the current one
 //   check-web-content <n>  waits up to 10 s for n WebContent threads to run, then checks it
 //   use                    what using the current tab's window does (a tap, or the window coming to the front)
 //   memory-guard <mb>      sets the memory guard's limit and runs it once now; logs the tab it unloaded, if any
@@ -56,6 +65,7 @@
 
 import Foundation
 import ImageIO
+import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -159,6 +169,55 @@ enum UIScript {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             log("[script] moved; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "move-tab":
+            guard let browser = current, let window = browser.window, let number else { return true }
+            window.move(browser, to: number)
+        case "check-tab-index":
+            let actual = current.flatMap { browser in browser.window?.tabs.firstIndex(where: { $0 === browser }) } ?? -1
+            check("tab-index-\(argument)", actual == (number ?? -2), detail: "tab \(actual) of its window")
+        case "drop-in-window":
+            let parts = words.dropFirst().compactMap { Int($0) }
+            guard let browser = current, parts.count == 2, tabs.windows.indices.contains(parts[0]) else {
+                check("drop-in-window \(argument)", false, detail: "\(tabs.windows.count) windows open")
+                return true
+            }
+            tabs.windows[parts[0]].place(browser, at: parts[1])
+            // A window left with no tab closes on the next turns of the run loop.
+            try? await Task.sleep(for: .milliseconds(500))
+            log("[script] dropped; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "drag-out":
+            guard let browser = current else { return true }
+            let before = tabs.windows.count
+            let provider = tabs.dragItem(for: browser)
+            check("drag-item-types", provider.hasItemConformingToTypeIdentifier(UTType.ladybirdTab.identifier)
+                    && provider.canLoadObject(ofClass: NSUserActivity.self),
+                  detail: provider.registeredTypeIdentifiers.joined(separator: " "))
+            var session: UISceneSession?
+            if argument == "into" {
+                guard let number = words.count > 2 ? Int(words[2]) : nil, tabs.windows.indices.contains(number),
+                      let scene = tabs.windows[number].selected?.pageView?.window?.windowScene else {
+                    check("drag-out \(words.dropFirst().joined(separator: " "))", false, detail: "no such window on screen")
+                    return true
+                }
+                session = scene.session
+                // A tab that goes to a window of its own from here is one this launch opened.
+                tabs.draggedTab = nil
+            }
+            if argument == "late" {
+                tabs.draggedTab = nil
+                // Otherwise a scripted launch takes the window for one restored from an earlier run (Tabs.makeWindow).
+                tabs.willOpenWindow()
+            }
+            var request = session.map { UISceneSessionActivationRequest(session: $0) }
+                ?? UISceneSessionActivationRequest(role: .windowApplication)
+            request.userActivity = Tabs.moveTabActivity(for: browser)
+            UIApplication.shared.activateSceneSession(for: request) { error in
+                log("[script] scene request failed: \(error.localizedDescription)")
+            }
+            for _ in 0..<100 where tabs.windows.count == before || browser.window?.tabs.count != 1 {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            log("[script] dragged out; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
         case "check-web-content":
             let expected = number ?? -1
             for _ in 0..<100 where LBEngine.webContentThreadCount != expected {

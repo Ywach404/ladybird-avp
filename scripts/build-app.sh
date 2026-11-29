@@ -125,6 +125,10 @@ cat > "$APP/Info.plist" <<EOF
 	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>$BUNDLE_ID.move-tab</string>
+	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>
