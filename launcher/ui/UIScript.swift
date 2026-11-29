@@ -60,11 +60,14 @@
 //   drop-on-window <w>     what letting go of the current tab anywhere on window w (its page or its ornament) does;
 //                          the tab stays the current one
 //   drop-highlight <w> <on|off>  lights window w as a tab held over it does, for a screenshot
-//   drag-out [late | into <w>]  what letting go of the current tab in space does: the drag's item is made (and
-//                          checked to carry the tab type, which the tab bars' drop targets take, and the activity), and
-//                          the scene the system opens for its activity is asked for; "late" forgets the drag first, so
-//                          that only the activity reaching the new window can bring the tab in; "into <w>" hands the
-//                          activity to window w's existing scene instead. The tab stays the current one
+//   drag-out [dropped | taken]  what a drag of the current tab ending does: the drag's item is made (and checked to carry
+//                          the tab type alone, which the tab bars and windows take), and the drag ends with nothing
+//                          taking it, as one let go of in space, so the tab goes to a window of its own; "dropped" ends
+//                          it as a drop does, which changes nothing; "taken" ends it with no drop after a drop took
+//                          the tab, which changes nothing either. The tab stays the current one
+//   check-drag-preview     checks that a dragged tab's preview stays as small as a tab with a very long title
+//   check-drag-sources     checks that no text field in the app's windows or ornaments lets its text be dragged (the
+//                          address field under the tabs did), and logs the views that can start a drag
 //   check-web-content <n>  waits up to 10 s for n WebContent threads to run, then checks it
 //   use                    what using the current tab's window does (a tap, or the window coming to the front)
 //   memory-guard <mb>      sets the memory guard's limit and runs it once now; logs the tab it unloaded, if any
@@ -72,6 +75,7 @@
 
 import Foundation
 import ImageIO
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
@@ -207,36 +211,36 @@ enum UIScript {
         case "drag-out":
             guard let browser = current else { return true }
             let before = tabs.windows.count
+            let tabsBefore = browser.window?.tabs.count ?? 0
             let provider = tabs.dragItem(for: browser)
-            check("drag-item-types", provider.hasItemConformingToTypeIdentifier(UTType.ladybirdTab.identifier)
-                    && provider.canLoadObject(ofClass: NSUserActivity.self),
+            // The tab type alone: an activity in the item made visionOS show the whole drag as a window and keep other
+            // windows from taking it, and a URL or text in it would let the page's address be dropped elsewhere.
+            check("drag-item-types", provider.registeredTypeIdentifiers == [UTType.ladybirdTab.identifier]
+                    && !provider.canLoadObject(ofClass: NSUserActivity.self) && !provider.canLoadObject(ofClass: NSURL.self)
+                    && !provider.canLoadObject(ofClass: NSString.self),
                   detail: provider.registeredTypeIdentifiers.joined(separator: " "))
-            var session: UISceneSession?
-            if argument == "into" {
-                guard let number = words.count > 2 ? Int(words[2]) : nil, tabs.windows.indices.contains(number),
-                      let scene = tabs.windows[number].selected?.pageView?.window?.windowScene else {
-                    check("drag-out \(words.dropFirst().joined(separator: " "))", false, detail: "no such window on screen")
-                    return true
+            let wasDropped = argument == "dropped"
+            if argument == "taken" {
+                // A drop took the tab already, and the session's end that follows says nothing of it.
+                tabs.draggedTab = nil
+            }
+            tabs.dragDidEnd(browser, wasDropped: wasDropped)
+            if !wasDropped && tabsBefore > 1 {
+                for _ in 0..<100 where tabs.windows.count == before {
+                    try? await Task.sleep(for: .milliseconds(100))
                 }
-                session = scene.session
-                // A tab that goes to a window of its own from here is one this launch opened.
-                tabs.draggedTab = nil
+            } else {
+                try? await Task.sleep(for: .milliseconds(500))
             }
-            if argument == "late" {
-                tabs.draggedTab = nil
-                // Otherwise a scripted launch takes the window for one restored from an earlier run (Tabs.makeWindow).
-                tabs.willOpenWindow()
-            }
-            var request = session.map { UISceneSessionActivationRequest(session: $0) }
-                ?? UISceneSessionActivationRequest(role: .windowApplication)
-            request.userActivity = Tabs.moveTabActivity(for: browser)
-            UIApplication.shared.activateSceneSession(for: request) { error in
-                log("[script] scene request failed: \(error.localizedDescription)")
-            }
-            for _ in 0..<100 where tabs.windows.count == before || browser.window?.tabs.count != 1 {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            log("[script] dragged out; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+            log("[script] drag ended; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "check-drag-preview":
+            // The preview of a tab whose title is far longer than a tab, as the drag would show it.
+            let renderer = ImageRenderer(content: TabDragPreview(label: String(repeating: "A very long page title ", count: 12)))
+            let size = renderer.uiImage.map { $0.size } ?? .zero
+            check("drag-preview-size", size.width > 0 && size.width <= TabDragPreview.labelWidth + 40 && size.height <= 60,
+                  detail: "\(Int(size.width))x\(Int(size.height)) points")
+        case "check-drag-sources":
+            checkDragSources()
         case "check-web-content":
             let expected = number ?? -1
             for _ in 0..<100 where LBEngine.webContentThreadCount != expected {
@@ -480,6 +484,41 @@ enum UIScript {
         await withCheckedContinuation { continuation in
             browser.engine.evaluate(functionBody: body) { continuation.resume(returning: $0) }
         }
+    }
+
+    /// Every view in the app's windows, ornaments included, that a hold and a pull could lift something out of: the
+    /// views with a drag interaction, and the text fields, whose text drags on its own unless it is turned off. A
+    /// text field that would let its text go is a failure: in the ornament that is the address field, and a hold
+    /// near the tabs then lifts the page's address instead of the tab.
+    private static func checkDragSources() {
+        var draggableTextFields: [String] = []
+        var textFieldCount = 0
+        var interactions: [String] = []
+        func walk(_ view: UIView) {
+            for case let drag as UIDragInteraction in view.interactions {
+                interactions.append("\(type(of: view))\(drag.isEnabled ? "" : " (off)")")
+            }
+            if let field = view as? UITextField {
+                textFieldCount += 1
+                if field.textDragInteraction?.isEnabled == true {
+                    draggableTextFields.append("'\(sanitized(field.text ?? "", limit: 60))'")
+                }
+            }
+            for subview in view.subviews {
+                walk(subview)
+            }
+        }
+        var windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        // The ornaments' windows are not among their scenes' (TextDragGuard).
+        for window in TextDragGuard.GuardView.windows.allObjects where !windows.contains(window) {
+            windows.append(window)
+        }
+        for window in windows {
+            walk(window)
+        }
+        log("[script] drag interactions on: \(interactions.isEmpty ? "none" : interactions.joined(separator: ", "))")
+        check("text-fields-do-not-drag", textFieldCount > 0 && draggableTextFields.isEmpty,
+              detail: "\(textFieldCount) text fields, text drag on in \(draggableTextFields.isEmpty ? "none" : draggableTextFields.joined(separator: ", "))")
     }
 
     private static func check(_ name: String, _ passed: Bool, detail: String) {

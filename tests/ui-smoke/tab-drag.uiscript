@@ -1,9 +1,9 @@
-# Dragging tabs (L3): a tab moved along its own tab bar, out into a window of its own, dropped into another window's
-# tab bar at a gap, and out again where the new window's activity arrives after the window was made; then the drop's
-# activity handed to a window that was there already, the tab's own and another, neither of which may lose a page,
-# and the tab goes to a window of its own as Move to New Window takes it. The gestures need
-# a hand; this drives what they call (TabBar's drop targets, Tabs.dragItem, the scene a dragged tab's activity opens),
-# and checks that the tab keeps its page (a marker set in it survives) and that no WebContent is added or lost.
+# Dragging tabs (L3): a tab moved along its own tab bar, dropped at gaps of it, let go of in space (it goes to a window
+# of its own), dropped into another window's tab bar at a gap, and a drag that a drop took, which changes nothing more.
+# The gestures need a hand; this drives what they call (TabBar's drop targets, Tabs.dragItem, Tabs.dragDidEnd), checks
+# that the drag's item carries the tab type alone and that its preview stays small, that nothing else in the app's
+# windows and ornaments can be dragged out as text (the address field under the tabs could), before and after the
+# field is edited, and that the tab keeps its page (a marker set in it survives) with no WebContent added or lost.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/tab-drag.uiscript WAIT_S=200 \
 #       scripts/browser-xrsimulator.sh tab-drag
@@ -16,6 +16,13 @@ press New Tab
 press New Tab
 check-tabs 3
 check-web-content 3
+check-drag-sources
+check-drag-preview
+focus-address
+check-drag-sources
+address #first
+wait-load
+check-drag-sources
 window 0
 select-tab 0
 move-tab 2
@@ -29,6 +36,14 @@ drop-in-window 0 2
 check-tab-index 1
 drop-in-window 0 0
 check-tab-index 0
+drag-out dropped
+check-windows 1
+check-window-tabs 3
+check-tab-index 0
+drag-out taken
+check-windows 1
+check-window-tabs 3
+check-tab-index 0
 drag-out
 check-windows 2
 check-tabs 3
@@ -36,9 +51,13 @@ check-web-content 3
 check-window-tabs 1
 check-selected
 check dragged-out-without-reload window.marker === 7 && document.title === 'tabs #first'
+check-drag-sources
 window 0
 check-window-tabs 2
 window 1
+drag-out
+check-windows 2
+check-window-tabs 1
 drop-in-window 0 1
 check-windows 1
 check-tabs 3
@@ -47,39 +66,3 @@ check-window-tabs 3
 check-tab-index 1
 check-selected
 check dropped-in-without-reload window.marker === 7
-drag-out late
-check-windows 2
-check-tabs 3
-check-web-content 3
-check-window-tabs 1
-check-selected
-check late-activity-without-reload window.marker === 7
-drop-in-window 0 0
-check-windows 1
-check-window-tabs 3
-check-tab-index 0
-drag-out into 0
-check-windows 2
-check-tabs 3
-check-web-content 3
-check-window-tabs 1
-check own-window-without-reload window.marker === 7
-window 0
-check-window-tabs 2
-window 1
-drop-in-window 0 0
-check-windows 1
-press New Window
-check-windows 2
-check-web-content 4
-drag-out into 1
-check-windows 3
-check-tabs 4
-check-web-content 4
-check-window-tabs 1
-check other-window-without-reload window.marker === 7
-window 1
-check-window-tabs 1
-check other-window-kept-its-page location.pathname.endsWith('/start/start.html')
-window 0
-check-window-tabs 2

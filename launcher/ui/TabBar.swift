@@ -7,14 +7,15 @@
 //
 // One system drag does what Safari's tab bar does with a pinch and a pull: let go over a tab bar, the tab moves there
 // (in its own window, or into another one), at the gap shown by a marker; let go anywhere else on another window, it
-// goes in at the end of that window's bar (WindowDropDelegate); let go in space, it becomes a window of its own
-// (Tabs.dragItem). The tab itself is a Button, so that the pinch, the hold for its menu, the gaze highlight and
+// goes in at the end of that window's bar (WindowDropDelegate); let go in space, the drag ends with no drop and the tab
+// moves to a window of its own (TabDragEnd). The drag carries the tab and nothing else (Tabs.dragItem), so its preview
+// is the small capsule below. The tab itself is a Button, so that the pinch, the hold for its menu, the gaze highlight and
 // the drag all land on the whole capsule: before, only the close button was a control, and a hold anywhere else on
 // the tab presumably reached the scroll view instead, which would be why the menu opened only near the X and a drag
 // never lifted (to be confirmed on the headset).
 //
-// The forum sample for dragging out into a window drags from window content; a drag lifting out of an ornament has
-// not been tried. If the headset will not lift it, the tab's menu has Move to New Window, which does the same.
+// The end of a drag is known only from visionOS 27 (onDragSessionUpdated); below it, a tab let go of in space stays where
+// it was, and the tab's menu has Move to New Window, which does the same.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -126,12 +127,9 @@ private struct TabButton: View {
         .onDrag {
             Tabs.shared.dragItem(for: browser)
         } preview: {
-            Label(label, systemImage: "globe")
-                .lineLimit(1)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.regularMaterial, in: .capsule)
+            TabDragPreview(label: label)
         }
+        .modifier(TabDragEnd(browser: browser))
         .accessibilityLabel(label)
         .accessibilityValue(browser.isUnloaded ? "Unloaded" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -181,6 +179,64 @@ private struct TabButton: View {
             return browser.title
         }
         return URL(string: browser.url.isEmpty ? browser.initialURL : browser.url)?.host() ?? "New Tab"
+    }
+}
+
+/// What a dragged tab looks like under the pinch: as small as a tab, whatever the page's title, so that the drag leaves
+/// the windows behind it in view.
+struct TabDragPreview: View {
+    let label: String
+
+    var body: some View {
+        Label(label, systemImage: "globe")
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: Self.labelWidth)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: .capsule)
+    }
+
+    /// The widest the label gets, about a tab's.
+    static let labelWidth: CGFloat = 220
+}
+
+/// What happens when the tab's drag ends, which only visionOS 27 tells: a drag of this tab that nothing took (let go of
+/// in space) moves the tab to a window of its own (Tabs.dragDidEnd). A drop on a tab bar or a window is a move; a drag
+/// let go of over nothing is not, as the system cancels it. Only a session seen under way with this tab as the one
+/// dragged counts: a hold that opens the tab's menu also prepares a drag (the headset logged several drag starts for one
+/// gesture), and its end must not move the tab. Each phase is logged once, so the headset's log tells what a hold, a
+/// reorder and a release in space each end with.
+private struct TabDragEnd: ViewModifier {
+    let browser: Browser
+    /// The session under way for this tab, and the last phase logged for it.
+    @State private var session: AnyHashable?
+    @State private var loggedPhase = ""
+
+    func body(content: Content) -> some View {
+        if #available(visionOS 27.0, *) {
+            content.onDragSessionUpdated { update in
+                let phase = "\(update.phase)"
+                if phase != loggedPhase {
+                    loggedPhase = phase
+                    UIScript.log("[ui] drag session of tab \(browser.engine.identifier): \(phase)")
+                }
+                switch update.phase {
+                case .active:
+                    if session == nil, Tabs.shared.draggedTab === browser {
+                        session = AnyHashable(update.id)
+                    }
+                case .ended(let operation):
+                    guard session == AnyHashable(update.id) else { return }
+                    session = nil
+                    Tabs.shared.dragDidEnd(browser, wasDropped: operation == .move)
+                default:
+                    break
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 

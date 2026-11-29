@@ -4,6 +4,7 @@
 // carry its own copy of it.
 
 import SwiftUI
+import UIKit
 
 struct BrowserToolbar: View {
     @Bindable var browser: Browser
@@ -63,6 +64,7 @@ struct BrowserToolbar: View {
             }
             .frame(minWidth: 360, idealWidth: 620, maxWidth: 720)
             .hoverOutline(.rect(cornerRadius: 12))
+            .background(TextDragGuard().allowsHitTesting(false))
             .accessibilityLabel("Address")
     }
 
@@ -107,5 +109,52 @@ struct ControlButton: View {
         .hoverOutline(.circle)
         .disabled(!control.isEnabled)
         .help(control.label)
+    }
+}
+
+/// Keeps the address field's text from being dragged out of it. UIKit lets a hold and a pull lift a text field's text
+/// on its own, and the address field sits just under the tabs, so a hold meant for a tab that landed on the field
+/// lifted the page's whole address instead. The field is the ornament's, which is not among its scene's windows, so
+/// this view, in the same ornament, finds it from its own window; the window is also kept for a scripted check of
+/// what in the app can be dragged (UIScript check-drag-sources).
+struct TextDragGuard: UIViewRepresentable {
+    func makeUIView(context: Context) -> GuardView {
+        GuardView()
+    }
+
+    func updateUIView(_ view: GuardView, context: Context) {
+        view.apply()
+    }
+
+    final class GuardView: UIView {
+        /// The windows the ornaments are in.
+        @MainActor static let windows = NSHashTable<UIWindow>.weakObjects()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+            // The field may be laid out after this view.
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            apply()
+        }
+
+        func apply() {
+            guard let window else { return }
+            Self.windows.add(window)
+            Self.turnOffTextDrag(in: window)
+        }
+
+        private static func turnOffTextDrag(in view: UIView) {
+            if let field = view as? UITextField, let drag = field.textDragInteraction, drag.isEnabled {
+                drag.isEnabled = false
+            }
+            for subview in view.subviews {
+                turnOffTextDrag(in: subview)
+            }
+        }
     }
 }
