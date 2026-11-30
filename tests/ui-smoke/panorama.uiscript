@@ -4,10 +4,10 @@
 # hidden; the memory guard spares live columns, and a tab it unloaded reloads as its column comes into view; the button
 # and a tap on a title both end panorama, with the window and every page back at their size; WebContent stays as it was.
 # A column in use is the tab in front; a link in a column, a tab chosen in the tab bar and a closed column keep the row.
-# Columns are narrow (600 points, pages laid out 600 CSS pixels wide) unless Wide Columns is on (1000), a choice the app
+# Columns are narrow (760 points, pages laid out 760 CSS pixels wide) unless Wide Columns is on (1200), a choice the app
 # keeps; the row bends round the viewer, every live column turned and placed on the circle for the row's scroll, a hit
-# test on it reaching its page; the flat row is still there; the scroll indicator shows while the row moves and goes
-# 1.5 s after it stops.
+# test on it reaching its page; Curve Panorama off lays the row flat, every column unturned, a choice the app keeps
+# too; the scroll indicator shows while the row moves and goes 1.5 s after it stops.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/panorama.uiscript WAIT_S=300 \
 #       scripts/browser-xrsimulator.sh panorama
@@ -27,26 +27,42 @@ wait 1500
 tab 0
 select-tab 0
 check-viewport-full
-# On: four narrow columns on a curve, every one on screen and live, each laid out at a column's width.
+# On: four narrow columns on a curve, those on screen live, each laid out at a column's width.
 panorama-width forget
+panorama-shape forget
 panorama on
 check-panorama on
 check-panorama-width narrow
+check-panorama-shape curved
+check-control Curve Panorama on
 check-window-wide
 check-columns
+# The page's own measure of its column: 760 CSS pixels wide, as tall a panel as Safari's (0.6 to 0.65 wide to high).
+check narrow-column-width innerWidth === 760
+check narrow-column-ratio innerWidth / innerHeight >= 0.6 && innerWidth / innerHeight <= 0.65
 check-curve
 check-web-content 4
-# The flat row, which the app draws into a picture (a turned column it cannot), and back to the curve.
-panorama-shape flat
+# The flat row with the ornament's Curve Panorama button, kept for the app: no column turned; the app draws it into a
+# picture (a turned column it cannot). Then the curve again, with the same button.
+press Curve Panorama
+wait 1000
+check-panorama-shape flat
+check-control Curve Panorama off
 check-columns
 check-curve
 snapshot-window panorama-four
-panorama-shape curved
+press Curve Panorama
+wait 1000
+check-panorama-shape curved
+check-control Curve Panorama on
+check-columns
+check-curve
 # Wide columns, kept for the app, and narrow again.
 press Wide Columns
 wait 1500
 check-panorama-width wide
 check-columns
+check wide-column-width innerWidth === 1200
 check-curve
 panorama-width narrow
 check-panorama-width narrow

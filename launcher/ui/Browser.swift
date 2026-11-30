@@ -341,9 +341,18 @@ final class Browser: NSObject, LBEngineDelegate {
         }
     }
 
+    /// A row curved round the viewer or a flat one, shown beside Wide Columns while the window is in panorama; lit for
+    /// curved, the default.
+    var panoramaCurveControl: BrowserControl {
+        let isCurved = window?.isPanoramaCurved ?? true
+        return BrowserControl(label: "Curve Panorama", systemImage: "pano", isEnabled: window != nil, isOn: isCurved) { [weak self] in
+            self?.window?.setPanoramaCurved(!isCurved)
+        }
+    }
+
     var controls: [BrowserControl] {
         navigationControls + [zoomOutControl, actualSizeControl, zoomInControl, panoramaControl]
-            + (window?.isPanorama == true ? [panoramaWidthControl] : []) + [newTabControl, newWindowControl]
+            + (window?.isPanorama == true ? [panoramaWidthControl, panoramaCurveControl] : []) + [newTabControl, newWindowControl]
     }
 
     func choose(_ identifier: Int) {

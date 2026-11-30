@@ -44,6 +44,13 @@
 //   check-target-count <n> asks the page for targets and checks that n views are shown
 //   check-target-count-at-least <n>  the same, at least n
 //   check-preview-settled  checks that no pinch preview scales the frame on screen
+//   check-control <label> <on|off>  checks that the ornament's toggle with that label is on or off
+//   check-dictation        checks the address field: a search bar with look to dictate on, labelled Address, with the
+//                          URL keyboard; logs the bar's accessible parts
+//   address-bar <text>     sets the address field's text as dictation or typing does, checks the tab took it, then
+//                          what the field's Go does
+//   keyboard-insert <text> what the system keyboard (keys or its dictation) does: insertText to the page's window's
+//                          first responder, checked to be the page view
 //
 // Windows and their tabs; the commands above act on the script's current tab, the first window's at the start:
 //   tab <n>                makes the n-th open tab of all windows (window by window, in tab bar order) the current one
@@ -111,7 +118,10 @@
 //                          Documents/<name>.png
 //   panorama-width <narrow|wide>  what the ornament's Wide Columns button sets; forget drops the width the app kept
 //   check-panorama-width <narrow|wide>  checks the window's column width and the one kept for the app
-//   panorama-shape <curved|flat>  bends the row round the viewer (the default) or lays it flat
+//   panorama-shape <curved|flat|forget>  what the ornament's Curve Panorama button sets: the row bent round the
+//                          viewer (the default) or laid flat, kept for the app; forget drops the shape kept
+//   check-panorama-shape <curved|flat>  checks the window's shape and the one kept for the app, and that some live
+//                          column is turned (curved) or none is (flat), as UIKit places them
 //   check-indicator <shown|hidden>  waits up to 3 s for the row's scroll indicator to be so
 //   hit-scan <y> <x0> <x1> <step>  logs which column a hit test in the window finds at each point along a line
 //   check-curve            checks every live column against the curve for the row's scroll now: its page view, as
@@ -394,7 +404,7 @@ enum UIScript {
             await checkPageShown(browser, name: argument.isEmpty ? "page-shown" : argument)
         case "panorama", "check-panorama", "panorama-scroll", "title-tap", "check-columns", "check-window-wide",
              "check-window-restored", "check-viewport-full", "check-hidden", "check-live-not-unloaded", "snapshot-window",
-             "panorama-width", "check-panorama-width", "panorama-shape", "check-indicator", "check-curve", "hit-scan":
+             "panorama-width", "check-panorama-width", "panorama-shape", "check-panorama-shape", "check-indicator", "check-curve", "hit-scan":
             await runPanoramaCommand(name, argument: name == "hit-scan" ? words.dropFirst().joined(separator: " ") : argument)
         case "unload":
             current?.unload()
@@ -503,9 +513,15 @@ enum UIScript {
             check("panorama-width-\(argument)", window.panoramaColumnWidth.rawValue == argument && saved.rawValue == argument,
                   detail: String(format: "window %@ (%.0f point columns), kept for the app %@", window.panoramaColumnWidth.rawValue, layout.columnWidth, saved.rawValue))
         case "panorama-shape":
-            window.isPanoramaCurved = argument != "flat"
+            if argument == "forget" {
+                PanoramaSettings.shared.forgetShape()
+                return log("[script] panorama shape forgotten; the app's default is \(PanoramaSettings.savedIsCurved ? "curved" : "flat")")
+            }
+            window.setPanoramaCurved(argument != "flat")
             log("[script] panorama \(window.isPanoramaCurved ? "curved" : "flat")")
             try? await Task.sleep(for: .milliseconds(800))
+        case "check-panorama-shape":
+            checkShape(of: window, layout: layout, wantsCurved: argument == "curved")
         case "check-indicator":
             let wantsShown = argument == "shown"
             for _ in 0..<30 where window.isPanoramaIndicatorShown != wantsShown {
@@ -531,6 +547,56 @@ enum UIScript {
         default:
             break
         }
+    }
+
+    /// The address field's dictation: a search bar with the system's look to dictate microphone on, its field labelled
+    /// Address, and no text drag. Logs the field's accessible parts, among them the microphone where the system names it.
+    private static func checkDictation() {
+        let bars = TextDragGuard.GuardView.windows.allObjects.flatMap { allSubviews(of: $0).compactMap { $0 as? UISearchBar } }
+        guard let bar = bars.first else { return check("dictation", false, detail: "no address bar in the ornaments") }
+        let field = bar.searchTextField
+        let parts = allSubviews(of: bar).compactMap { view -> String? in
+            guard let label = view.accessibilityLabel, !label.isEmpty else { return nil }
+            return "\(type(of: view)) \"\(label)\""
+        }
+        log("[script] address bar parts: \(parts.joined(separator: ", "))")
+        // The microphone is drawn in the field's leading view, where a search field's magnifier would be.
+        let leading = field.leftView.map { view in "\(type(of: view)) \((view as? UIImageView)?.image?.description ?? "")" } ?? "none"
+        log("[script] address field leading view: \(leading)")
+        // The class is the system's own and private; its name is the only sign a script has that the microphone is
+        // there, so a change in a later visionOS shows up here first, and the screenshot settles it.
+        check("dictation-mic-in-field", leading.contains("Dictation"), detail: "leading view \(leading)")
+        check("dictation-look-to-dictate", bar.isLookToDictateEnabled, detail: "look to dictate \(bar.isLookToDictateEnabled ? "on" : "off")")
+        check("dictation-field-label", field.accessibilityLabel == "Address", detail: "field labelled \(field.accessibilityLabel ?? "nothing")")
+        check("dictation-keyboard-traits", field.keyboardType == .URL && field.autocorrectionType == .no && field.returnKeyType == .go,
+              detail: "keyboard \(field.keyboardType.rawValue), autocorrection \(field.autocorrectionType.rawValue), return key \(field.returnKeyType.rawValue)")
+    }
+
+    private static func allSubviews(of view: UIView) -> [UIView] {
+        [view] + view.subviews.flatMap { allSubviews(of: $0) }
+    }
+
+    /// The first responder in the window, found by walking its views, as UIKit offers no public call for it.
+    private static func firstResponder(in window: UIWindow?) -> UIResponder? {
+        guard let window else { return nil }
+        return allSubviews(of: window).first { $0.isFirstResponder }
+    }
+
+    /// The row's shape, as check-panorama-shape describes: the window's and the one kept for the app, and the live
+    /// columns as UIKit places them, a turned column's width foreshortened.
+    private static func checkShape(of window: TabWindowModel, layout: PanoramaLayout, wantsCurved: Bool) {
+        let name = "panorama-shape-\(wantsCurved ? "curved" : "flat")"
+        guard window.isPanorama else { return check(name, false, detail: "not in panorama") }
+        var spans: [CGFloat] = []
+        for browser in window.tabs where window.isShowing(browser) {
+            guard let view = browser.pageView, let uiWindow = view.window else { continue }
+            let y = view.bounds.midY
+            spans.append(view.convert(CGPoint(x: view.bounds.width, y: y), to: uiWindow).x - view.convert(CGPoint(x: 0, y: y), to: uiWindow).x)
+        }
+        let turned = spans.filter { $0 < layout.columnWidth - 4 }.count
+        let isShaped = !spans.isEmpty && (wantsCurved ? turned > 0 : turned == 0 && spans.allSatisfy { abs($0 - layout.columnWidth) <= 1 })
+        check(name, window.isPanoramaCurved == wantsCurved && PanoramaSettings.savedIsCurved == wantsCurved && isShaped,
+              detail: "window \(window.isPanoramaCurved ? "curved" : "flat"), kept for the app \(PanoramaSettings.savedIsCurved ? "curved" : "flat"); \(turned) of \(spans.count) live columns turned, spans \(spans.map { String(format: "%.0f", Double($0)) }.joined(separator: " ")) of \(Int(layout.columnWidth))")
     }
 
     /// A view a hit test found, and the column whose page it is part of, if any.
@@ -850,6 +916,39 @@ enum UIScript {
             let pageHasIt = browser.pageView?.isFirstResponder == true && !browser.isAddressFieldFocused
             let holder = browser.isAddressFieldFocused ? "address" : (pageHasIt ? "page" : "nobody")
             check("keyboard-with-\(rest)", holder == rest, detail: "the keyboard is with \(holder)")
+        case "check-control":
+            // check-control <label> <on|off>: the ornament's toggle with that label, and whether it is on.
+            let parts = rest.split(separator: " ")
+            let state = parts.last.map(String.init) ?? ""
+            let label = parts.dropLast().joined(separator: " ")
+            guard let control = browser.controls.first(where: { $0.label == label }) else {
+                return check("control \(label)", false, detail: "no control with that label")
+            }
+            check("control \(label) \(state)", control.isOn == (state == "on"), detail: control.isOn.map { $0 ? "on" : "off" } ?? "not a toggle")
+        case "check-dictation":
+            checkDictation()
+        case "address-bar":
+            // What dictating into the address field and the field's Go do: the text set in the field as dictation
+            // sets it, reported to the bar's delegate, then the search button, through the bar itself.
+            let bars = TextDragGuard.GuardView.windows.allObjects.flatMap { allSubviews(of: $0).compactMap { $0 as? UISearchBar } }
+            guard let bar = bars.first else { return check("address-bar", false, detail: "no address bar in the ornaments") }
+            // "#name" is the page's own address with that fragment, as for address.
+            let text = rest.hasPrefix("#") ? (browser.url.split(separator: "#", maxSplits: 1).first.map(String.init) ?? "") + rest : rest
+            bar.text = text
+            bar.delegate?.searchBar?(bar, textDidChange: text)
+            check("address-bar-text", browser.addressText == text, detail: "the tab's address text is \(browser.addressText)")
+            bar.delegate?.searchBarSearchButtonClicked?(bar)
+            log("[script] address bar submitted: \(text)")
+        case "keyboard-insert":
+            // What the system keyboard does with typed or dictated text: it sends it to the first responder as
+            // UIKeyInput's insertText. Found as the keyboard finds it, not through the tab's page view.
+            guard let responder = firstResponder(in: browser.pageView?.window), let input = responder as? UIKeyInput else {
+                return check("keyboard-insert", false, detail: "no first responder that takes key input in the page's window")
+            }
+            let isPage = responder === browser.pageView
+            log("[script] keyboard-insert to \(type(of: responder))\(isPage ? ", the page view" : "")")
+            check("keyboard-insert-to-page", isPage, detail: "\(type(of: responder))")
+            input.insertText(rest)
         case "check-preview-settled":
             let showing = browser.pageView?.isShowingZoomPreview ?? true
             check("preview-settled", !showing, detail: showing ? "the frame is still scaled" : "the frame is shown as drawn")

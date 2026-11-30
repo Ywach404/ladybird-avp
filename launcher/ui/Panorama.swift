@@ -13,14 +13,19 @@ import UIKit
 
 /// How wide a panorama's columns are: narrow by default, as Safari's are, so a page lays out as it would on a tablet
 /// held upright; or wide, as a desktop page is laid out. The choice is the app's, kept across launches.
+///
+/// Safari's columns on visionOS are tall panels about 0.6 to 0.65 as wide as they are high. A narrow row's pages are
+/// 1204 points high (a 1300 point window less the titles and the room above and below), so 760 points is 0.63; 600
+/// was 0.5 and looked narrow beside Safari. Wide is 1200, the width desktop layouts commonly design for, and still
+/// clearly the other choice.
 enum PanoramaColumnWidth: String, CaseIterable {
     case narrow
     case wide
 
     var points: CGFloat {
         switch self {
-        case .narrow: 600
-        case .wide: 1000
+        case .narrow: 760
+        case .wide: 1200
         }
     }
 
@@ -32,23 +37,44 @@ enum PanoramaColumnWidth: String, CaseIterable {
     }
 }
 
-/// The app's column width, one for every window, as the Wide Columns button last set it.
+/// The app's column width and the row's shape, one for every window, as the Wide Columns and Curve Panorama buttons
+/// last set them.
 @MainActor
 @Observable
 final class PanoramaSettings {
     static let shared = PanoramaSettings()
 
     private(set) var columnWidth = PanoramaColumnWidth.saved
+    /// Whether the row bends round the viewer (the default) or lies flat.
+    private(set) var isCurved = PanoramaSettings.savedIsCurved
+
+    static let curvedDefaultsKey = "PanoramaCurved"
+
+    /// The shape kept for the app, curved if none was chosen.
+    static var savedIsCurved: Bool {
+        UserDefaults.standard.object(forKey: curvedDefaultsKey) as? Bool ?? true
+    }
 
     func setColumnWidth(_ width: PanoramaColumnWidth) {
         columnWidth = width
         UserDefaults.standard.set(width.rawValue, forKey: PanoramaColumnWidth.defaultsKey)
     }
 
+    func setCurved(_ isCurved: Bool) {
+        self.isCurved = isCurved
+        UserDefaults.standard.set(isCurved, forKey: Self.curvedDefaultsKey)
+    }
+
     /// Drops the kept width, for a scripted check of the default.
     func forget() {
         UserDefaults.standard.removeObject(forKey: PanoramaColumnWidth.defaultsKey)
         columnWidth = PanoramaColumnWidth.saved
+    }
+
+    /// Drops the kept shape, for a scripted check of the default.
+    func forgetShape() {
+        UserDefaults.standard.removeObject(forKey: Self.curvedDefaultsKey)
+        isCurved = Self.savedIsCurved
     }
 }
 
@@ -344,7 +370,7 @@ private struct PanoramaIndicator: View {
     let isShown: Bool
     let layout: PanoramaLayout
 
-    /// About two narrow columns: under the middle of the row, where the curve is nearest the window's plane.
+    /// About a narrow column and a third: under the middle of the row, where the curve is nearest the window's plane.
     static let trackWidth: CGFloat = 1000
 
     var body: some View {

@@ -40,6 +40,16 @@ type !
 key return
 wait 400
 check keyboard-back-in-page document.title === 'targets: enter in hello!'
+# Dictation in the page's field: the system keyboard (its keys and its microphone alike) sends text to the first
+# responder, which is the page view; a phrase reaches the page's field. The field starts empty again.
+check cleared (document.getElementById('field').value = '') === ''
+tap 220 190
+wait 500
+check-keyboard page
+keyboard-insert dictated words
+key return
+wait 400
+check keyboard-insert-reached-page document.title === 'targets: enter in dictated words'
 
 # The ornament, through its controls' own actions (the buttons are drawn from the same list).
 controls
@@ -164,3 +174,9 @@ zoom reset
 wait 1000
 js return String(document.documentElement.style.overflow = '')
 log
+# The address field: the system's look to dictate microphone, as Safari's has; its text, as dictation sets it, goes to
+# the tab and its Go opens it.
+check-dictation
+address-bar #dictated
+wait 800
+check address-bar-opened location.hash === '#dictated'

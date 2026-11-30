@@ -124,10 +124,8 @@ final class TabWindowModel {
     @ObservationIgnored private var panoramaRequests = 0
     /// How wide the columns are: the app's choice, the same in every window and kept across launches.
     var panoramaColumnWidth: PanoramaColumnWidth { PanoramaSettings.shared.columnWidth }
-    /// Whether the row bends round the viewer. The flat row stays for scripted checks of a plain layout.
-    var isPanoramaCurved = true {
-        didSet { updateLiveColumns() }
-    }
+    /// Whether the row bends round the viewer: the app's choice, the same in every window and kept across launches.
+    var isPanoramaCurved: Bool { PanoramaSettings.shared.isCurved }
     var panoramaLayout: PanoramaLayout { .row(width: panoramaColumnWidth, isCurved: isPanoramaCurved) }
     /// Whether the row's scroll indicator shows: while the row moves, and for a moment after it stops.
     private(set) var isPanoramaIndicatorShown = false
@@ -179,6 +177,17 @@ final class TabWindowModel {
         }
         if let before = sizeBeforePanorama, let scene = PanoramaWindow.scene(of: self) {
             PanoramaWindow.request(panoramaLayout.windowSize(columns: tabs.count, from: before), of: scene, for: "panorama \(width.rawValue) columns")
+        }
+    }
+
+    /// A curved row or a flat one, for every window now and every panorama after. A curved row shows a little more of
+    /// itself in the same window, so every window in panorama works out its live columns again.
+    func setPanoramaCurved(_ isCurved: Bool) {
+        guard isCurved != isPanoramaCurved else { return }
+        PanoramaSettings.shared.setCurved(isCurved)
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama \(isCurved ? "curved" : "flat")")
+        for window in Tabs.shared.windows where window.isPanorama {
+            window.updateLiveColumns()
         }
     }
 
