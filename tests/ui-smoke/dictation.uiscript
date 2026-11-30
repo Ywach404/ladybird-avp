@@ -1,0 +1,80 @@
+# Dictation into a page's fields: the page view as a UITextInput (PageTextInput.swift).
+#
+#   START_URL=bundle:ui-smoke/dictation.html UI_SCRIPT_FILE=tests/ui-smoke/dictation.uiscript \
+#       WAIT_S=120 scripts/browser-xrsimulator.sh dictation <udid>
+#
+# Every text input command goes to the page's window's first responder, as the system's dictation finds it.
+# check-text-input holds the mirror to the page's field (its text, its place, the selection) and the field to the text.
+wait 2000
+wait-load
+zoom reset
+wait 1000
+
+# Dictation's result: a placeholder, then the phrase.
+tap 220 40
+wait 600
+check-keyboard page
+check-text-input -
+dictate hello world
+check-text-input hello world
+check dictated-input-event events.some(e => e === 'field input insertCompositionText "hello world" true' || e === 'field input insertCompositionText "hello world" false')
+check dictated-composition-ends events.includes('field compositionend "hello world"')
+
+# A correction, as dictation makes one after its first guess: a range before the caret replaced.
+js return String(events.length = 0)
+text-replace 0 5 Hello
+check-text-input Hello world
+check replaced-input-event events.some(e => e.startsWith('field input insertCompositionText "Hello"'))
+# An insertion at the caret, a deletion of a range, and the caret moved by the system.
+text-replace 11 0 !
+check-text-input Hello world!
+text-replace 5 6
+check-text-input Hello!
+text-select 6 0
+check-text-input Hello!
+text-select 0 5
+check-text-input Hello!
+check page-selection-moved document.getElementById('field').selectionStart === 0 && document.getElementById('field').selectionEnd === 5
+dictate Howdy
+check-text-input Howdy!
+
+# Live dictation: the words marked as they come, then unmarked where they stand.
+text-select 6 0
+js return String(events.length = 0)
+dictate-live big|big cat|big cat sat
+check-text-input Howdy!big cat sat
+check live-composition-starts events.includes('field compositionstart ""')
+check live-composition-updates events.filter(e => e.startsWith('field input insertCompositionText')).length >= 3
+check live-composition-ends events.some(e => e.startsWith('field compositionend'))
+
+# Typing goes on as before, and the mirror follows it.
+type xy
+key backspace
+wait 300
+check-text-input Howdy!big cat satx
+
+# A field longer than the engine reports (1024 code units either side of the caret): the mirror is a window into it,
+# and an edit lands at the caret, not at the window's start.
+js return String((f => (f.value = 'a'.repeat(1500) + 'b'.repeat(1500), f.setSelectionRange(1500, 1500), f.value.length))(document.getElementById('field')))
+type c
+check-text-input -
+dictate MID
+check-text-input -
+check long-field-edit-at-caret document.getElementById('field').value.substr(1500, 4) === 'cMID' && document.getElementById('field').value.length === 3004
+
+# A search form built as DuckDuckGo's is: dictation's text is a change to its React style tracker, the suggestions
+# follow, and return searches for it.
+tap 220 120
+wait 600
+check-keyboard page
+check-text-input -
+dictate weather today
+check-text-input weather today
+check ddg-change-seen changes >= 1 && document.getElementById('suggest').textContent === 'suggest: weather today'
+dictate-live in|in Oslo
+check-text-input weather todayin Oslo
+check ddg-live-change-seen document.getElementById('suggest').textContent === 'suggest: weather todayin Oslo'
+key return
+wait 500
+check ddg-submitted document.title === 'searched: weather todayin Oslo'
+log

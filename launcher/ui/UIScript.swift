@@ -52,6 +52,16 @@
 //   keyboard-insert <text> what the system keyboard (keys or its dictation) does: insertText to the page's window's
 //                          first responder, checked to be the page view
 //
+// The page view as a text input (PageTextInput.swift), each through the page's window's first responder, as the system
+// finds it, checked to be a UITextInput:
+//   dictate <text>         what dictation's result does: a placeholder inserted and removed, then the result as one
+//                          phrase, then the recording's end
+//   dictate-live <a|b|c>   what live dictation does: the text marked as each step in turn, 150 ms apart, then unmarked
+//   text-replace <start> <length> [text]  replace(_:withText:) over that range of the mirror; no text deletes it
+//   text-select <start> <length>  the selected range set, as the system moves the caret
+//   check-text-input <text>  waits up to 3 s for the mirror to settle, then checks it against the page's focused field
+//                          (its text, the window's place in it, the selection) and the field's value against the text
+//
 // Windows and their tabs; the commands above act on the script's current tab, the first window's at the start:
 //   tab <n>                makes the n-th open tab of all windows (window by window, in tab bar order) the current one
 //   check-tabs <n>         waits up to 10 s for n tabs to be open in all windows, then checks it
@@ -124,6 +134,13 @@
 //                          column is turned (curved) or none is (flat), as UIKit places them
 //   check-indicator <shown|hidden>  waits up to 3 s for the row's scroll indicator to be so
 //   hit-scan <y> <x0> <x1> <step>  logs which column a hit test in the window finds at each point along a line
+//   panorama-offset <x|max>  scrolls the row to that offset, kept within the row
+//   indicator-hold <on|off>  keeps the scroll indicator up once the row is still, for a screenshot of it
+//   check-occlusion        for the window's width, height and tabs, narrow and wide, curved and flat, the row swept
+//                          across every offset 20 points apart: rays from a spread of eyes (PanoramaOcclusion.eyes)
+//                          to every point of the scroll indicator and of every title shown find no column in front;
+//                          every title shown is inside the window by its margin; and the indicator as 8f66e03 placed
+//                          it is found covered on the curve, which shows the rays can see a cover
 //   check-curve            checks every live column against the curve for the row's scroll now: its page view, as
 //                          UIKit places it in the window, turned by the expected angle (its width foreshortened by
 //                          its cosine) about a middle where the circle puts it, and a hit test at that middle in the
@@ -134,6 +151,18 @@ import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+/// A dictation result's phrase as a script makes it: the system makes these, with the text read only.
+private final class ScriptDictationPhrase: UIDictationPhrase {
+    private let phrase: String
+
+    init(_ phrase: String) {
+        self.phrase = phrase
+        super.init()
+    }
+
+    override var text: String { phrase }
+}
 
 @MainActor
 enum UIScript {
@@ -437,7 +466,8 @@ enum UIScript {
             await checkPageShown(browser, name: argument.isEmpty ? "page-shown" : argument)
         case "panorama", "check-panorama", "panorama-scroll", "title-tap", "check-columns", "check-window-wide",
              "check-window-restored", "check-viewport-full", "check-hidden", "check-live-not-unloaded", "snapshot-window",
-             "panorama-width", "check-panorama-width", "panorama-shape", "check-panorama-shape", "check-indicator", "check-curve", "hit-scan":
+             "panorama-width", "check-panorama-width", "panorama-shape", "check-panorama-shape", "check-indicator", "check-curve", "hit-scan",
+             "check-occlusion", "panorama-offset", "indicator-hold":
             await runPanoramaCommand(name, argument: name == "hit-scan" ? words.dropFirst().joined(separator: " ") : argument)
         case "unload":
             current?.unload()
@@ -564,6 +594,21 @@ enum UIScript {
                   detail: window.isPanoramaIndicatorShown ? "shown" : "hidden")
         case "check-curve":
             checkCurve(of: window, layout: layout)
+        case "panorama-offset":
+            let maximum = max(layout.contentWidth(columns: window.tabs.count) - window.panoramaScrollState.viewportWidth, 0)
+            guard let offset = argument == "max" ? maximum : Double(argument).map({ CGFloat($0) }), offset.isFinite else {
+                return log("[script] panorama-offset needs a number or max")
+            }
+            window.scrollPanorama(toOffset: offset)
+            try? await Task.sleep(for: .milliseconds(1000))
+            log(String(format: "[script] panorama at offset %.0f of %.0f; on screen %@", Double(window.panoramaScrollState.offset), Double(maximum), "\(window.visiblePanoramaColumns)"))
+        case "indicator-hold":
+            window.isPanoramaIndicatorHeld = argument == "on"
+            if window.isPanoramaIndicatorHeld {
+                window.panoramaDidMove()
+            }
+        case "check-occlusion":
+            checkOcclusion(of: window, sceneSize: sceneSize())
         case "hit-scan":
             // Which column a hit test in the window finds along a line across it, for looking at hit testing on the
             // curve: hit-scan <y> <from x> <to x> <step>.
@@ -630,6 +675,87 @@ enum UIScript {
         let isShaped = !spans.isEmpty && (wantsCurved ? turned > 0 : turned == 0 && spans.allSatisfy { abs($0 - layout.columnWidth) <= 1 })
         check(name, window.isPanoramaCurved == wantsCurved && PanoramaSettings.savedIsCurved == wantsCurved && isShaped,
               detail: "window \(window.isPanoramaCurved ? "curved" : "flat"), kept for the app \(PanoramaSettings.savedIsCurved ? "curved" : "flat"); \(turned) of \(spans.count) live columns turned, spans \(spans.map { String(format: "%.0f", Double($0)) }.joined(separator: " ")) of \(Int(layout.columnWidth))")
+    }
+
+    /// The rays of check-occlusion, for every width and shape at the window's size.
+    private static func checkOcclusion(of window: TabWindowModel, sceneSize: CGSize?) {
+        guard window.isPanorama, let size = sceneSize, size.width > 0, size.height > 0 else {
+            return check("occlusion", false, detail: "not in panorama, or no window size")
+        }
+        let count = window.tabs.count
+        let eyes = PanoramaOcclusion.eyes(viewportWidth: size.width, height: size.height)
+        for width in PanoramaColumnWidth.allCases {
+            for isCurved in [true, false] {
+                var layout = PanoramaLayout.row(width: width, isCurved: isCurved)
+                layout.preferredHeight = nil
+                let variant = "\(width.rawValue)-\(isCurved ? "curved" : "flat")"
+                let maximum = max(layout.contentWidth(columns: count) - size.width, 0)
+                let indicator = PanoramaOcclusion.indicatorPoints(layout: layout, viewportWidth: size.width, height: size.height)
+                let former = PanoramaOcclusion.formerIndicatorPoints(layout: layout, viewportWidth: size.width, height: size.height)
+                var positions = 0, indicatorCovered = 0, formerCovered = 0, titleCovered = 0, titleRays = 0, titlesCut = 0, titlesShown = 0, positionsWithoutTitle = 0
+                var firstIndicator = "", firstFormer = "", firstTitle = "", firstCut = ""
+                for offset in stride(from: CGFloat(0), through: maximum, by: 20) + (maximum.truncatingRemainder(dividingBy: 20) == 0 ? [] : [maximum]) {
+                    positions += 1
+                    let panels = PanoramaOcclusion.panels(layout: layout, offset: offset, viewportWidth: size.width, height: size.height, count: count)
+                    let titles = PanoramaOcclusion.titlePoints(layout: layout, panels: panels, offset: offset, viewportWidth: size.width)
+                    for eye in eyes {
+                        for point in indicator {
+                            if let blocker = PanoramaOcclusion.blocker(of: point, eye: eye, panels: panels) {
+                                indicatorCovered += 1
+                                if firstIndicator.isEmpty { firstIndicator = String(format: "offset %.0f, eye %.0f,%.0f,%.0f, point x %.0f by column %d", Double(offset), eye.x, eye.y, eye.z, point.x, blocker) }
+                            }
+                        }
+                        for point in former where PanoramaOcclusion.blocker(of: point, eye: eye, panels: panels) != nil {
+                            formerCovered += 1
+                            if firstFormer.isEmpty { firstFormer = String(format: "offset %.0f, eye %.0f,%.0f,%.0f, point x %.0f", Double(offset), eye.x, eye.y, eye.z, point.x) }
+                        }
+                        for (index, point) in titles {
+                            titleRays += 1
+                            if let blocker = PanoramaOcclusion.blocker(of: point, eye: eye, panels: panels, excluding: index) {
+                                titleCovered += 1
+                                if firstTitle.isEmpty { firstTitle = String(format: "offset %.0f, eye %.0f,%.0f,%.0f, title %d by column %d", Double(offset), eye.x, eye.y, eye.z, index, blocker) }
+                            }
+                        }
+                    }
+                    // Each title shown: its capsule's ends, as the window draws them, inside the window by the margin.
+                    var shownHere = 0
+                    for panel in panels {
+                        let midX = layout.columnMinX(panel.index) + layout.columnWidth / 2 - offset
+                        let placement = layout.titlePlacement(columnMidX: midX, viewportWidth: size.width)
+                        guard placement.opacity > 0 else { continue }
+                        shownHere += 1
+                        titlesShown += 1
+                        let half = Double(layout.titleWidth) / 2
+                        // As laid out, and as seen from eyes straight in front at each distance, onto the window.
+                        let ends = [panel.point(u: Double(placement.offset) - half, y: 0), panel.point(u: Double(placement.offset) + half, y: 0)]
+                        let middle = Double(size.width) / 2
+                        for eye in [nil, 1000.0, 1550, 2200] as [Double?] {
+                            let seen = ends.map { point in eye.map { middle + (point.x - middle) * $0 / ($0 - point.z) } ?? point.x }
+                            if seen[0] < Double(layout.titleMargin) - 0.5 || seen[1] > Double(size.width - layout.titleMargin) + 0.5 {
+                                titlesCut += 1
+                                if firstCut.isEmpty { firstCut = String(format: "offset %.0f, title %d from x %.1f to %.1f %@", Double(offset), panel.index, seen[0], seen[1], eye.map { String(format: "seen from %.0f", $0) } ?? "as laid out") }
+                            }
+                        }
+                    }
+                    if shownHere == 0 { positionsWithoutTitle += 1 }
+                }
+                let window = String(format: "%.0fx%.0f, %d tabs, %d offsets, %d eyes", size.width, size.height, count, positions, eyes.count)
+                check("occlusion-indicator-\(variant)", indicatorCovered == 0,
+                      detail: "\(window), \(indicator.count) points: \(indicatorCovered) rays blocked\(firstIndicator.isEmpty ? "" : ", first at \(firstIndicator)")")
+                check("occlusion-titles-\(variant)", titleCovered == 0 && titleRays > 0,
+                      detail: "\(window): \(titleRays) rays to titles, \(titleCovered) blocked\(firstTitle.isEmpty ? "" : ", first at \(firstTitle)")")
+                check("title-inside-\(variant)", titlesCut == 0 && positionsWithoutTitle == 0,
+                      detail: "\(window): \(titlesShown) titles shown, \(titlesCut) past the margin\(firstCut.isEmpty ? "" : ", first at \(firstCut)"), \(positionsWithoutTitle) offsets with no title")
+                // The check's own check: on the curve the former bar must be found covered; flat, nothing stands
+                // in front of anything.
+                if isCurved && count > 1 {
+                    check("occlusion-former-indicator-covered-\(variant)", formerCovered > 0,
+                          detail: "\(window): the bar as 8f66e03 placed it, \(formerCovered) rays blocked\(firstFormer.isEmpty ? "" : ", first at \(firstFormer)")")
+                } else {
+                    log("[script] occlusion \(variant): the bar as 8f66e03 placed it, \(formerCovered) rays blocked")
+                }
+            }
+        }
     }
 
     /// A view a hit test found, and the column whose page it is part of, if any.
@@ -996,6 +1122,8 @@ enum UIScript {
             log("[script] keyboard-insert to \(type(of: responder))\(isPage ? ", the page view" : "")")
             check("keyboard-insert-to-page", isPage, detail: "\(type(of: responder))")
             input.insertText(rest)
+        case "dictate", "dictate-live", "text-replace", "text-select", "check-text-input":
+            await runTextInputCommand(name, argument: rest, numbers: numbers, browser: browser)
         case "check-preview-settled":
             let showing = browser.pageView?.isShowingZoomPreview ?? true
             check("preview-settled", !showing, detail: showing ? "the frame is still scaled" : "the frame is shown as drawn")
@@ -1012,6 +1140,67 @@ enum UIScript {
             check("target-count-\(expected)", shown == expected, detail: "\(shown) views shown, pool of \(browser.pageView?.targetViewPoolSize ?? -1)")
         default:
             log("[script] unknown command \(name)")
+        }
+    }
+
+    /// The page view as a text input, as the commands above describe.
+    private static func runTextInputCommand(_ name: String, argument: String, numbers: [Double], browser: Browser) async {
+        guard let responder = firstResponder(in: browser.pageView?.window), let input = responder as? UITextInput else {
+            return check(name, false, detail: "no first responder that is a text input in the page's window")
+        }
+        guard responder === browser.pageView, let view = browser.pageView else {
+            return check(name, false, detail: "the first responder is \(type(of: responder)), not the page view")
+        }
+        switch name {
+        case "dictate":
+            let placeholder = input.insertDictationResultPlaceholder
+            let frame = input.frame?(forDictationResultPlaceholder: placeholder) ?? .null
+            log("[script] dictation placeholder at \(describe(frame))")
+            try? await Task.sleep(for: .milliseconds(300))
+            input.removeDictationResultPlaceholder?(placeholder, willInsertResult: true)
+            input.insertDictationResult?([ScriptDictationPhrase(argument)])
+            input.dictationRecordingDidEnd?()
+        case "dictate-live":
+            for step in argument.split(separator: "|").map(String.init) {
+                input.setMarkedText(step, selectedRange: NSRange(location: (step as NSString).length, length: 0))
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            input.unmarkText()
+        case "text-replace":
+            let words = argument.split(separator: " ", maxSplits: 2).map(String.init)
+            guard numbers.count >= 2, words.count >= 2, numbers[0] >= 0, numbers[1] >= 0 else { return log("[script] text-replace needs start length [text]") }
+            let start = Int(numbers[0]), length = Int(numbers[1])
+            guard let from = input.position(from: input.beginningOfDocument, offset: start),
+                  let to = input.position(from: from, offset: length), let range = input.textRange(from: from, to: to) else {
+                return check("text-replace", false, detail: "\(start)+\(length) is outside the mirror of \(view.textInput.mirror.length)")
+            }
+            input.replace(range, withText: words.count > 2 ? words[2] : "")
+        case "text-select":
+            guard numbers.count == 2, numbers[0] >= 0, numbers[1] >= 0,
+                  let from = input.position(from: input.beginningOfDocument, offset: Int(numbers[0])),
+                  let to = input.position(from: from, offset: Int(numbers[1])) else { return log("[script] text-select needs start length within the mirror") }
+            input.selectedTextRange = input.textRange(from: from, to: to)
+            try? await Task.sleep(for: .milliseconds(300))
+        case "check-text-input":
+            try? await Task.sleep(for: .milliseconds(200))
+            for _ in 0..<30 where view.textInput.isSettling {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let mirror = view.textInput.mirror
+            let answer = await evaluate("const e = document.activeElement; return e && 'value' in e ? JSON.stringify([e.value, e.selectionStart, e.selectionEnd]) : 'none';", browser: browser) ?? "no answer"
+            guard let data = answer.data(using: .utf8), let parts = try? JSONSerialization.jsonObject(with: data) as? [Any], parts.count == 3,
+                  let value = parts[0] as? String, let start = parts[1] as? Int, let end = parts[2] as? Int else {
+                return check("text-input", false, detail: "the page's focused field: \(answer)")
+            }
+            let field = value as NSString
+            let window = NSRange(location: mirror.base, length: mirror.length)
+            let isMirrored = mirror.isEnabled && NSMaxRange(window) <= field.length && field.substring(with: window) == mirror.text
+                && mirror.base + mirror.selection.location == start && mirror.base + NSMaxRange(mirror.selection) == end
+            let shown = field.length > 60 ? "\(field.length) code units" : "\"\(value)\""
+            check("text-input", isMirrored && (argument.isEmpty || argument == "-" || value == argument),
+                  detail: "page \(shown), selection \(start)..\(end); mirror \(mirror.length) code units from \(mirror.base), selection \(mirror.selection.location)+\(mirror.selection.length), marked \(mirror.marked.map { "\($0.location)+\($0.length)" } ?? "none"), \(view.textInput.refusedReports) reports turned down")
+        default:
+            break
         }
     }
 

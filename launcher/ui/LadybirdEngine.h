@@ -42,6 +42,20 @@ typedef NS_ENUM(NSInteger, LBKey) {
 @property (nonatomic, readonly) BOOL isEnabled;
 @end
 
+// The focused field as the engine tells input methods about it (WebContent's update_input_method_state): the caret
+// and the selection's other end as offsets in the field's whole text, in UTF-16 code units, and up to 1024 code units
+// of that text either side of the caret. All of it is the page's to choose, so its reader checks it (PageTextInput.swift).
+@interface LBTextInputState : NSObject
+@property (nonatomic, readonly) BOOL isEnabled;
+@property (nonatomic, readonly) NSInteger cursor;
+@property (nonatomic, readonly) NSInteger anchor;
+@property (nonatomic, readonly, copy) NSString* textBeforeCursor;
+@property (nonatomic, readonly, copy) NSString* textAfterCursor;
+// The caret, in the page view's device pixels, if the engine knows where it is.
+@property (nonatomic, readonly) BOOL hasCaretRect;
+@property (nonatomic, readonly) CGRect caretRect;
+@end
+
 NS_SWIFT_UI_ACTOR
 @protocol LBEngineDelegate <NSObject>
 // The page's newest frame, already copied out of the backing store the Compositor paints into. Its pixels are
@@ -70,6 +84,9 @@ NS_SWIFT_UI_ACTOR
 - (void)engineRequestsNewWindowWithURL:(NSString*)url;
 // The page's icon, or nil when the page has none (the tab shows a placeholder).
 - (void)engineDidChangeFavicon:(nullable CGImageRef)favicon;
+// The focused field's text and selection changed, or focus moved: after every edit an input method makes, and after
+// typing, clicks and the page's own changes.
+- (void)engineDidChangeTextInputState:(LBTextInputState*)state NS_SWIFT_NAME(engineDidChangeTextInputState(_:));
 @end
 
 // One page with a WebContent thread of its own. Made and destroyed through LBEngine; a view that was destroyed ignores
@@ -109,6 +126,13 @@ NS_SWIFT_UI_ACTOR
 - (void)scrollByX:(double)deltaX y:(double)deltaY atX:(double)x y:(double)y phase:(LBScrollPhase)phase NS_SWIFT_NAME(scroll(deltaX:deltaY:x:y:phase:));
 - (void)insertText:(NSString*)text;
 - (void)pressKey:(LBKey)key NS_SWIFT_NAME(press(_:));
+// An input method's composition, through the engine's own input method calls, in the order they are made: marked
+// text replaces the marked text (or the selection) and stays marked; a commit replaces the marked text, or with a
+// replacement, the code units from start (relative to the caret, negative before it) for length, and ends the
+// composition; unmark keeps the marked text as typed text. Text is passed as UTF-16 code units, as it was given.
+- (void)setMarkedText:(NSString*)text NS_SWIFT_NAME(setMarkedText(_:));
+- (void)commitText:(NSString*)text replacementStart:(NSInteger)start length:(NSInteger)length NS_SWIFT_NAME(commit(_:replacementStart:length:));
+- (void)unmarkText;
 
 - (void)answerAlert;
 - (void)answerConfirm:(BOOL)accepted;

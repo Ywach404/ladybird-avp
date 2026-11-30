@@ -84,6 +84,7 @@ set(ui_swift_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/BrowserWindow.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/HoverOutline.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageTargets.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageTextInput.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageView.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/Panorama.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/TabBar.swift"

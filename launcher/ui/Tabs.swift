@@ -33,6 +33,8 @@ struct PanoramaScrollRequest: Equatable {
     var index: Int
     var isAnimated: Bool
     var serial: Int
+    /// An offset of the row to scroll to instead of the column's, for a scripted check at any position.
+    var offset: CGFloat?
 }
 
 /// One window: its tabs, in the order the tab bar shows them, and the one it shows.
@@ -201,11 +203,14 @@ final class TabWindowModel {
         guard !isPanoramaScrolling else { return }
         panoramaIndicatorHide = Task { [weak self] in
             try? await Task.sleep(for: Self.panoramaIndicatorLinger)
-            guard !Task.isCancelled, let self, self.isPanoramaIndicatorShown, !self.isPanoramaScrolling else { return }
+            guard !Task.isCancelled, let self, self.isPanoramaIndicatorShown, !self.isPanoramaScrolling, !self.isPanoramaIndicatorHeld else { return }
             self.isPanoramaIndicatorShown = false
             UIScript.log("[ui] panorama indicator hidden")
         }
     }
+
+    /// Keeps the indicator up after the row is still, for a scripted screenshot of it.
+    @ObservationIgnored var isPanoramaIndicatorHeld = false
 
     /// Whether a hand holds the row, or it is still gliding: the indicator stays for as long, however slowly it moves.
     @ObservationIgnored private var isPanoramaScrolling = false
@@ -257,6 +262,13 @@ final class TabWindowModel {
         let width = panoramaScroll.viewportWidth
         panoramaScroll.offset = panoramaLayout.offset(centering: index, viewportWidth: width, count: tabs.count)
         updateLiveColumns()
+    }
+
+    /// Asks the row to scroll to an offset (kept within the row), for a scripted check at a position no column centres.
+    func scrollPanorama(toOffset offset: CGFloat) {
+        guard isPanorama, offset.isFinite else { return }
+        panoramaRequests += 1
+        panoramaScrollRequest = PanoramaScrollRequest(index: 0, isAnimated: false, serial: panoramaRequests, offset: offset)
     }
 
     /// The row scrolled, or its window changed width.

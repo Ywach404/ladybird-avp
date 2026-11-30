@@ -41,6 +41,9 @@ check-columns
 check narrow-column-width innerWidth === 760
 check narrow-column-ratio innerWidth / innerHeight >= 0.6 && innerWidth / innerHeight <= 0.65
 check-curve
+# Nothing covers the scroll indicator or a title from any eye in front, at any offset, narrow and wide, curved and
+# flat; every title shown is whole inside the window (the rays also find the indicator as 8f66e03 placed it covered).
+check-occlusion
 check-web-content 4
 # The flat row with the ornament's Curve Panorama button, kept for the app: no column turned; the app draws it into a
 # picture (a turned column it cannot). Then the curve again, with the same button.
@@ -122,6 +125,13 @@ check-indicator shown
 check-curve
 # For the log: which column a hit test finds across the window, at mid height.
 hit-scan 600 0 2700 20
+# Eight columns, a row that scrolls far: the rays again, and the curve at offsets no column centres.
+check-occlusion
+panorama-offset 333
+check-curve
+panorama-offset max
+check-curve
+panorama-scroll 0
 tab 7
 check-hidden true
 # The memory guard takes a column that is not live first; a tab it unloaded comes back as its column comes into view.

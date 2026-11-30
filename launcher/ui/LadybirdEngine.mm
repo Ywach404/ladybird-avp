@@ -59,6 +59,10 @@
 - (instancetype)initWithIdentifier:(NSInteger)identifier label:(NSString*)label selected:(BOOL)selected enabled:(BOOL)enabled;
 @end
 
+@interface LBTextInputState ()
+- (instancetype)initWithEnabled:(BOOL)enabled cursor:(NSInteger)cursor anchor:(NSInteger)anchor before:(NSString*)before after:(NSString*)after hasCaretRect:(BOOL)hasCaretRect caretRect:(CGRect)caretRect;
+@end
+
 @interface LBEngineView ()
 - (instancetype)initWithIdentifier:(NSInteger)identifier;
 - (void)openWindowFromPage:(NSString*)url;
@@ -75,6 +79,22 @@
 - (nullable id<LBEngineDelegate>)delegateForView:(u64)identifier;
 - (void)requestHubViewFor:(LBEngineView*)view url:(NSString*)url;
 - (void)finishScript:(u64)tag ofView:(u64)viewIdentifier result:(nullable NSString*)result;
+@end
+
+@implementation LBTextInputState
+- (instancetype)initWithEnabled:(BOOL)enabled cursor:(NSInteger)cursor anchor:(NSInteger)anchor before:(NSString*)before after:(NSString*)after hasCaretRect:(BOOL)hasCaretRect caretRect:(CGRect)caretRect
+{
+    if ((self = [super init])) {
+        _isEnabled = enabled;
+        _cursor = cursor;
+        _anchor = anchor;
+        _textBeforeCursor = [before copy];
+        _textAfterCursor = [after copy];
+        _hasCaretRect = hasCaretRect;
+        _caretRect = caretRect;
+    }
+    return self;
+}
 @end
 
 @implementation LBSelectOption
@@ -106,6 +126,31 @@ NSString* to_ns_string(Utf16String const& string)
 {
     auto utf8 = string.to_utf8();
     return to_ns_string(utf8.bytes_as_string_view());
+}
+
+// UTF-16 code unit for code unit, a lone surrogate included: the field's offsets are counted in code units, and a
+// round trip through UTF-8 would replace a lone surrogate and shift every offset after it.
+NSString* to_ns_string_exact(Utf16String const& string)
+{
+    auto view = string.utf16_view();
+    auto length = view.length_in_code_units();
+    if (length == 0)
+        return @"";
+    std::vector<unichar> units(length);
+    for (size_t i = 0; i < length; ++i)
+        units[i] = view.code_unit_at(i);
+    return [NSString stringWithCharacters:units.data() length:length];
+}
+
+Utf16String to_utf16_exact(NSString* string)
+{
+    auto length = string.length;
+    // An empty vector's data() may be null, which a Utf16View does not take.
+    if (length == 0)
+        return {};
+    std::vector<unichar> units(length);
+    [string getCharacters:units.data() range:NSMakeRange(0, length)];
+    return Utf16String::from_utf16(Utf16View { reinterpret_cast<char16_t const*>(units.data()), length });
 }
 
 Utf16String to_utf16(std::string const& string)
@@ -527,7 +572,24 @@ private:
             report_navigation_state();
         };
         on_input_method_state_change = [this, view_id_for_blocks] {
-            BOOL is_active = input_method_state().is_enabled;
+            auto const& state = input_method_state();
+            BOOL is_active = state.is_enabled;
+            // The whole state goes to the page view's text input model on every change, before any change of focus,
+            // so that a field taking focus already has its text when the keyboard comes up for it.
+            CGRect caret = CGRectNull;
+            if (state.caret_rect.has_value())
+                caret = CGRectMake(state.caret_rect->x().value(), state.caret_rect->y().value(), state.caret_rect->width().value(), state.caret_rect->height().value());
+            LBTextInputState* snapshot = [[LBTextInputState alloc] initWithEnabled:is_active
+                                                                            cursor:state.cursor_position
+                                                                            anchor:state.anchor_position
+                                                                            before:to_ns_string_exact(state.text_before_cursor)
+                                                                             after:to_ns_string_exact(state.text_after_cursor)
+                                                                      hasCaretRect:state.caret_rect.has_value()
+                                                                         caretRect:caret];
+            on_main_thread(view_id_for_blocks, ^(id<LBEngineDelegate> delegate) {
+                if ([delegate respondsToSelector:@selector(engineDidChangeTextInputState:)])
+                    [delegate engineDidChangeTextInputState:snapshot];
+            });
             if (is_active == m_text_input_active)
                 return;
             m_text_input_active = is_active;
@@ -971,6 +1033,30 @@ ErrorOr<void> run_hub()
 - (void)pressKey:(LBKey)key
 {
     [self post:[key](VisionWebView& view) { view.press_key(key); }];
+}
+
+- (void)setMarkedText:(NSString*)text
+{
+    auto string = to_utf16_exact(text);
+    [self post:[string = move(string)](VisionWebView& view) { view.set_marked_text_from_input_method(string); }];
+}
+
+- (void)commitText:(NSString*)text replacementStart:(NSInteger)start length:(NSInteger)length
+{
+    // The engine takes 32 bit offsets; anything outside them is no edit a field of this size could ask for.
+    if (start < INT32_MIN || start > INT32_MAX || length < 0 || length > INT32_MAX)
+        return;
+    auto string = to_utf16_exact(text);
+    auto replacement_start = static_cast<i32>(start);
+    auto replacement_length = static_cast<i32>(length);
+    [self post:[string = move(string), replacement_start, replacement_length](VisionWebView& view) {
+        view.commit_text_from_input_method(string, replacement_start, replacement_length);
+    }];
+}
+
+- (void)unmarkText
+{
+    [self post:[](VisionWebView& view) { view.unmark_text_from_input_method(); }];
 }
 
 - (void)answerAlert
