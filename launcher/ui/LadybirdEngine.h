@@ -83,6 +83,9 @@ NS_SWIFT_UI_ACTOR
 // Whether start has been called, and whether unload has ended its WebContent since.
 @property (nonatomic, readonly) BOOL isStarted;
 @property (nonatomic, readonly) BOOL isUnloaded;
+// The size the page was last given (start or resize), in points: what its viewport is laid out for.
+@property (nonatomic, readonly) double lastWidth;
+@property (nonatomic, readonly) double lastHeight;
 
 // Makes the view's page and WebContent thread and loads the URL; once only. The size is in points.
 - (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale NS_SWIFT_NAME(start(url:width:height:scale:));

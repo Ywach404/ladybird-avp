@@ -25,6 +25,9 @@
 //   check-targets <expr>   compares the target views with the boxes the page's expression lists, as
 //                          {"ratio": devicePixelRatio, "boxes": [[left, top, width, height], ...]} in CSS pixels
 //   tap-target <n>         a tap at the centre of the n-th target view on screen
+//   tap-page <x> <y>       a tap as the page's recognizer makes it, the page used first, as tap does not
+//   check-dialog-shown     checks that the page has an alert, confirm or prompt up and that its tab is in front, where
+//                          the window shows it
 //   pinch <scale> [x y]    a two-handed pinch by scale about a point (default the view's centre)
 //   zoom <in|out|reset>    the ornament's zoom buttons' actions
 //   zoom-picker <open|close>  the zoom level's tick mark picker, as a hold on the zoom level opens it
@@ -86,9 +89,26 @@
 //   use                    what using the current tab's window does (a tap, or the window coming to the front)
 //   memory-guard <mb>      sets the memory guard's limit and runs it once now; logs the tab it unloaded, if any
 //   check-unloaded <bool>  checks whether the current tab is unloaded
+//   unload                 what the memory guard does to the tab it picks, to the current tab
 //   check-page-shown <name>  checks that the current tab's page view is on screen in its own window, with nothing over
 //                          it hidden, that it is handed a new frame when the page changes, and that the window, drawn,
 //                          shows that frame where the view is
+//
+// Panorama (Panorama.swift), for the current tab's window:
+//   panorama <on|off>      what the ornament's Panorama button does, if the window is not that already
+//   check-panorama <on|off>  checks whether the window is in panorama
+//   panorama-scroll <n>    scrolls the row so that the n-th tab's column is in the middle
+//   title-tap              what a tap on the current tab's title in the row does: it comes to the front, panorama ends
+//   check-columns          checks every column: a live one has its page view on screen, as wide as a column, its page
+//                          laid out that wide, visible to the page and painting; any other is hidden to it and in the
+//                          view; the columns on screen are live, and one either side of them at most
+//   check-window-wide      waits up to 5 s for the window to be wider by a column than it was before panorama
+//   check-window-restored  waits up to 5 s for the window to be back at the size it had before panorama
+//   check-viewport-full    waits up to 3 s for the current tab's page view to fill its window, its page laid out that big
+//   check-hidden <bool>    checks whether the current tab's page view is hidden
+//   check-live-not-unloaded  checks that no live column of the window is a tab the memory guard unloaded
+//   snapshot-window <name> the current tab's window as drawn (its pages, titles and glass, not the ornament), to
+//                          Documents/<name>.png
 
 import Foundation
 import ImageIO
@@ -363,6 +383,12 @@ enum UIScript {
         case "check-page-shown":
             guard let browser = current else { return true }
             await checkPageShown(browser, name: argument.isEmpty ? "page-shown" : argument)
+        case "panorama", "check-panorama", "panorama-scroll", "title-tap", "check-columns", "check-window-wide",
+             "check-window-restored", "check-viewport-full", "check-hidden", "check-live-not-unloaded", "snapshot-window":
+            await runPanoramaCommand(name, argument: argument)
+        case "unload":
+            current?.unload()
+            log("[script] unloaded tab \(current?.engine.identifier ?? -1)")
         case "check-unloaded":
             let expected = argument == "true"
             let actual = current?.isUnloaded ?? false
@@ -371,6 +397,160 @@ enum UIScript {
             return false
         }
         return true
+    }
+
+    /// The window's size before the script last turned panorama on, for check-window-restored.
+    private static var sizeBeforePanorama: CGSize?
+
+    private static func runPanoramaCommand(_ name: String, argument: String) async {
+        guard let browser = current, let window = browser.window else {
+            return check(name, false, detail: "no current tab in a window")
+        }
+        let layout = window.panoramaLayout
+        func sceneSize() -> CGSize? {
+            PanoramaWindow.scene(of: window).map(PanoramaWindow.size(of:))
+        }
+        switch name {
+        case "panorama":
+            let wantsOn = argument == "on"
+            if wantsOn {
+                sizeBeforePanorama = sceneSize()
+            }
+            if window.isPanorama != wantsOn {
+                log("[script] pressed Panorama")
+                browser.panoramaControl.perform()
+            }
+            // The window resizes, the row lays out and reports where it is, and the pages take their new sizes.
+            try? await Task.sleep(for: .milliseconds(1500))
+        case "check-panorama":
+            let wantsOn = argument == "on"
+            check("panorama-\(argument)", window.isPanorama == wantsOn, detail: window.isPanorama ? "in panorama" : "not in panorama")
+        case "panorama-scroll":
+            guard let index = Int(argument), window.tabs.indices.contains(index) else {
+                return check("panorama-scroll \(argument)", false, detail: "\(window.tabs.count) tabs in the window")
+            }
+            window.scrollPanorama(to: window.tabs[index], isAnimated: false)
+            try? await Task.sleep(for: .milliseconds(1000))
+            log("[script] panorama scrolled to column \(index); on screen \(window.visiblePanoramaColumns)")
+        case "title-tap":
+            window.leavePanorama(showing: browser)
+            try? await Task.sleep(for: .milliseconds(1500))
+        case "check-columns":
+            await checkColumns(of: window, layout: layout)
+        case "check-window-wide":
+            let before = sizeBeforePanorama?.width ?? 0
+            let wanted = layout.windowWidth(columns: window.tabs.count)
+            var size = sceneSize() ?? .zero
+            for _ in 0..<50 where size.width < before + layout.pitch {
+                try? await Task.sleep(for: .milliseconds(100))
+                size = sceneSize() ?? .zero
+            }
+            let maximum = PanoramaWindow.scene(of: window).map(PanoramaWindow.describeMaximum(of:)) ?? "no scene"
+            check("window-wide", before > 0 && size.width >= before + layout.pitch,
+                  detail: String(format: "%.0fx%.0f, was %.0f wide, asked for %.0f, at most %@", size.width, size.height, before, wanted, maximum))
+        case "check-window-restored":
+            guard let before = sizeBeforePanorama else { return check("window-restored", false, detail: "panorama was not turned on by the script") }
+            var size = sceneSize() ?? .zero
+            func isBack() -> Bool { abs(size.width - before.width) <= 1 && abs(size.height - before.height) <= 1 }
+            for _ in 0..<50 where !isBack() {
+                try? await Task.sleep(for: .milliseconds(100))
+                size = sceneSize() ?? .zero
+            }
+            check("window-restored", isBack(), detail: String(format: "%.0fx%.0f, was %.0fx%.0f", size.width, size.height, before.width, before.height))
+        case "check-viewport-full":
+            guard let view = browser.pageView, let uiWindow = view.window else { return check("viewport-full", false, detail: "no page view in a window") }
+            func fills() -> Bool {
+                abs(view.bounds.width - uiWindow.bounds.width) <= 1 && abs(view.bounds.height - uiWindow.bounds.height) <= 1
+                    && abs(browser.engine.lastWidth - view.bounds.width) <= 1 && abs(browser.engine.lastHeight - view.bounds.height) <= 1
+            }
+            for _ in 0..<30 where !fills() {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let page = await evaluate("return innerWidth + 'x' + innerHeight;", browser: browser) ?? "no answer"
+            let pageWidth = Double(page.split(separator: "x").first ?? "") ?? -1
+            check("viewport-full", fills() && abs(pageWidth * browser.zoomLevel - view.bounds.width) <= 2,
+                  detail: String(format: "view %.0fx%.0f in a window %.0fx%.0f, engine %.0fx%.0f, page %@ CSS px at zoom %.1f", view.bounds.width, view.bounds.height,
+                                 uiWindow.bounds.width, uiWindow.bounds.height, browser.engine.lastWidth, browser.engine.lastHeight, page, browser.zoomLevel))
+        case "check-hidden":
+            let isHidden = browser.pageView?.isHidden ?? false
+            check("hidden-\(argument)", isHidden == (argument == "true"), detail: isHidden ? "hidden" : "not hidden")
+        case "check-live-not-unloaded":
+            let unloaded = window.tabs.filter { window.isShowing($0) && $0.isUnloaded }.map { "tab \($0.engine.identifier)" }
+            let all = window.tabs.filter(\.isUnloaded).map { "tab \($0.engine.identifier)" }
+            check("live-not-unloaded", unloaded.isEmpty, detail: "unloaded: \(all.isEmpty ? "none" : all.joined(separator: ", ")); live among them: \(unloaded.isEmpty ? "none" : unloaded.joined(separator: ", "))")
+        case "snapshot-window":
+            snapshotWindow(of: browser, name: argument)
+        default:
+            break
+        }
+    }
+
+    /// Every column of the window's row, as check-columns describes.
+    private static func checkColumns(of window: TabWindowModel, layout: PanoramaLayout) async {
+        guard window.isPanorama else { return check("columns", false, detail: "not in panorama") }
+        let visible = window.visiblePanoramaColumns
+        let live = window.tabs.indices.filter { window.isShowing(window.tabs[$0]) }
+        let liveSpan = (live.first ?? 0)...(live.last ?? -1)
+        let isCapped = visible.allSatisfy { live.contains($0) } && live.count == liveSpan.count
+            && live.count <= visible.count + 2 * layout.liveMargin
+        check("columns-live", !visible.isEmpty && isCapped, detail: "\(window.tabs.count) columns, on screen \(visible), live \(live)")
+        for (index, browser) in window.tabs.enumerated() {
+            guard let view = browser.pageView else {
+                check("column-\(index)", false, detail: "no page view")
+                continue
+            }
+            let name = "column-\(index)"
+            if !window.isShowing(browser) {
+                let state = await evaluate("return document.visibilityState;", browser: browser)
+                // An unloaded tab has no page to ask.
+                let isHiddenToPage = state == "hidden" || (browser.isUnloaded && state == nil)
+                check(name, view.isHidden && isHiddenToPage, detail: "not live: view \(view.isHidden ? "hidden" : "shown"), page \(state ?? "no answer")")
+                continue
+            }
+            // A column's size reaches the page a moment after the layout (PageUIView.layoutSubviews).
+            func sized() -> Bool {
+                abs(view.bounds.width - layout.columnWidth) <= 1 && abs(browser.engine.lastWidth - view.bounds.width) <= 1
+                    && abs(browser.engine.lastHeight - view.bounds.height) <= 1
+            }
+            for _ in 0..<30 where !sized() {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let before = view.presentedFrameCount
+            let answer = await evaluate("document.documentElement.style.outline = (document.documentElement.style.outline ? '' : '1px solid rgba(0,0,0,0.01)'); return innerWidth + ' ' + innerHeight + ' ' + document.visibilityState;", browser: browser) ?? "no answer"
+            for _ in 0..<30 where view.presentedFrameCount == before {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let parts = answer.split(separator: " ")
+            let pageWidth = parts.first.flatMap { Double($0) } ?? -1
+            let isLaidOut = abs(pageWidth * browser.zoomLevel - layout.columnWidth) <= 2
+            let isVisible = parts.count == 3 && parts[2] == "visible"
+            let frames = view.presentedFrameCount - before
+            let onScreen = view.window != nil && view.fadedAncestors().isEmpty
+            check(name, sized() && isLaidOut && isVisible && frames > 0 && onScreen,
+                  detail: String(format: "live: view %.0fx%.0f, engine %.0fx%.0f, page %@ at zoom %.1f, %ld new frames, %@", view.bounds.width, view.bounds.height,
+                                 browser.engine.lastWidth, browser.engine.lastHeight, answer, browser.zoomLevel, frames,
+                                 onScreen ? "on screen" : "hidden by \(view.fadedAncestors().joined(separator: ", "))"))
+        }
+    }
+
+    /// The window the tab's page view is in, drawn, to Documents/<name>.png: the whole row of a panorama, which the
+    /// simulator's fixed view may not take in.
+    private static func snapshotWindow(of browser: Browser, name: String) {
+        guard !name.isEmpty, name.count <= 64, name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
+            return log("[script] refused the snapshot name \(name)")
+        }
+        guard let window = browser.pageView?.window else { return log("[script] the tab's page view is in no window") }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { context in
+            UIColor.darkGray.setFill()
+            context.fill(window.bounds)
+            window.layer.render(in: context.cgContext)
+        }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = documents.appendingPathComponent("\(name).png")
+        guard let data = image.pngData(), (try? data.write(to: url)) != nil else { return log("[script] cannot write \(url.path)") }
+        log("[script] window snapshot \(Int(window.bounds.width))x\(Int(window.bounds.height)) to \(url.path)")
     }
 
     // A launch from the run scripts sets this to a secret of the run, and every line written here starts with it, so
@@ -492,6 +672,16 @@ enum UIScript {
             await logTargets(browser: browser)
         case "check-targets":
             await checkTargets(expression: rest, browser: browser)
+        case "tap-page":
+            guard numbers.count == 2, let view = browser.pageView else { return log("[script] tap-page needs x y") }
+            view.didInteract?()
+            view.tap(at: CGPoint(x: numbers[0], y: numbers[1]))
+        case "check-dialog-shown":
+            for _ in 0..<20 where browser.dialog == nil {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            check("dialog-shown", browser.dialog != nil && browser.isSelected,
+                  detail: "dialog \(browser.dialog.map { "up: \($0.message)" } ?? "none"), tab \(browser.isSelected ? "in front" : "not in front")")
         case "tap-target":
             let frames = browser.pageView?.shownTargetFrames ?? []
             guard let index = numbers.first.map(Int.init), frames.indices.contains(index) else {

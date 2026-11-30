@@ -8,19 +8,35 @@ struct PageView: UIViewRepresentable {
     let browser: Browser
     /// Whether the page is the one its window shows; the others are hidden, in the view itself (BrowserWindow).
     let isShown: Bool
+    /// Whether the page is a column of a panorama (Panorama.swift), where the row scrolls sideways and the page only
+    /// up and down.
+    var isInPanorama = false
+
+    /// The corners of a page in a panorama's column; a page that fills its window has the window's own.
+    static let panoramaCornerRadius: CGFloat = 24
 
     // The tab's own view, made once by the tab: a tab that moves to another window brings it, so its page goes on
-    // showing without a reload (Browser.pageView).
+    // showing without a reload (Browser.pageView). A window going into panorama or out of it moves it the same way,
+    // from the window's stack of pages to a column of its row and back.
     func makeUIView(context: Context) -> PageUIView {
         let view = browser.pageView!
         view.removeFromSuperview()
         view.isHidden = !isShown
+        apply(to: view)
         return view
     }
 
     func updateUIView(_ view: PageUIView, context: Context) {
         if view.isHidden == isShown {
             view.isHidden = !isShown
+        }
+        apply(to: view)
+    }
+
+    private func apply(to view: PageUIView) {
+        if view.isInPanorama != isInPanorama {
+            view.isInPanorama = isInPanorama
+            view.layer.cornerRadius = isInPanorama ? Self.panoramaCornerRadius : 0
         }
     }
 }
@@ -84,6 +100,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         pan.maximumNumberOfTouches = 1
         pan.delegate = self
         addGestureRecognizer(pan)
+        scrollPan = pan
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(didPinch(_:)))
         pinch.delegate = self
         addGestureRecognizer(pinch)
@@ -441,8 +458,40 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     // as a pinch begins: a pinch then does not scroll it to keep its focus still either.
     private var pageLocksScroll = false
 
+    // MARK: Panorama
+
+    /// Whether the view is a column of a panorama's row, which scrolls sideways (Panorama.swift).
+    var isInPanorama = false
+    /// The page's own pan, which scrolls the page.
+    private weak var scrollPan: UIPanGestureRecognizer?
+
+    /// The row's sideways scroll, if the pan is one: the scroll view's own pan, on a view this page is inside.
+    private func isRowPan(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard recognizer is UIPanGestureRecognizer, let view = recognizer.view as? UIScrollView else { return false }
+        return isDescendant(of: view)
+    }
+
+    // In a panorama a pinch drag on the page scrolls the page when it goes mostly up or down, and the row when it goes
+    // mostly sideways: the page's pan begins only for the first, and the row's waits for it to fail. Out of panorama
+    // the page takes every pan, as before.
+    override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard isInPanorama, let pan = recognizer as? UIPanGestureRecognizer, pan === scrollPan else {
+            return super.gestureRecognizerShouldBegin(recognizer)
+        }
+        let velocity = pan.velocity(in: self)
+        return abs(velocity.y) >= abs(velocity.x)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        isInPanorama && gestureRecognizer === scrollPan && isRowPan(other)
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        true
+        // A page in a panorama never scrolls with the row at once: a drag up the page would drift the row sideways.
+        if isInPanorama && isRowPan(other) {
+            return false
+        }
+        return true
     }
 
     @objc private func didPinch(_ recognizer: UIPinchGestureRecognizer) {

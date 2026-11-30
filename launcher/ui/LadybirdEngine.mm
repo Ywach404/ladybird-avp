@@ -66,8 +66,6 @@
 - (void)abandonScripts;
 @property (nonatomic) BOOL usesEngineDelegate;
 @property (nonatomic) BOOL isDestroyed;
-@property (nonatomic, readonly) double lastWidth;
-@property (nonatomic, readonly) double lastHeight;
 @property (nonatomic, readonly) double lastScale;
 @property (nonatomic, readwrite) BOOL isStarted;
 @property (nonatomic, readwrite) BOOL isUnloaded;

@@ -15,6 +15,7 @@ struct BrowserToolbar: View {
             navigationButtons
             addressField
             zoomButtons
+            ControlButton(control: browser.panoramaControl)
             ControlButton(control: browser.newWindowControl)
         }
         .padding(12)
@@ -106,9 +107,16 @@ struct ControlButton: View {
         }
         .labelStyle(.iconOnly)
         .buttonBorderShape(.circle)
+        // A control that is on shows it as a toggle does, with its circle lit.
+        .background {
+            if control.isOn == true {
+                Circle().fill(.tint.opacity(0.35))
+            }
+        }
         .hoverOutline(.circle)
         .disabled(!control.isEnabled)
         .help(control.label)
+        .accessibilityValue(control.isOn.map { $0 ? "On" : "Off" } ?? "")
     }
 }
 

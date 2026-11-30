@@ -28,6 +28,13 @@ struct WindowID: Codable, Hashable, Transferable {
     }
 }
 
+/// A column of a panorama the row is asked to scroll to.
+struct PanoramaScrollRequest: Equatable {
+    var index: Int
+    var isAnimated: Bool
+    var serial: Int
+}
+
 /// One window: its tabs, in the order the tab bar shows them, and the one it shows.
 @MainActor
 @Observable
@@ -70,6 +77,8 @@ final class TabWindowModel {
         tabs.insert(browser, at: min(max(index, 0), tabs.count))
         if select || selected == nil {
             self.select(browser)
+        } else if isPanorama {
+            updateLiveColumns()
         } else {
             browser.setShown(false)
         }
@@ -80,11 +89,138 @@ final class TabWindowModel {
         guard tabs.contains(where: { $0 === browser }) else { return }
         let previous = selected
         selected = browser
+        if isPanorama {
+            // In panorama every live column is shown, the tab in front among them: it is scrolled to, which makes it
+            // live, and nothing else is hidden by the switch.
+            scrollPanorama(to: browser, isAnimated: true)
+            browser.userDidInteract()
+            save()
+            return
+        }
         if previous !== browser {
             previous?.setShown(false)
         }
         browser.setShown(true)
         save()
+    }
+
+    /// Whether the tab's page is on screen: the tab in front, or in panorama, a live column.
+    func isShowing(_ browser: Browser) -> Bool {
+        isPanorama ? liveColumns.contains(browser.id) : browser === selected
+    }
+
+    // MARK: Panorama
+
+    /// Whether the window shows every tab side by side (Panorama.swift) rather than the one in front.
+    private(set) var isPanorama = false
+    /// The tabs whose columns are live in panorama: those on screen and one either side. The rest are hidden.
+    private(set) var liveColumns: Set<UUID> = []
+    /// A column the row is asked to scroll to; a new value each time, so the same column can be asked for again.
+    private(set) var panoramaScrollRequest: PanoramaScrollRequest?
+    /// Where the row is scrolled to and how wide it is, as the row last reported.
+    @ObservationIgnored private var panoramaScroll = PanoramaScroll(offset: 0, viewportWidth: 0)
+    /// The window's size before panorama widened it, to go back to.
+    @ObservationIgnored private(set) var sizeBeforePanorama: CGSize?
+    @ObservationIgnored private var panoramaRequests = 0
+    let panoramaLayout = PanoramaLayout.flat
+
+    func togglePanorama() {
+        if isPanorama {
+            leavePanorama(showing: selected)
+        } else {
+            enterPanorama()
+        }
+    }
+
+    /// Shows every tab side by side, in a window widened for them: the same page views, so nothing reloads.
+    func enterPanorama() {
+        guard !isPanorama, !tabs.isEmpty else { return }
+        let scene = PanoramaWindow.scene(of: self)
+        let size = scene.map(PanoramaWindow.size(of:))
+        sizeBeforePanorama = size
+        isPanorama = true
+        // Until the row reports where it is, the columns live are those about the tab in front, in the window as wide as
+        // it will be asked to be.
+        let width = panoramaLayout.windowWidth(columns: tabs.count)
+        panoramaScroll = PanoramaScroll(offset: 0, viewportWidth: width)
+        if let selected {
+            scrollPanorama(to: selected, isAnimated: false)
+        } else {
+            updateLiveColumns()
+        }
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama on, \(tabs.count) tabs")
+        if let scene, let size {
+            PanoramaWindow.request(CGSize(width: width, height: size.height), of: scene, for: "panorama")
+        }
+    }
+
+    /// Back to the one tab in front (the given one, if it is still here), in the window at the size it had before.
+    func leavePanorama(showing browser: Browser?) {
+        guard isPanorama else { return }
+        isPanorama = false
+        liveColumns = []
+        panoramaScrollRequest = nil
+        if let browser, tabs.contains(where: { $0 === browser }) {
+            selected = browser
+        }
+        for tab in tabs where tab !== selected {
+            tab.setShown(false)
+        }
+        selected?.setShown(true)
+        save()
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama off, tab \(selected?.engine.identifier ?? -1) in front")
+        if let size = sizeBeforePanorama, let scene = PanoramaWindow.scene(of: self) {
+            PanoramaWindow.request(size, of: scene, for: "panorama ended")
+        }
+        sizeBeforePanorama = nil
+    }
+
+    /// A tap, a drag or a pinch on a column's page: that tab is the one in use, so the toolbar, the page's dialogs and
+    /// the keyboard are its own, and the row stays where it is. A page in a column that is not the tab in front would
+    /// otherwise open an alert or a select that nothing shows, and wait for it.
+    func pageWasUsed(_ browser: Browser) {
+        guard isPanorama, selected !== browser, tabs.contains(where: { $0 === browser }) else { return }
+        selected = browser
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama column of tab \(browser.engine.identifier) used; it is in front")
+        save()
+    }
+
+    /// Asks the row to bring the tab's column to the middle, and makes the columns about it live now rather than when
+    /// the row reports its scroll.
+    func scrollPanorama(to browser: Browser, isAnimated: Bool) {
+        guard isPanorama, let index = tabs.firstIndex(where: { $0 === browser }) else { return }
+        panoramaRequests += 1
+        panoramaScrollRequest = PanoramaScrollRequest(index: index, isAnimated: isAnimated, serial: panoramaRequests)
+        let width = panoramaScroll.viewportWidth
+        panoramaScroll.offset = panoramaLayout.offset(centering: index, viewportWidth: width, count: tabs.count)
+        updateLiveColumns()
+    }
+
+    /// The row scrolled, or its window changed width.
+    func panoramaDidScroll(to offset: CGFloat, viewportWidth: CGFloat) {
+        guard isPanorama else { return }
+        panoramaScroll = PanoramaScroll(offset: offset, viewportWidth: viewportWidth)
+        updateLiveColumns()
+    }
+
+    /// The columns on screen now, as the row last reported, by index.
+    var visiblePanoramaColumns: Range<Int> {
+        panoramaLayout.visibleColumns(offset: panoramaScroll.offset, viewportWidth: panoramaScroll.viewportWidth, count: tabs.count)
+    }
+
+    /// Makes live the columns on screen and one either side, and hides the rest. A tab the memory guard unloaded comes
+    /// back as its column becomes live, not for as long as it is on screen, so the guard and the row cannot take turns
+    /// with it.
+    private func updateLiveColumns() {
+        guard isPanorama else { return }
+        let range = panoramaLayout.liveColumns(offset: panoramaScroll.offset, viewportWidth: panoramaScroll.viewportWidth, count: tabs.count)
+        let live = Set(range.map { tabs[$0].id })
+        guard live != liveColumns else { return }
+        liveColumns = live
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama columns \(range.lowerBound)..<\(range.upperBound) live of \(tabs.count)")
+        for tab in tabs where tab.isShownToPage != live.contains(tab.id) {
+            tab.setShown(live.contains(tab.id))
+        }
     }
 
     /// Takes the tab out of this window without ending it, for another window to take in. The window closes if it was
@@ -101,6 +237,10 @@ final class TabWindowModel {
                 select(tabs[min(index, tabs.count - 1)])
             }
         }
+        if isPanorama {
+            liveColumns.remove(browser.id)
+            updateLiveColumns()
+        }
         save()
         if tabs.isEmpty {
             Tabs.shared.closeWhenDragAllows(self)
@@ -116,6 +256,7 @@ final class TabWindowModel {
         tabs.remove(at: from)
         tabs.insert(browser, at: to)
         UIScript.log("[ui] window \(Tabs.shared.index(of: self)): tab \(browser.engine.identifier) moved from \(from) to \(to)")
+        updateLiveColumns()
         save()
     }
 
@@ -469,7 +610,8 @@ final class Tabs {
     /// Asks for the tab's new window on the side of its old one the drag was let go of on (WindowPlacements): where the
     /// pinch let go is not a place visionOS can open a window at. Trailing when the drag's last place is unknown.
     private func requestPlacement(for browser: Browser, in window: TabWindowModel) {
-        let windowSize = window.selected?.pageView?.bounds.size ?? .zero
+        // The window's own size, not the page's: in panorama a page is one column of it.
+        let windowSize = window.selected?.pageView?.window?.bounds.size ?? .zero
         var side = WindowSide.trailing
         var how = "no drag location heard"
         let frame = window.tabFrames[browser.id]
@@ -701,8 +843,8 @@ final class Tabs {
         }
     }
 
-    /// Unloads the least recently used tab, if the app is over its budget: first among the tabs no window shows, then
-    /// among the shown ones, never the one in use. Answers the tab it unloaded.
+    /// Unloads the least recently used tab, if the app is over its budget: first among the tabs no window shows (in
+    /// front, or in a live column of a panorama), then among the shown ones, never the one in use. Answers the tab it unloaded.
     @discardableResult
     func checkMemory() -> Browser? {
         let footprint = LBEngine.footprintMegabytes
@@ -712,7 +854,8 @@ final class Tabs {
         let all = browsers
         let newest = all.max(by: { $0.lastUsed < $1.lastUsed })
         let candidates = all.filter { $0 !== newest && $0.engine.isStarted && !$0.isUnloaded }
-        let background = candidates.filter { !$0.isSelected }
+        // A tab on screen, in front or in a live column of a panorama, goes only when no other can.
+        let background = candidates.filter { !($0.window?.isShowing($0) ?? false) }
         guard let victim = (background.isEmpty ? candidates : background).min(by: { $0.lastUsed < $1.lastUsed }) else { return nil }
         UIScript.log(String(format: "[ui] memory guard: footprint %.0f MB, limit %.0f MB, headroom %.0f MB; unloading tab %ld (%@)",
                             footprint, limitMegabytes, headroom, victim.engine.identifier, victim.url))

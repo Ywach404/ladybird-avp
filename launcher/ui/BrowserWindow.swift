@@ -9,21 +9,30 @@ struct BrowserWindow: View {
     var body: some View {
         // Every tab's page view stays in the window, the one the window shows on top: a tab switch swaps which page is
         // seen, and the others keep their frame, zoom, scroll and targets for when they come back. A hidden page takes
-        // no taps and lights no targets.
-        ZStack {
-            ForEach(window.tabs, id: \.id) { browser in
-                let isShown = browser === window.selected
-                // Shown or hidden by the page view itself (isHidden), not by an opacity here: SwiftUI puts a page view
-                // with an opacity inside a _UIInheritedView of that alpha, and on the headset (e507f53) a tab dropped
-                // on another window's page came in under one left at alpha 0, its page the window's glass until a tab
-                // switch set it again. The simulator shows the same wrapper at 0 over a tab in the background.
-                PageView(browser: browser, isShown: isShown)
-                    .allowsHitTesting(isShown)
-                    .accessibilityHidden(!isShown)
-                    // A page comes and goes at once, never in a fade, whatever animation the change that moved it had.
-                    .transition(.identity)
+        // no taps and lights no targets. In panorama the same page views are the columns of a row instead.
+        Group {
+            if window.isPanorama {
+                PanoramaView(window: window)
+            } else {
+                ZStack {
+                    ForEach(window.tabs, id: \.id) { browser in
+                        let isShown = browser === window.selected
+                        // Shown or hidden by the page view itself (isHidden), not by an opacity here: SwiftUI puts a page
+                        // view with an opacity inside a _UIInheritedView of that alpha, and on the headset (e507f53) a tab
+                        // dropped on another window's page came in under one left at alpha 0, its page the window's glass
+                        // until a tab switch set it again. The simulator shows the same wrapper at 0 over a tab in the
+                        // background.
+                        PageView(browser: browser, isShown: isShown)
+                            .allowsHitTesting(isShown)
+                            .accessibilityHidden(!isShown)
+                            // A page comes and goes at once, never in a fade, whatever animation the change that moved
+                            // it had.
+                            .transition(.identity)
+                    }
+                }
             }
         }
+        .transition(.identity)
         // Nothing in the page area animates, whatever change brought it: the drops animate the tab bar.
         .transaction { $0.animation = nil }
         // A tab of another window let go of anywhere on this one comes in, in front (WindowDropDelegate). The tab bar's

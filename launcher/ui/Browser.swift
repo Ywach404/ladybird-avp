@@ -89,7 +89,9 @@ final class Browser: NSObject, LBEngineDelegate {
             self?.takeKeyboardIfTapLandedOnFocusedField()
         }
         view.didInteract = { [weak self] in
-            self?.userDidInteract()
+            guard let self else { return }
+            self.userDidInteract()
+            self.window?.pageWasUsed(self)
         }
         return view
     }
@@ -103,8 +105,12 @@ final class Browser: NSObject, LBEngineDelegate {
     /// Whether the tab is the one its window shows.
     var isSelected: Bool { window?.selected === self }
 
+    /// Whether the tab's page was last told it is on screen (setShown).
+    @ObservationIgnored private(set) var isShownToPage = false
+
     /// Shows or hides the tab's page: a tab in the background is hidden to its page, as a desktop browser's is.
     func setShown(_ shown: Bool) {
+        isShownToPage = shown
         engine.setVisible(shown)
         if shown {
             userDidInteract()
@@ -318,8 +324,17 @@ final class Browser: NSObject, LBEngineDelegate {
         BrowserControl(label: "New Window", systemImage: "macwindow.badge.plus", isEnabled: window != nil, perform: openNewWindow)
     }
 
+    /// Shows the window's tabs side by side, or brings back the one in front (Panorama.swift).
+    var panoramaControl: BrowserControl {
+        let isOn = window?.isPanorama ?? false
+        return BrowserControl(label: "Panorama", systemImage: isOn ? "rectangle.split.3x1.fill" : "rectangle.split.3x1",
+                              isEnabled: window != nil, isOn: isOn) { [weak self] in
+            self?.window?.togglePanorama()
+        }
+    }
+
     var controls: [BrowserControl] {
-        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl, newTabControl, newWindowControl]
+        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl, panoramaControl, newTabControl, newWindowControl]
     }
 
     func choose(_ identifier: Int) {
@@ -343,6 +358,8 @@ struct BrowserControl: Identifiable {
     var label: String
     var systemImage: String
     var isEnabled: Bool
+    /// Whether a control that toggles is on; nil for one that only acts.
+    var isOn: Bool? = nil
     var perform: () -> Void
 
     var id: String { label }

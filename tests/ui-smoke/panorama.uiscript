@@ -1,0 +1,121 @@
+# Panorama (L3): the ornament's Panorama button shows every tab of the window side by side in a widened window, each
+# column the tab's own page view, laid out at a column's width, visible to its page and painting; one page scrolls
+# without moving the others; new tabs join the row; only the columns on screen and one either side are live, the rest
+# hidden; the memory guard spares live columns, and a tab it unloaded reloads as its column comes into view; the button
+# and a tap on a title both end panorama, with the window and every page back at their size; WebContent stays as it was.
+# A column in use is the tab in front; a link in a column, a tab chosen in the tab bar and a closed column keep the row.
+#
+#   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/panorama.uiscript WAIT_S=300 \
+#       scripts/browser-xrsimulator.sh panorama
+wait 2500
+wait-load
+check-windows 1
+click 200 40
+check-tabs 2
+select-tab 0
+click 200 100
+check-tabs 3
+select-tab 0
+press New Tab
+check-tabs 4
+check-web-content 4
+wait 1500
+tab 0
+select-tab 0
+check-viewport-full
+# On: four columns, every one on screen and live, each laid out at a column's width.
+panorama on
+check-panorama on
+check-window-wide
+check-columns
+check-web-content 4
+snapshot-window panorama-four
+# One page scrolls; the others stay where they were.
+tab 1
+check opened-column document.title === 'tabs #opened'
+scroll 400
+wait 800
+check scrolled-here scrollY > 300
+tab 2
+check blank-column document.title === 'tabs #blank'
+check other-not-scrolled scrollY === 0
+tab 0
+check first-not-scrolled scrollY === 0
+# Off with the button, and on again: the same pages, nothing reloaded.
+check marked (window.marker = 7) === 7
+panorama off
+check-panorama off
+check-window-restored
+check-viewport-full
+check-page-shown shown-after-panorama
+check-web-content 4
+check not-reloaded window.marker === 7
+panorama on
+check-panorama on
+check-window-wide
+check-columns
+# New tabs join the row; the columns past those on screen and one either side are hidden.
+press New Tab
+check-tabs 5
+tab 0
+press New Tab
+check-tabs 6
+check-web-content 6
+check-panorama on
+wait 1500
+panorama-scroll 0
+check-columns
+tab 5
+check-hidden true
+# The memory guard takes a column that is not live first; a tab it unloaded comes back as its column comes into view.
+memory-guard 50
+memory-guard 100000
+check-live-not-unloaded
+unload
+check-unloaded true
+panorama-scroll 5
+check-unloaded false
+check-hidden false
+wait 1500
+wait-load
+check-columns
+check-web-content 6
+snapshot-window panorama-scrolled
+# A column in use is the tab in front: its alert is shown (the window shows only that tab's), and the row stays on.
+panorama-scroll 0
+tab 0
+check armed (document.body.onclick = (e) => { if (e.clientY > 300) alert('column') }, true)
+tap-page 500 500
+check-dialog-shown
+answer ok
+check-selected
+check-panorama on
+# A link opened in a column opens a new column.
+tap-page 200 40
+check-tabs 7
+check-web-content 7
+check-panorama on
+# A tab chosen in the tab bar keeps panorama on and its column live; a live column closed leaves the row.
+select-tab 3
+check-panorama on
+check-hidden false
+close-tab
+check-tabs 6
+check-web-content 6
+check-panorama on
+wait 1000
+check-columns
+# A tap on a title brings that tab to the front and ends panorama.
+panorama-scroll 1
+tab 2
+title-tap
+check-panorama off
+check-selected
+check-window-restored
+check-viewport-full
+check-page-shown shown-after-title-tap
+check front-visible document.visibilityState === 'visible'
+tab 0
+check-hidden true
+check back-hidden document.visibilityState === 'hidden'
+check-web-content 6
