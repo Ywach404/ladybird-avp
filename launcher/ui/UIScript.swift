@@ -148,6 +148,8 @@ enum UIScript {
     private static var current: Browser?
 
     /// Runs the launch's script once, from the first window that asks, which starts as its current tab.
+    private static var markedThreadCount = 0
+
     static func runIfRequested(browser: Browser) {
         guard let script = ProcessInfo.processInfo.environment["LADYBIRD_AVP_UI_SCRIPT"], !script.isEmpty, !hasStarted else { return }
         hasStarted = true
@@ -388,6 +390,37 @@ enum UIScript {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             check("web-content-\(expected)", LBEngine.webContentThreadCount == expected, detail: "\(LBEngine.webContentThreadCount) WebContent threads")
+        case "check-service":
+            // check-service <name> <count>: how many threads of a service run, waiting up to 10 s for the count.
+            let parts = Array(words[1...])
+            guard parts.count == 2, let expected = Int(parts[1]) else {
+                check("service", false, detail: "check-service needs a service name and a count")
+                return true
+            }
+            for _ in 0..<100 where LBEngine.runningServiceCount(parts[0]) != expected {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let running = LBEngine.runningServiceCount(parts[0])
+            check("service-\(parts[0])-\(expected)", running == expected, detail: "\(running) \(parts[0]) threads")
+        case "thread-cpu":
+            log("[script] thread cpu: \(LBEngine.processThreadCPU)")
+            return true
+        case "mark-threads":
+            // The process's thread count now, for check-threads to compare against.
+            markedThreadCount = LBEngine.processThreadCount
+            log("[script] \(markedThreadCount) threads: \(LBEngine.processThreadNames)")
+            return true
+        case "check-threads":
+            // check-threads <slack>: whether the thread count is back to at most the marked one plus the slack, within
+            // 10 s, so that what a closed tab started has ended with it.
+            let slack = number ?? 0
+            for _ in 0..<100 where LBEngine.processThreadCount > markedThreadCount + slack {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let count = LBEngine.processThreadCount
+            log("[script] \(count) threads: \(LBEngine.processThreadNames)")
+            check("threads-back", count <= markedThreadCount + slack, detail: "\(count) threads, \(markedThreadCount) marked, slack \(slack)")
+            return true
         case "use":
             current?.userDidInteract()
         case "memory-guard":
@@ -790,7 +823,12 @@ enum UIScript {
             guard let key = keys[rest] else { return log("[script] unknown key \(rest)") }
             engine.press(key)
         case "load":
-            engine.loadInput(rest)
+            // "bundle:<path>" names a page inside the app, as START_URL does.
+            if rest.hasPrefix("bundle:") {
+                engine.loadInput(Bundle.main.bundleURL.appendingPathComponent(String(rest.dropFirst("bundle:".count))).absoluteString)
+            } else {
+                engine.loadInput(rest)
+            }
         case "back":
             engine.goBack()
         case "forward":
@@ -799,6 +837,15 @@ enum UIScript {
             engine.reload()
         case "snapshot":
             snapshot(browser: browser, name: rest)
+        case "check-frames-change":
+            // check-frames-change <name> <x> <y> <width> <height>: whether the frames shown in that rectangle of the
+            // page (points) change within 3 s, as a playing video's do.
+            var parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { return log("[script] check-frames-change needs a name and a rectangle") }
+            let checkName = parts.removeFirst()
+            let rectangle = parts[0].split(separator: " ").compactMap { Double($0) }.filter { $0.isFinite && abs($0) <= 1e5 }
+            guard rectangle.count == 4 else { return log("[script] check-frames-change needs x y width height") }
+            await checkFramesChange(checkName, CGRect(x: rectangle[0], y: rectangle[1], width: rectangle[2], height: rectangle[3]), browser: browser)
         case "log":
             log("[script] state: url=\(browser.url) title=\(browser.title) loading=\(browser.isLoading) back=\(browser.canGoBack) forward=\(browser.canGoForward) text-input=\(browser.isTextInputActive) dialog=\(String(describing: browser.dialog)) select=\(browser.selectOptions?.count ?? -1)")
         case "answer":
@@ -1152,6 +1199,48 @@ enum UIScript {
         log("[script] targets: collector \(report.elementCount) elements in \(shown.count) views; the page counts \(expected.boxes.count); zoom \(browser.zoomLevel), devicePixelRatio \(expected.ratio)")
         check("targets", missing.isEmpty && report.elementCount == expected.boxes.count,
               detail: "collector \(report.elementCount), page \(expected.boxes.count), centres without a view: \(missing.isEmpty ? "none" : missing.joined(separator: " "))")
+    }
+
+    /// A digest of the pixels of one rectangle (points) of the frame the page view shows, or nil with none shown.
+    private static func digestOfShownFrame(in rectangle: CGRect, browser: Browser) -> (digest: UInt64, size: CGSize)? {
+        guard let view = browser.pageView, let frame = view.shownFrame, view.bounds.width > 0 else { return nil }
+        let scale = CGFloat(frame.width) / view.bounds.width
+        let pixels = CGRect(x: rectangle.minX * scale, y: rectangle.minY * scale, width: rectangle.width * scale, height: rectangle.height * scale)
+            .integral.intersection(CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+        guard !pixels.isEmpty, let cropped = frame.cropping(to: pixels) else { return nil }
+        let width = cropped.width
+        let height = cropped.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(cropped, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return nil }
+        // FNV-1a: enough to tell two frames apart.
+        var digest: UInt64 = 0xcbf29ce484222325
+        for byte in bytes {
+            digest = (digest ^ UInt64(byte)) &* 0x100000001b3
+        }
+        return (digest, CGSize(width: width, height: height))
+    }
+
+    private static func checkFramesChange(_ name: String, _ rectangle: CGRect, browser: Browser) async {
+        guard let first = digestOfShownFrame(in: rectangle, browser: browser) else {
+            return check(name, false, detail: "no frame shown in \(describe(rectangle))")
+        }
+        var changes = 0
+        var last = first.digest
+        for _ in 0..<15 {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard let next = digestOfShownFrame(in: rectangle, browser: browser) else { continue }
+            if next.digest != last {
+                changes += 1
+                last = next.digest
+            }
+        }
+        check(name, changes >= 2, detail: "\(changes) changes in 3 s over \(Int(first.size.width))x\(Int(first.size.height)) pixels")
     }
 
     private static func snapshot(browser: Browser, name: String) {

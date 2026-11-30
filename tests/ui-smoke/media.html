@@ -1,0 +1,138 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>media smoke</title>
+<style>
+  body { margin: 0; font: 16px -apple-system, sans-serif; background: #fff; }
+  .at { position: absolute; }
+  video { position: absolute; left: 20px; top: 80px; width: 320px; height: 180px; background: #000; }
+  #mse { left: 360px; }
+  button { height: 40px; font-size: 16px; }
+  #status { position: absolute; left: 20px; top: 280px; width: 700px; white-space: pre-wrap; font-size: 13px; }
+</style>
+</head>
+<body>
+<!--
+  The media checks (tests/ui-smoke/media.uiscript): what canPlayType and isTypeSupported answer, a WebM file (VP9 and
+  Opus) and the same kind of picture and tone as fragmented MP4 through Media Source Extensions, each reaching
+  "playing" with its currentTime moving, and AAC in MP4 in an audio element. The media files are made by
+  scripts/make-media-fixtures.sh: a test pattern and a sine tone, nothing recorded.
+
+  Buttons, in points (the page at 100%):
+    play        x 20..220,  y 20..60
+    pause       x 240..440, y 20..60
+-->
+<button class="at" style="left:20px;top:20px;width:200px" onclick="playAll()">play</button>
+<button class="at" style="left:240px;top:20px;width:200px" onclick="pauseAll()">pause</button>
+<video id="webm" playsinline></video>
+<video id="mse" playsinline></video>
+<div id="status"></div>
+<script src="media/tone-fmp4.js"></script>
+<script>
+const state = {
+    canPlay: {},
+    webm: { playing: false, error: null, played: 0, last: 0 },
+    mse: { playing: false, error: null, opened: false, appended: false, played: 0, last: 0 },
+    aac: { playing: false, error: null, played: 0, last: 0 },
+};
+window.mediaState = state;
+
+const types = {
+    webmVp9Opus: 'video/webm; codecs="vp9, opus"',
+    webmVp8Vorbis: 'video/webm; codecs="vp8, vorbis"',
+    mp4Vp9Opus: 'video/mp4; codecs="vp09.00.10.08, opus"',
+    mp4Av1: 'video/mp4; codecs="av01.0.04M.08"',
+    mp4H264: 'video/mp4; codecs="avc1.42E01E"',
+    mp4Aac: 'audio/mp4; codecs="mp4a.40.2"',
+    oggTheora: 'video/ogg; codecs="theora"',
+};
+const probe = document.createElement('video');
+// A codec no other question names, for a question asked later (the uiscript cannot write a semicolon).
+window.askAboutAnotherCodec = () => probe.canPlayType('video/webm; codecs="av01.0.08M.10"');
+for (const [name, type] of Object.entries(types))
+    state.canPlay[name] = probe.canPlayType(type);
+state.mseSupported = {
+    webmVp9Opus: typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(types.webmVp9Opus),
+    mp4Vp9Opus: typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(types.mp4Vp9Opus),
+    mp4H264: typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(types.mp4H264),
+};
+
+function track(element, entry) {
+    element.addEventListener('playing', () => { entry.playing = true; show(); });
+    element.addEventListener('error', () => { entry.error = element.error ? element.error.code + ' ' + element.error.message : 'error'; show(); });
+    // Seconds played in all, across the loops: a time below the last one is a new loop, played from its start.
+    element.addEventListener('timeupdate', () => {
+        const time = element.currentTime;
+        entry.played += time >= entry.last ? time - entry.last : time;
+        entry.last = time;
+    });
+}
+
+const webm = document.getElementById('webm');
+track(webm, state.webm);
+webm.loop = true;
+webm.src = 'media/tone.webm';
+
+const mse = document.getElementById('mse');
+track(mse, state.mse);
+mse.loop = true;
+if (typeof MediaSource !== 'undefined') {
+    const source = new MediaSource();
+    mse.src = URL.createObjectURL(source);
+    source.addEventListener('sourceopen', async () => {
+        state.mse.opened = true;
+        try {
+            const buffer = source.addSourceBuffer(types.mp4Vp9Opus);
+            const bytes = Uint8Array.fromBase64(window.toneFmp4Base64);
+            buffer.addEventListener('updateend', () => {
+                state.mse.appended = true;
+                if (source.readyState === 'open')
+                    source.endOfStream();
+                show();
+            }, { once: true });
+            buffer.appendBuffer(bytes);
+        } catch (e) {
+            state.mse.error = 'append: ' + e.name + ' ' + e.message;
+            show();
+        }
+    });
+}
+
+const aac = new Audio();
+track(aac, state.aac);
+aac.loop = true;
+aac.src = 'media/tone-aac.m4a';
+
+function start(element, entry) {
+    element.play().catch(e => { entry.error = 'play: ' + e.name; show(); });
+}
+function playAll() {
+    start(webm, state.webm);
+    start(mse, state.mse);
+    start(aac, state.aac);
+}
+function pauseAll() {
+    webm.pause();
+    mse.pause();
+    aac.pause();
+}
+
+// mark(name) notes how much has played, and playedSinceMark(name) how much has played since.
+const marks = {};
+window.mark = name => { marks[name] = state[name].played; return true; };
+window.playedSinceMark = name => state[name].played - (marks[name] ?? 0);
+
+function show() {
+    document.getElementById('status').textContent = JSON.stringify({
+        canPlay: state.canPlay, mse: state.mseSupported,
+        webm: { playing: state.webm.playing, error: state.webm.error, t: webm.currentTime.toFixed(2) },
+        mseVideo: { opened: state.mse.opened, appended: state.mse.appended, playing: state.mse.playing, error: state.mse.error, t: mse.currentTime.toFixed(2) },
+        aac: { playing: state.aac.playing, error: state.aac.error, t: aac.currentTime.toFixed(2) },
+    }, null, 1);
+}
+setInterval(show, 500);
+show();
+</script>
+</body>
+</html>

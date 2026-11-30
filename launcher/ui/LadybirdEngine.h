@@ -160,6 +160,17 @@ NS_SWIFT_UI_ACTOR
 @property (class, nonatomic, readonly) double availableMemoryMegabytes;
 // How many WebContent threads run now, from start to end. Any thread.
 @property (class, nonatomic, readonly) NSInteger webContentThreadCount;
+// How many threads of the named service (WebContent, MediaServer, AudioServer, ...) run now. Any thread.
++ (NSInteger)runningServiceCount:(NSString*)name;
+// How many threads the process has now, leaving out the process-wide pools that start once, when first needed, and
+// stay (LibGC's "GC marker" threads and its "DecommitWorker"), so that a count taken before a page's first collection
+// compares with one after it.
+@property (class, nonatomic, readonly) NSInteger processThreadCount;
+// The process's threads by name, "name xcount" each, for a log line.
+@property (class, nonatomic, readonly) NSString* processThreadNames;
+// The process's threads by name with the share of a core each used lately (the kernel's decaying average), busiest
+// first, those under 1 percent left out.
+@property (class, nonatomic, readonly) NSString* processThreadCPU;
 
 // The calls below drive the first view.
 

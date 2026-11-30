@@ -1,0 +1,106 @@
+# Media (L3): what canPlayType and MediaSource.isTypeSupported answer; a WebM file (VP9 and Opus), fragmented MP4
+# (VP9 and Opus) through Media Source Extensions and AAC in MP4 each reach "playing" with their time moving; the two
+# videos' frames reach the page view; the MediaServer, AudioServer and VideoDecoderServer threads run. Then a second
+# tab plays the page with media services of its own and is closed mid playback, the first still playing; and the
+# first tab, whose MediaServer brokers the VideoDecoderServer, is closed mid playback while a third plays, which
+# still plays and still gets answers about codecs. scripts/media-smoke-xrsimulator.sh runs this and checks the log
+# for the audio backend's line.
+#
+#   START_URL=bundle:ui-smoke/media.html UI_SCRIPT_FILE=tests/ui-smoke/media.uiscript WAIT_S=180 \
+#       scripts/browser-xrsimulator.sh media
+wait 2500
+wait-load
+zoom reset
+wait 500
+check can-play-webm-vp9-opus mediaState.canPlay.webmVp9Opus === 'probably'
+check can-play-webm-vp8-vorbis mediaState.canPlay.webmVp8Vorbis === 'probably'
+check can-play-mp4-vp9-opus mediaState.canPlay.mp4Vp9Opus === 'probably'
+check can-play-mp4-av1 mediaState.canPlay.mp4Av1 === 'probably'
+check can-play-mp4-aac mediaState.canPlay.mp4Aac === 'probably'
+check no-h264-yet mediaState.canPlay.mp4H264 === ''
+check mse-webm-vp9-opus mediaState.mseSupported.webmVp9Opus === true
+check mse-mp4-vp9-opus mediaState.mseSupported.mp4Vp9Opus === true
+check mse-no-h264-yet mediaState.mseSupported.mp4H264 === false
+check-service MediaServer 1
+click 120 40
+wait 3000
+check webm-playing mediaState.webm.playing && mediaState.webm.error === null
+check mse-appended mediaState.mse.appended === true
+check mse-playing mediaState.mse.playing && mediaState.mse.error === null
+check aac-playing mediaState.aac.playing && mediaState.aac.error === null
+js return mark('webm') && mark('mse') && mark('aac')
+wait 2000
+check webm-time-advances playedSinceMark('webm') >= 1.5
+check mse-time-advances playedSinceMark('mse') >= 1.5
+check aac-time-advances playedSinceMark('aac') >= 1.5
+check-frames-change webm-frames 20 80 320 180
+check-frames-change mse-frames 360 80 320 180
+check-service AudioServer 1
+check-service VideoDecoderServer 1
+snapshot playing
+# The threads of one tab playing, against which the closes below are measured: a closed tab's WebContent, MediaServer,
+# AudioServer, their decoder, pump and audio threads go with it.
+mark-threads
+# A second tab, closed mid playback.
+press New Tab
+check-tabs 2
+tab 1
+wait 1500
+load bundle:ui-smoke/media.html
+wait 2000
+wait-load
+click 120 40
+wait 3000
+check second-webm-playing mediaState.webm.playing && mediaState.webm.error === null
+js return mark('webm')
+wait 2000
+check second-webm-time-advances playedSinceMark('webm') >= 1.5
+check-service MediaServer 2
+check-service AudioServer 2
+check-service VideoDecoderServer 1
+close-tab
+check-tabs 1
+check-web-content 1
+check-service MediaServer 1
+check-service AudioServer 1
+check-threads 2
+tab 0
+check-selected
+js return mark('webm')
+wait 2000
+check first-still-plays playedSinceMark('webm') >= 1.5
+check-frames-change frames-after-close 20 80 320 180
+# A third tab plays while the first, whose MediaServer brokers the VideoDecoderServer, is closed.
+press New Tab
+check-tabs 2
+tab 1
+wait 1500
+load bundle:ui-smoke/media.html
+wait 2000
+wait-load
+click 120 40
+wait 3000
+check third-webm-playing mediaState.webm.playing && mediaState.webm.error === null
+tab 0
+close-tab
+check-tabs 1
+check-web-content 1
+check-service MediaServer 1
+check-service AudioServer 1
+check-threads 2
+tab 0
+check-selected
+js return mark('webm') && mark('aac')
+wait 2000
+check third-still-plays playedSinceMark('webm') >= 1.5
+check third-audio-still-plays playedSinceMark('aac') >= 1.5
+check-frames-change third-frames 20 80 320 180
+check codec-answer-after-broker-closed askAboutAnotherCodec() === 'probably'
+check-service VideoDecoderServer 1
+snapshot third
+# Pausing stops the time.
+click 340 40
+wait 800
+js return mark('webm')
+wait 1500
+check paused-time-stops playedSinceMark('webm') < 0.1

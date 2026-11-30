@@ -27,6 +27,9 @@
 #   LADYBIRD_AVP_SCALE=n           pixels per point instead of the window's.
 #   WINDOW_HEIGHT=n                the window's height in points (default 860), lower to
 #                                  get the ornament into the simulator's screenshot.
+#   TSAN=1 / ASAN=1                the app built with ThreadSanitizer or
+#                                  AddressSanitizer (build/app-xrsimulator-tsan,
+#                                  -asan); a report in the log fails the run.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,14 +38,19 @@ if [ -n "${UI_SCRIPT_FILE:-}" ]; then
 fi
 NAME=${1:-session}
 STAGE=$ROOT/build/app-xrsimulator
+if [ "${TSAN:-0}" = 1 ]; then
+    STAGE=$STAGE-tsan
+elif [ "${ASAN:-0}" = 1 ]; then
+    STAGE=$STAGE-asan
+fi
 RENDERS=$ROOT/renders
 WAIT_S=${WAIT_S:-30}
 BUNDLE_ID=local.port.ladybird
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    PLATFORM=xrsimulator "$ROOT/scripts/build-app.sh"
+    PLATFORM=xrsimulator TSAN=${TSAN:-0} ASAN=${ASAN:-0} "$ROOT/scripts/build-app.sh"
 else
-    PLATFORM=xrsimulator SKIP_BUILD=1 "$ROOT/scripts/build-app.sh" > /dev/null
+    PLATFORM=xrsimulator TSAN=${TSAN:-0} ASAN=${ASAN:-0} SKIP_BUILD=1 "$ROOT/scripts/build-app.sh" > /dev/null
 fi
 
 UDID=${2:-$(xcrun simctl list devices booted | sed -n 's/.*Apple Vision Pro (\([0-9A-F-]*\)) (Booted).*/\1/p' | head -1)}
@@ -130,4 +138,10 @@ if ! pgrep -f "$UDID/.*ladybird-avp.app/ladybird-avp" > /dev/null; then
     status=1
 fi
 [ "$failed" -eq 0 ] || status=1
+# As scripts/multi-view-smoke-xrsimulator.sh counts them: TSan's warning, and ASan's "==pid==ERROR" header.
+reports=$(grep -acE 'WARNING: ThreadSanitizer|^==[0-9]+==ERROR: AddressSanitizer' "$STAGE/$NAME.log" || true)
+if [ "${TSAN:-0}" = 1 ] || [ "${ASAN:-0}" = 1 ]; then
+    echo "$NAME: sanitizer reports: $reports"
+    [ "$reports" -eq 0 ] || status=1
+fi
 exit $status

@@ -792,6 +792,7 @@ void destroy_view(u64 view_id)
 ErrorOr<void> run_hub()
 {
     LadybirdAVP::install_in_process_service_launcher();
+    LadybirdAVP::set_audio_output_to_the_platform(true);
 
     // Headless, as upstream's terminal view is: views the app shows itself, with no Qt UI process for the Hub to
     // connect to. A headless Hub keeps cookies and history in its database but does not restore sessions.
@@ -1176,6 +1177,87 @@ ErrorOr<void> run_hub()
 + (NSInteger)webContentThreadCount
 {
     return static_cast<NSInteger>(LadybirdAVP::running_service_count("WebContent"sv));
+}
+
++ (NSInteger)processThreadCount
+{
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS)
+        return -1;
+    NSInteger counted = 0;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        thread_extended_info_data_t info {};
+        mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+        bool is_lazy_pool = false;
+        if (thread_info(threads[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info), &info_count) == KERN_SUCCESS) {
+            StringView name { info.pth_name, strnlen(info.pth_name, sizeof(info.pth_name)) };
+            is_lazy_pool = name.starts_with("GC marker"sv) || name == "DecommitWorker"sv;
+        }
+        if (!is_lazy_pool)
+            ++counted;
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_act_t));
+    return counted;
+}
+
++ (NSString*)processThreadNames
+{
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS)
+        return @"";
+    NSCountedSet* names = [NSCountedSet set];
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        thread_extended_info_data_t info {};
+        mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info), &info_count) == KERN_SUCCESS)
+            [names addObject:info.pth_name[0] ? [NSString stringWithUTF8String:info.pth_name] : @"(unnamed)"];
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_act_t));
+    NSMutableArray* parts = [NSMutableArray array];
+    for (NSString* name in [names.allObjects sortedArrayUsingSelector:@selector(compare:)])
+        [parts addObject:[NSString stringWithFormat:@"%@ x%lu", name, static_cast<unsigned long>([names countForObject:name])]];
+    return [parts componentsJoinedByString:@", "];
+}
+
++ (NSString*)processThreadCPU
+{
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS)
+        return @"";
+    NSMutableDictionary<NSString*, NSNumber*>* usage = [NSMutableDictionary dictionary];
+    double total = 0;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        thread_extended_info_data_t info {};
+        mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info), &info_count) == KERN_SUCCESS) {
+            NSString* name = info.pth_name[0] ? [NSString stringWithUTF8String:info.pth_name] : @"(unnamed)";
+            double percent = 100.0 * info.pth_cpu_usage / TH_USAGE_SCALE;
+            usage[name] = @(usage[name].doubleValue + percent);
+            total += percent;
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(thread_act_t));
+    NSArray* names = [usage keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber* a, NSNumber* b) { return [b compare:a]; }];
+    NSMutableArray* parts = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"total %.0f%%", total]];
+    for (NSString* name in names) {
+        if (usage[name].doubleValue >= 1.0)
+            [parts addObject:[NSString stringWithFormat:@"%@ %.0f%%", name, usage[name].doubleValue]];
+    }
+    return [parts componentsJoinedByString:@", "];
+}
+
++ (NSInteger)runningServiceCount:(NSString*)name
+{
+    char const* characters = name.UTF8String;
+    if (!characters)
+        return 0;
+    return static_cast<NSInteger>(LadybirdAVP::running_service_count(StringView { characters, strlen(characters) }));
 }
 
 - (void)startWithURL:(NSString*)url width:(double)width height:(double)height scale:(double)scale

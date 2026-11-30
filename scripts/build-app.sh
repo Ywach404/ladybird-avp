@@ -23,7 +23,8 @@
 #
 # Output: build/app-$PLATFORM/ladybird-avp.app. The bundle carries Ladybird's
 # own resources (BSD 2-Clause, from the pinned checkout), the start page and
-# the two smoke pages from this repository, and nothing else.
+# the smoke pages from this repository, the synthetic media the media smoke
+# page plays (scripts/make-media-fixtures.sh), and nothing else.
 #
 # The bundle identifier is neutral on purpose: no person's name or domain.
 set -eu
@@ -79,6 +80,7 @@ cp -R "$SRC/Base/res/" "$APP/share/Lagom/"
 cp -R "$ROOT/launcher/ui/start/" "$APP/start/"
 cp -R "$ROOT/tests/render-smoke/" "$APP/render-smoke/"
 cp -R "$ROOT/tests/ui-smoke/" "$APP/ui-smoke/"
+"$ROOT/scripts/make-media-fixtures.sh" "$APP/ui-smoke/media"
 case $PLATFORM in
     xrsimulator) SUPPORTED=XRSimulator ;;
     xros) SUPPORTED=XROS ;;
