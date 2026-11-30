@@ -16,6 +16,9 @@ struct BrowserToolbar: View {
             addressField
             zoomButtons
             ControlButton(control: browser.panoramaControl)
+            if browser.window?.isPanorama == true {
+                ControlButton(control: browser.panoramaWidthControl)
+            }
             ControlButton(control: browser.newWindowControl)
         }
         .padding(12)

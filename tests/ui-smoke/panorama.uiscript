@@ -4,6 +4,10 @@
 # hidden; the memory guard spares live columns, and a tab it unloaded reloads as its column comes into view; the button
 # and a tap on a title both end panorama, with the window and every page back at their size; WebContent stays as it was.
 # A column in use is the tab in front; a link in a column, a tab chosen in the tab bar and a closed column keep the row.
+# Columns are narrow (600 points, pages laid out 600 CSS pixels wide) unless Wide Columns is on (1000), a choice the app
+# keeps; the row bends round the viewer, every live column turned and placed on the circle for the row's scroll, a hit
+# test on it reaching its page; the flat row is still there; the scroll indicator shows while the row moves and goes
+# 1.5 s after it stops.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/panorama.uiscript WAIT_S=300 \
 #       scripts/browser-xrsimulator.sh panorama
@@ -23,13 +27,31 @@ wait 1500
 tab 0
 select-tab 0
 check-viewport-full
-# On: four columns, every one on screen and live, each laid out at a column's width.
+# On: four narrow columns on a curve, every one on screen and live, each laid out at a column's width.
+panorama-width forget
 panorama on
 check-panorama on
+check-panorama-width narrow
 check-window-wide
 check-columns
+check-curve
 check-web-content 4
+# The flat row, which the app draws into a picture (a turned column it cannot), and back to the curve.
+panorama-shape flat
+check-columns
+check-curve
 snapshot-window panorama-four
+panorama-shape curved
+# Wide columns, kept for the app, and narrow again.
+press Wide Columns
+wait 1500
+check-panorama-width wide
+check-columns
+check-curve
+panorama-width narrow
+check-panorama-width narrow
+check-columns
+check-curve
 # One page scrolls; the others stay where they were.
 tab 1
 check opened-column document.title === 'tabs #opened'
@@ -60,12 +82,31 @@ check-tabs 5
 tab 0
 press New Tab
 check-tabs 6
-check-web-content 6
+tab 0
+press New Tab
+tab 0
+press New Tab
+check-tabs 8
+check-web-content 8
 check-panorama on
 wait 1500
 panorama-scroll 0
 check-columns
-tab 5
+check-curve
+# Eight narrow columns do not fit: the indicator went once the row was still, and comes back while it moves, with the
+# columns moving along the arc.
+check-indicator hidden
+panorama-scroll 3
+check-indicator shown
+check-curve
+wait 2000
+check-indicator hidden
+panorama-scroll 0
+check-indicator shown
+check-curve
+# For the log: which column a hit test finds across the window, at mid height.
+hit-scan 600 0 2700 20
+tab 7
 check-hidden true
 # The memory guard takes a column that is not live first; a tab it unloaded comes back as its column comes into view.
 memory-guard 50
@@ -73,14 +114,14 @@ memory-guard 100000
 check-live-not-unloaded
 unload
 check-unloaded true
-panorama-scroll 5
+panorama-scroll 7
 check-unloaded false
 check-hidden false
 wait 1500
 wait-load
 check-columns
-check-web-content 6
-snapshot-window panorama-scrolled
+check-curve
+check-web-content 8
 # A column in use is the tab in front: its alert is shown (the window shows only that tab's), and the row stays on.
 panorama-scroll 0
 tab 0
@@ -92,19 +133,20 @@ check-selected
 check-panorama on
 # A link opened in a column opens a new column.
 tap-page 200 40
-check-tabs 7
-check-web-content 7
+check-tabs 9
+check-web-content 9
 check-panorama on
 # A tab chosen in the tab bar keeps panorama on and its column live; a live column closed leaves the row.
 select-tab 3
 check-panorama on
 check-hidden false
 close-tab
-check-tabs 6
-check-web-content 6
+check-tabs 8
+check-web-content 8
 check-panorama on
 wait 1000
 check-columns
+check-curve
 # A tap on a title brings that tab to the front and ends panorama.
 panorama-scroll 1
 tab 2
@@ -118,4 +160,4 @@ check front-visible document.visibilityState === 'visible'
 tab 0
 check-hidden true
 check back-hidden document.visibilityState === 'hidden'
-check-web-content 6
+check-web-content 8

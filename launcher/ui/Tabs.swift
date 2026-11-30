@@ -122,7 +122,18 @@ final class TabWindowModel {
     /// The window's size before panorama widened it, to go back to.
     @ObservationIgnored private(set) var sizeBeforePanorama: CGSize?
     @ObservationIgnored private var panoramaRequests = 0
-    let panoramaLayout = PanoramaLayout.flat
+    /// How wide the columns are: the app's choice, the same in every window and kept across launches.
+    var panoramaColumnWidth: PanoramaColumnWidth { PanoramaSettings.shared.columnWidth }
+    /// Whether the row bends round the viewer. The flat row stays for scripted checks of a plain layout.
+    var isPanoramaCurved = true {
+        didSet { updateLiveColumns() }
+    }
+    var panoramaLayout: PanoramaLayout { .row(width: panoramaColumnWidth, isCurved: isPanoramaCurved) }
+    /// Whether the row's scroll indicator shows: while the row moves, and for a moment after it stops.
+    private(set) var isPanoramaIndicatorShown = false
+    @ObservationIgnored private var panoramaIndicatorHide: Task<Void, Never>?
+    /// How long the indicator stays after the row last moved, as the system's own indicators linger.
+    static let panoramaIndicatorLinger: Duration = .milliseconds(1500)
 
     func togglePanorama() {
         if isPanorama {
@@ -148,10 +159,51 @@ final class TabWindowModel {
         } else {
             updateLiveColumns()
         }
-        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama on, \(tabs.count) tabs")
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama on, \(tabs.count) tabs, \(panoramaColumnWidth.rawValue) columns, \(isPanoramaCurved ? "curved" : "flat")")
         if let scene, let size {
-            PanoramaWindow.request(CGSize(width: width, height: size.height), of: scene, for: "panorama")
+            PanoramaWindow.request(panoramaLayout.windowSize(columns: tabs.count, from: size), of: scene, for: "panorama")
         }
+    }
+
+    /// Narrow columns or wide ones, for this window now and for every panorama after. A window in panorama asks for
+    /// the size the new width wants and keeps the tab in front in the middle.
+    func setPanoramaColumnWidth(_ width: PanoramaColumnWidth) {
+        guard width != panoramaColumnWidth else { return }
+        PanoramaSettings.shared.setColumnWidth(width)
+        UIScript.log("[ui] window \(Tabs.shared.index(of: self)): panorama columns \(width.rawValue)")
+        guard isPanorama else { return }
+        if let selected {
+            scrollPanorama(to: selected, isAnimated: false)
+        } else {
+            updateLiveColumns()
+        }
+        if let before = sizeBeforePanorama, let scene = PanoramaWindow.scene(of: self) {
+            PanoramaWindow.request(panoramaLayout.windowSize(columns: tabs.count, from: before), of: scene, for: "panorama \(width.rawValue) columns")
+        }
+    }
+
+    /// The row moved, or was asked to: its indicator shows, and goes once the row has been still for a moment.
+    func panoramaDidMove() {
+        panoramaIndicatorHide?.cancel()
+        if !isPanoramaIndicatorShown {
+            isPanoramaIndicatorShown = true
+            UIScript.log("[ui] panorama indicator shown")
+        }
+        guard !isPanoramaScrolling else { return }
+        panoramaIndicatorHide = Task { [weak self] in
+            try? await Task.sleep(for: Self.panoramaIndicatorLinger)
+            guard !Task.isCancelled, let self, self.isPanoramaIndicatorShown, !self.isPanoramaScrolling else { return }
+            self.isPanoramaIndicatorShown = false
+            UIScript.log("[ui] panorama indicator hidden")
+        }
+    }
+
+    /// Whether a hand holds the row, or it is still gliding: the indicator stays for as long, however slowly it moves.
+    @ObservationIgnored private var isPanoramaScrolling = false
+
+    func panoramaScrollPhaseChanged(isScrolling: Bool) {
+        isPanoramaScrolling = isScrolling
+        panoramaDidMove()
     }
 
     /// Back to the one tab in front (the given one, if it is still here), in the window at the size it had before.
@@ -160,6 +212,8 @@ final class TabWindowModel {
         isPanorama = false
         liveColumns = []
         panoramaScrollRequest = nil
+        panoramaIndicatorHide?.cancel()
+        isPanoramaIndicatorShown = false
         if let browser, tabs.contains(where: { $0 === browser }) {
             selected = browser
         }
@@ -207,6 +261,9 @@ final class TabWindowModel {
     var visiblePanoramaColumns: Range<Int> {
         panoramaLayout.visibleColumns(offset: panoramaScroll.offset, viewportWidth: panoramaScroll.viewportWidth, count: tabs.count)
     }
+
+    /// Where the row is scrolled to and how wide it is, as the row last reported.
+    var panoramaScrollState: PanoramaScroll { panoramaScroll }
 
     /// Makes live the columns on screen and one either side, and hides the rest. A tab the memory guard unloaded comes
     /// back as its column becomes live, not for as long as it is on screen, so the guard and the row cannot take turns

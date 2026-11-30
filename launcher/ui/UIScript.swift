@@ -109,6 +109,15 @@
 //   check-live-not-unloaded  checks that no live column of the window is a tab the memory guard unloaded
 //   snapshot-window <name> the current tab's window as drawn (its pages, titles and glass, not the ornament), to
 //                          Documents/<name>.png
+//   panorama-width <narrow|wide>  what the ornament's Wide Columns button sets; forget drops the width the app kept
+//   check-panorama-width <narrow|wide>  checks the window's column width and the one kept for the app
+//   panorama-shape <curved|flat>  bends the row round the viewer (the default) or lays it flat
+//   check-indicator <shown|hidden>  waits up to 3 s for the row's scroll indicator to be so
+//   hit-scan <y> <x0> <x1> <step>  logs which column a hit test in the window finds at each point along a line
+//   check-curve            checks every live column against the curve for the row's scroll now: its page view, as
+//                          UIKit places it in the window, turned by the expected angle (its width foreshortened by
+//                          its cosine) about a middle where the circle puts it, and a hit test at that middle in the
+//                          window reaching the page view (where the middle is inside the window)
 
 import Foundation
 import ImageIO
@@ -384,8 +393,9 @@ enum UIScript {
             guard let browser = current else { return true }
             await checkPageShown(browser, name: argument.isEmpty ? "page-shown" : argument)
         case "panorama", "check-panorama", "panorama-scroll", "title-tap", "check-columns", "check-window-wide",
-             "check-window-restored", "check-viewport-full", "check-hidden", "check-live-not-unloaded", "snapshot-window":
-            await runPanoramaCommand(name, argument: argument)
+             "check-window-restored", "check-viewport-full", "check-hidden", "check-live-not-unloaded", "snapshot-window",
+             "panorama-width", "check-panorama-width", "panorama-shape", "check-indicator", "check-curve", "hit-scan":
+            await runPanoramaCommand(name, argument: name == "hit-scan" ? words.dropFirst().joined(separator: " ") : argument)
         case "unload":
             current?.unload()
             log("[script] unloaded tab \(current?.engine.identifier ?? -1)")
@@ -480,8 +490,95 @@ enum UIScript {
             check("live-not-unloaded", unloaded.isEmpty, detail: "unloaded: \(all.isEmpty ? "none" : all.joined(separator: ", ")); live among them: \(unloaded.isEmpty ? "none" : unloaded.joined(separator: ", "))")
         case "snapshot-window":
             snapshotWindow(of: browser, name: argument)
+        case "panorama-width":
+            if argument == "forget" {
+                PanoramaSettings.shared.forget()
+                return log("[script] panorama column width forgotten; the app's default is \(PanoramaColumnWidth.saved.rawValue)")
+            }
+            guard let width = PanoramaColumnWidth(rawValue: argument) else { return check("panorama-width \(argument)", false, detail: "narrow or wide") }
+            window.setPanoramaColumnWidth(width)
+            try? await Task.sleep(for: .milliseconds(1500))
+        case "check-panorama-width":
+            let saved = PanoramaColumnWidth.saved
+            check("panorama-width-\(argument)", window.panoramaColumnWidth.rawValue == argument && saved.rawValue == argument,
+                  detail: String(format: "window %@ (%.0f point columns), kept for the app %@", window.panoramaColumnWidth.rawValue, layout.columnWidth, saved.rawValue))
+        case "panorama-shape":
+            window.isPanoramaCurved = argument != "flat"
+            log("[script] panorama \(window.isPanoramaCurved ? "curved" : "flat")")
+            try? await Task.sleep(for: .milliseconds(800))
+        case "check-indicator":
+            let wantsShown = argument == "shown"
+            for _ in 0..<30 where window.isPanoramaIndicatorShown != wantsShown {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            check("indicator-\(argument)", window.isPanoramaIndicatorShown == wantsShown,
+                  detail: window.isPanoramaIndicatorShown ? "shown" : "hidden")
+        case "check-curve":
+            checkCurve(of: window, layout: layout)
+        case "hit-scan":
+            // Which column a hit test in the window finds along a line across it, for looking at hit testing on the
+            // curve: hit-scan <y> <from x> <to x> <step>.
+            let values = argument.split(separator: " ").compactMap { Double($0) }.filter(\.isFinite)
+            guard values.count == 4, values[3] > 0, values[2] >= values[1], (values[2] - values[1]) / values[3] <= 500,
+                  let uiWindow = browser.pageView?.window else { return log("[script] hit-scan needs y from to step") }
+            var parts: [String] = []
+            for x in stride(from: values[1], through: values[2], by: values[3]) {
+                let hit = uiWindow.hitTest(CGPoint(x: x, y: values[0]), with: nil)
+                let owner = window.tabs.firstIndex { tab in tab.pageView.map { view in hit.map { $0 === view || $0.isDescendant(of: view) } ?? false } ?? false }
+                parts.append(String(format: "%.0f:%@", x, owner.map { "\($0)" } ?? "-"))
+            }
+            log("[script] hit-scan at y \(Int(values[0])): \(parts.joined(separator: " "))")
         default:
             break
+        }
+    }
+
+    /// A view a hit test found, and the column whose page it is part of, if any.
+    private static func describeHit(_ view: UIView, in window: TabWindowModel) -> String {
+        let owner = window.tabs.firstIndex { tab in tab.pageView.map { view === $0 || view.isDescendant(of: $0) } ?? false }
+        return "\(type(of: view))" + (owner.map { " of column \($0)" } ?? "")
+    }
+
+    /// Every live column of the window's row against the curve, as check-curve describes. UIKit's conversion of a
+    /// point through a turned layer drops the depth, so a column turned by an angle spans its width times the cosine.
+    private static func checkCurve(of window: TabWindowModel, layout: PanoramaLayout) {
+        guard window.isPanorama else { return check("curve", false, detail: "not in panorama") }
+        let scroll = window.panoramaScrollState
+        for (index, browser) in window.tabs.enumerated() where window.isShowing(browser) {
+            let name = "curve-\(index)"
+            guard let view = browser.pageView, let uiWindow = view.window else {
+                check(name, false, detail: "no page view in a window")
+                continue
+            }
+            let pose = layout.pose(of: index, offset: scroll.offset, viewportWidth: scroll.viewportWidth)
+            let middleX = layout.columnMinX(index) + layout.columnWidth / 2 - scroll.offset + pose.dx
+            let y = view.bounds.midY
+            let left = view.convert(CGPoint(x: 0, y: y), to: uiWindow)
+            let right = view.convert(CGPoint(x: view.bounds.width, y: y), to: uiWindow)
+            let middle = view.convert(CGPoint(x: view.bounds.midX, y: y), to: uiWindow)
+            let span = right.x - left.x
+            let expectedSpan = layout.columnWidth * CGFloat(cos(pose.angle))
+            let isPlaced = abs(middle.x - middleX) <= 4 && abs(span - expectedSpan) <= 4
+            // The hit test is at the middle, or for a column the window's edge cuts, at the point of the page nearest
+            // its middle that is inside the window.
+            let inside = uiWindow.bounds.insetBy(dx: 20, dy: 20)
+            let probe = stride(from: CGFloat(0), through: view.bounds.width, by: 10)
+                .map { view.convert(CGPoint(x: $0, y: y), to: uiWindow) }
+                .filter { inside.contains($0) }
+                .min { abs($0.x - middle.x) < abs($1.x - middle.x) }
+            let hit = probe.flatMap { uiWindow.hitTest($0, with: nil) }
+            let reachesPage = hit.map { $0 === view || $0.isDescendant(of: view) } ?? false
+            // The hit test must reach the page at its middle. A column the window's edge cuts is hit at the point of
+            // it nearest its middle inside the window, which is logged and not held to: there visionOS 27 hit tests in
+            // perspective, from an eye in front of the window, and 26 as UIKit's conversion does (docs/decisions.md).
+            let isOnScreen = window.visiblePanoramaColumns.contains(index)
+            let isMiddleInside = inside.contains(middle)
+            check(name, isPlaced && (reachesPage || !isMiddleInside),
+                  detail: String(format: "angle %.1f deg, %.0f pt forward, expected middle x %.0f and span %.0f; UIKit middle x %.0f span %.0f; hit at x %.0f %@",
+                                 pose.angle * 180 / .pi, Double(pose.dz), Double(middleX), Double(expectedSpan), Double(middle.x), Double(span),
+                                 Double(probe?.x ?? -1),
+                                 (hit.map { reachesPage ? "the page (\(type(of: $0)))" : describeHit($0, in: window) } ?? (isOnScreen ? "nothing" : "nothing, off screen"))
+                                    + (isMiddleInside ? "" : " (middle outside the window, not held to)")))
         }
     }
 

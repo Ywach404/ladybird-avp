@@ -333,8 +333,17 @@ final class Browser: NSObject, LBEngineDelegate {
         }
     }
 
+    /// Wide columns or narrow ones, shown beside Panorama while the window is in it; lit for wide.
+    var panoramaWidthControl: BrowserControl {
+        let isWide = window?.panoramaColumnWidth == .wide
+        return BrowserControl(label: "Wide Columns", systemImage: "arrow.left.and.right", isEnabled: window != nil, isOn: isWide) { [weak self] in
+            self?.window?.setPanoramaColumnWidth(isWide ? .narrow : .wide)
+        }
+    }
+
     var controls: [BrowserControl] {
-        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl, panoramaControl, newTabControl, newWindowControl]
+        navigationControls + [zoomOutControl, actualSizeControl, zoomInControl, panoramaControl]
+            + (window?.isPanorama == true ? [panoramaWidthControl] : []) + [newTabControl, newWindowControl]
     }
 
     func choose(_ identifier: Int) {
