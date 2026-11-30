@@ -26,7 +26,7 @@ struct BrowserWindow: View {
                 WindowDropHighlight()
             }
         }
-        .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window))
+        .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window, place: "page"))
         // The controls float above the page in an ornament, as Safari's do: the tabs on top, then the toolbar of the
         // tab in front. Above rather than below: the address is where a look at a browser starts, and below the window
         // are the system's own window controls, which an ornament there would crowd.
@@ -41,7 +41,7 @@ struct BrowserWindow: View {
             .padding(.bottom, 16)
             // The ornament's glass, the toolbar and the gaps between them take a dropped tab as the page does.
             .contentShape(.rect)
-            .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window))
+            .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window, place: "ornament"))
         }
         .modifier(PageDialogs(browser: window.selected, promptText: $promptText))
         .task {
@@ -54,35 +54,69 @@ struct BrowserWindow: View {
 
 /// A tab of this app let go of anywhere on a window (its page, or its ornament outside a tab bar's own targets). A tab of
 /// another window comes in at the end of the tab bar, in front, with its view and WebContent, so nothing reloads; the
-/// window it left closes if that was its last tab. A tab let go of over its own window stays where it is and comes to
-/// the front, and its window shows no highlight for it.
+/// window it left closes once the drag is over if that was its last tab. A tab let go of over its own window stays where
+/// it is and comes to the front, and its window shows no highlight for it. The tab is the one the app knows is dragged,
+/// or else the one the drag's item names (Tabs.resolveDroppedTab); nothing waits on the item. Every call is logged, once
+/// per change, for the headset: there a drag onto another window lit it and then ended as a cancel, with no drop.
 struct WindowDropDelegate: DropDelegate {
     let window: TabWindowModel
+    /// Which of the window's targets this is, for the log: its page or its ornament.
+    let place: String
+
+    private var target: String { "window \(place)" }
+
+    /// What a drop of the dragged tab on the window would be: a move within the tab's own window, a copy from another.
+    /// A drag may always end with a copy; a move is for a drag whose session allows it, which UIKit leaves to the drag's
+    /// source, and a drag onto another window ended as a cancel on the headset (that the move was the cause is inferred).
+    /// The tab moves either way; the operation only tells the system how to end the drag.
+    static func operation(onto window: TabWindowModel) -> DropOperation {
+        Tabs.shared.draggedTab?.window === window ? .move : .copy
+    }
 
     func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [.ladybirdTab]) && Tabs.shared.draggedTab?.window != nil
+        let isValid = info.hasItemsConforming(to: [.ladybirdTab])
+        Tabs.shared.noteValidation(of: target, on: window, isValid: isValid)
+        return isValid
     }
 
     func dropEntered(info: DropInfo) {
-        window.isTabDropTargeted = Tabs.shared.draggedTab?.window !== window
+        Tabs.shared.drag(isOver: target, of: window)
+        Self.light(window)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
+        Tabs.shared.drag(isOver: target, of: window)
+        return DropProposal(operation: Self.operation(onto: window))
     }
 
     func dropExited(info: DropInfo) {
+        Tabs.shared.drag(left: target, of: window)
         window.isTabDropTargeted = false
     }
 
     func performDrop(info: DropInfo) -> Bool {
         window.isTabDropTargeted = false
-        guard let browser = Tabs.shared.draggedTab, browser.window != nil else { return false }
-        Tabs.shared.draggedTab = nil
-        withAnimation {
-            Self.drop(browser, on: window)
+        let window = window
+        let target = target
+        UIScript.log("[ui] perform drop on \(target) of window \(Tabs.shared.index(of: window))")
+        return Tabs.resolveDroppedTab(info.itemProviders(for: [.ladybirdTab]), at: target) { browser in
+            Self.take(browser, on: window, by: target)
         }
-        return true
+    }
+
+    /// The drop of the dragged tab on the window, and the end of the drag it was; a scripted session calls it too.
+    static func take(_ browser: Browser, on window: TabWindowModel, by target: String) {
+        withAnimation {
+            drop(browser, on: window)
+        }
+        Tabs.shared.dragWasTaken(by: target)
+    }
+
+    /// Lights the window for the dragged tab, unless that tab is its own or the app knows of no dragged tab: before, a
+    /// drag with no tab registered lit a window that then turned the drop down.
+    static func light(_ window: TabWindowModel) {
+        guard let browser = Tabs.shared.draggedTab, let own = browser.window else { return }
+        window.isTabDropTargeted = own !== window
     }
 
     /// What the drop does, apart from the drag's own bookkeeping; a scripted session calls it too.

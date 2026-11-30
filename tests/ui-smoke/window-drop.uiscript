@@ -2,6 +2,12 @@
 # ornament it comes in at the end of that window's tab bar, in front, with its page (a marker set in it survives) and
 # no WebContent added or lost; the window it was the last tab of closes. The gesture needs a hand; this drives what
 # the window's drop target calls (WindowDropDelegate.drop), and ends with the drop highlight lit for the screenshot.
+# The second half drives a drag session as visionOS 27 reports it (Tabs.dragSession): a window's only tab, with no
+# drag item made for it, dropped on another window, whose highlight goes out and which closes the tab's old window
+# only once the drag is over; a drag that ends as a cancel while over another window, which moves the tab there; one
+# that passed over a window and left it, or heard it too long ago, which puts the highlight out and goes to a window
+# of its own; a drag over two windows that leaves the first, which goes to the second; a drag with no tab registered,
+# which lights no window; and a drop that finds no tab registered and reads the drag's item.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/window-drop.uiscript WINDOW_HEIGHT=520 \
 #       WAIT_S=200 scripts/browser-xrsimulator.sh window-drop
@@ -54,5 +60,86 @@ check-selected
 check last-tab-start-page location.pathname.endsWith('/start/start.html')
 select-tab 1
 check still-marked window.marker === 9
+check-highlight all off
+press New Window
+check-windows 2
+check-tabs 4
+check-web-content 4
+window 1
+js window.marker = 11; return 'marked'
+check-window-tabs 1
+drag-over 0
+check-highlight 0 off
+drag-begin bare
+drag-over 0
+check-highlight 0 on
+drag-drop 0
+check-highlight all off
+check-windows 2
+check-windows 1
+check-tabs 4
+check-web-content 4
+check-window-tabs 4
+check-tab-index 3
+check-selected
+check only-tab-dropped-without-reload window.marker === 11
+drag-end move
+check-windows 1
+check-window-tabs 4
+check-highlight all off
+drag-begin
+drag-leave 0
+drag-end cancel
+check-windows 2
+check-window-tabs 1
+check-selected
+check-highlight all off
+check passed-over-nothing-to-own-window window.marker === 11
+drag-begin
+drag-over 0
+check-highlight 0 on
+drag-end cancel
+check-highlight all off
+check-windows 1
+check-window-tabs 4
+check-tab-index 3
+check-selected
+check cancel-over-window-moved-there window.marker === 11
+drag-begin
+drag-over 0
+drag-leave 0
+drag-end cancel
+check-highlight all off
+check-windows 2
+check-window-tabs 1
+window 0
+select-tab 1
+check marked-again window.marker === 9
+drag-begin
+drag-over 1
+check-highlight 1 on
+wait 1200
+drag-end cancel
+check-highlight all off
+check-windows 3
+check-window-tabs 1
+check-tabs 4
+check-web-content 4
+check stale-hover-not-taken window.marker === 9
+drag-begin
+drag-over 0
+drag-over 1
+drag-leave 0
+drag-end cancel
+check-highlight all off
+check-windows 2
+check-window-tabs 2
+check left-one-window-for-another window.marker === 9
+drag-drop 0 by-item
+check-windows 2
+check-window-tabs 3
+check-tab-index 2
+check-selected
+check dropped-by-item window.marker === 9
 drop-highlight 0 on
 wait 800

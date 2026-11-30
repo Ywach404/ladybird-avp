@@ -165,7 +165,7 @@ private struct TabButton: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .onDrop(of: [.ladybirdTab], delegate: TabDropDelegate(window: window, position: { location in
             location.x < width / 2 ? index : index + 1
-        }, side: $dropSide, width: width))
+        }, side: $dropSide, width: width, name: "tab \(index)"))
     }
 
     static let height: CGFloat = 44
@@ -201,38 +201,28 @@ struct TabDragPreview: View {
     static let labelWidth: CGFloat = 220
 }
 
-/// What happens when the tab's drag ends, which only visionOS 27 tells: a drag of this tab that nothing took (let go of
-/// in space) moves the tab to a window of its own (Tabs.dragDidEnd). A drop on a tab bar or a window is a move; a drag
-/// let go of over nothing is not, as the system cancels it. Only a session seen under way with this tab as the one
-/// dragged counts: a hold that opens the tab's menu also prepares a drag (the headset logged several drag starts for one
-/// gesture), and its end must not move the tab. Each phase is logged once, so the headset's log tells what a hold, a
-/// reorder and a release in space each end with.
+/// What happens when the tab's drag ends, which only visionOS 27 tells: a drag of this tab that nothing took moves the
+/// tab to a window it was let go of over, or to a window of its own (Tabs.dragDidEnd). A drop on a tab bar or a window
+/// is a move or a copy; a drag let go of over nothing is not, as the system cancels it. The session's state is the
+/// app's (Tabs.dragSession), not this view's: a drop that moves the tab to another window takes this view away with it,
+/// and the session under way is what names the dragged tab, even when no drag item was made for it (the headset showed
+/// drags of a tab under way with no "drag started"). Each phase is logged once, for the headset's log.
 private struct TabDragEnd: ViewModifier {
     let browser: Browser
-    /// The session under way for this tab, and the last phase logged for it.
-    @State private var session: AnyHashable?
-    @State private var loggedPhase = ""
 
     func body(content: Content) -> some View {
         if #available(visionOS 27.0, *) {
             content.onDragSessionUpdated { update in
-                let phase = "\(update.phase)"
-                if phase != loggedPhase {
-                    loggedPhase = phase
-                    UIScript.log("[ui] drag session of tab \(browser.engine.identifier): \(phase)")
-                }
+                let event: Tabs.DragSessionEvent
                 switch update.phase {
                 case .active:
-                    if session == nil, Tabs.shared.draggedTab === browser {
-                        session = AnyHashable(update.id)
-                    }
+                    event = .underWay
                 case .ended(let operation):
-                    guard session == AnyHashable(update.id) else { return }
-                    session = nil
-                    Tabs.shared.dragDidEnd(browser, wasDropped: operation == .move)
+                    event = .ended(isMove: operation == .move || operation == .copy)
                 default:
-                    break
+                    event = .other
                 }
+                Tabs.shared.dragSession(AnyHashable(update.id), of: browser, phase: "\(update.phase)", event: event)
             }
         } else {
             content
@@ -240,8 +230,12 @@ private struct TabDragEnd: ViewModifier {
     }
 }
 
-/// A tab of this app let go of over a tab bar: it goes in at the gap the pinch is nearest. The tab is the one this
-/// process's drag started with (Tabs.draggedTab); a drag from anywhere else carries no tab and is turned down.
+/// A tab of this app let go of over a tab bar: it goes in at the gap the pinch is nearest. The tab is the one the app
+/// knows is dragged (Tabs.draggedTab), or else the one the drag's item names; a drag from anywhere else carries no tab
+/// and is turned down. A tab of another window is offered as a copy, which a drag may always end with, rather than a
+/// move, which is only for a drag whose session allows it: the headset ended every drag onto another window as a
+/// cancel, with no drop, and a move the session did not allow would end so (inferred). Every call is logged once per
+/// change, with the target's name, for the headset.
 private struct TabDropDelegate: DropDelegate {
     let window: TabWindowModel
     /// The gap before which the tab goes in, for where the drag is over the target.
@@ -249,29 +243,44 @@ private struct TabDropDelegate: DropDelegate {
     /// Which side of the target lights while the drag is over it (nil for a target that shows nothing).
     @Binding var side: HorizontalEdge?
     var width: CGFloat = 0
+    /// The target, for the log: the bar's end or a tab.
+    var name = "bar"
+
+    private var target: String { "tab bar (\(name))" }
 
     func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [.ladybirdTab]) && Tabs.shared.draggedTab?.window != nil
+        let isValid = info.hasItemsConforming(to: [.ladybirdTab])
+        Tabs.shared.noteValidation(of: target, on: window, isValid: isValid)
+        return isValid
+    }
+
+    func dropEntered(info: DropInfo) {
+        Tabs.shared.drag(isOver: target, of: window)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
+        Tabs.shared.drag(isOver: target, of: window)
         side = info.location.x < width / 2 ? .leading : .trailing
-        return DropProposal(operation: .move)
+        return DropProposal(operation: WindowDropDelegate.operation(onto: window))
     }
 
     func dropExited(info: DropInfo) {
         side = nil
+        Tabs.shared.drag(left: target, of: window)
     }
 
     func performDrop(info: DropInfo) -> Bool {
         side = nil
-        guard let browser = Tabs.shared.draggedTab, browser.window != nil else { return false }
-        Tabs.shared.draggedTab = nil
         let position = position(info.location)
-        UIScript.log("[ui] drop: tab \(browser.engine.identifier) at \(position) of window \(Tabs.shared.index(of: window))")
-        withAnimation {
-            window.place(browser, at: position)
+        let window = window
+        let target = target
+        UIScript.log("[ui] perform drop on \(target) of window \(Tabs.shared.index(of: window))")
+        return Tabs.resolveDroppedTab(info.itemProviders(for: [.ladybirdTab]), at: target) { browser in
+            UIScript.log("[ui] drop: tab \(browser.engine.identifier) at \(position) of window \(Tabs.shared.index(of: window))")
+            withAnimation {
+                window.place(browser, at: position)
+            }
+            Tabs.shared.dragWasTaken(by: target)
         }
-        return true
     }
 }

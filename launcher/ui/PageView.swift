@@ -2,6 +2,7 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct PageView: UIViewRepresentable {
     let browser: Browser
@@ -77,6 +78,9 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(didPinch(_:)))
         pinch.delegate = self
         addGestureRecognizer(pinch)
+        if TabDragProbe.isEnabled {
+            addInteraction(UIDropInteraction(delegate: TabDragProbe.shared))
+        }
     }
 
     @available(*, unavailable)
@@ -559,5 +563,32 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     func deleteBackward() {
         engine.press(.backspace)
+    }
+}
+
+/// Logs what UIKit knows of a drag over a page, which SwiftUI's DropInfo does not tell: whether the session allows a
+/// move, whether it is this app's own, and whether it is held to this app. It takes no part in the drop: it answers that
+/// it cannot handle the drag, and UIKit then asks the drop targets further up, the window's own (WindowDropDelegate).
+/// On the headset a tab's drag onto another window ended as a cancel with no drop; this tells, for the next log,
+/// whether that window's scene saw the drag as one it may move. Off unless a launch asks (LADYBIRD_AVP_DRAG_PROBE=1):
+/// that UIKit goes on to the targets above a view whose interaction declines is not proven, and if it did not, the page
+/// would take no tab at all.
+@MainActor
+final class TabDragProbe: NSObject, UIDropInteractionDelegate {
+    static let shared = TabDragProbe()
+    static let isEnabled = ProcessInfo.processInfo.environment["LADYBIRD_AVP_DRAG_PROBE"] == "1"
+    private var logged: [ObjectIdentifier] = []
+
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        let key = ObjectIdentifier(session)
+        if !logged.contains(key) {
+            logged.append(key)
+            if logged.count > 32 {
+                logged.removeFirst()
+            }
+            let scene = interaction.view?.window?.windowScene?.session.persistentIdentifier.prefix(8) ?? "none"
+            UIScript.log("[ui] drag over a page (scene \(scene)): \(session.items.count) items, tab type \(session.hasItemsConforming(toTypeIdentifiers: [UTType.ladybirdTab.identifier])), allows move \(session.allowsMoveOperation), this app's own \(session.localDragSession != nil), held to this app \(session.isRestrictedToDraggingApplication)")
+        }
+        return false
     }
 }

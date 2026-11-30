@@ -22,6 +22,8 @@
 #   WAIT_S=n                       how long to wait (default 60).
 #   SKIP_BUILD, TEAM, PROFILE:     as scripts/build-app.sh takes them.
 #   LADYBIRD_AVP_SCALE=n           pixels per point instead of the window's.
+#   DRAG_PROBE=1                   log what UIKit knows of a drag over a page
+#                                  (TabDragProbe, PageView.swift).
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -65,7 +67,8 @@ run=$NAME-$(date +%s)-$$
 nonce=$(openssl rand -hex 16)
 env_json=$(python3 -c 'import json, sys; print(json.dumps({k: v for k, v in zip(sys.argv[1::2], sys.argv[2::2]) if v}))' \
     LADYBIRD_AVP_RUN "$run" LADYBIRD_AVP_LOG_NONCE "$nonce" LADYBIRD_AVP_START_URL "${START_URL:-}" LADYBIRD_AVP_UI_SCRIPT "${UI_SCRIPT:-}" \
-    LADYBIRD_AVP_SCALE "${LADYBIRD_AVP_SCALE:-}" LADYBIRD_AVP_SHOW_TARGETS "${SHOW_TARGETS:-}")
+    LADYBIRD_AVP_SCALE "${LADYBIRD_AVP_SCALE:-}" LADYBIRD_AVP_SHOW_TARGETS "${SHOW_TARGETS:-}" \
+    LADYBIRD_AVP_DRAG_PROBE "${DRAG_PROBE:-}")
 xcrun devicectl device process launch --device "$DEVICE" --terminate-existing \
     --environment-variables "$env_json" "$BUNDLE_ID" > "$STAGE/$NAME-launch.log" 2>&1 \
     || { cat "$STAGE/$NAME-launch.log"; exit 1; }

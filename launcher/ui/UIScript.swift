@@ -65,6 +65,14 @@
 //                          taking it, as one let go of in space, so the tab goes to a window of its own; "dropped" ends
 //                          it as a drop does, which changes nothing; "taken" ends it with no drop after a drop took
 //                          the tab, which changes nothing either. The tab stays the current one
+//   drag-begin [bare]      a drag session of the current tab gets under way, as visionOS 27 reports it; "bare" makes no
+//                          drag item for it and leaves no tab registered, as the headset showed for some drags
+//   drag-over <w>          the drag is over window w's page, as its drop target hears it (and lights the window)
+//   drag-leave <w>         the drag leaves window w's page, as its drop target hears it
+//   drag-drop <w> [by-item]  the drag is let go of on window w's page and its drop target takes it; "by-item" makes a
+//                          drag item for the current tab and leaves no tab registered, so the drop reads the item
+//   drag-end <move|cancel> the drag session ends with that operation
+//   check-highlight <w> <on|off>  checks whether window w is lit for a dragged tab; "all off" checks every window
 //   check-drag-preview     checks that a dragged tab's preview stays as small as a tab with a very long title
 //   check-drag-sources     checks that no text field in the app's windows or ornaments lets its text be dragged (the
 //                          address field under the tabs did), and logs the views that can start a drag
@@ -86,6 +94,8 @@ enum UIScript {
     }
 
     private static var hasStarted = false
+    /// The number of the scripted drag session under way (drag-begin).
+    private static var scriptSessionNumber = 0
     /// The tab the commands act on.
     private static var current: Browser?
 
@@ -219,6 +229,13 @@ enum UIScript {
                     && !provider.canLoadObject(ofClass: NSUserActivity.self) && !provider.canLoadObject(ofClass: NSURL.self)
                     && !provider.canLoadObject(ofClass: NSString.self),
                   detail: provider.registeredTypeIdentifiers.joined(separator: " "))
+            // The item names the tab, as a drop that finds no tab registered reads it (Tabs.resolveDroppedTab).
+            let named = await withCheckedContinuation { (continuation: CheckedContinuation<UUID?, Never>) in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.ladybirdTab.identifier) { @Sendable data, _ in
+                    continuation.resume(returning: data.flatMap { try? JSONDecoder().decode(WindowID.self, from: $0) }?.movingTab)
+                }
+            }
+            check("drag-item-names-tab", named == browser.id, detail: named.map { "\($0)" } ?? "nothing read")
             let wasDropped = argument == "dropped"
             if argument == "taken" {
                 // A drop took the tab already, and the session's end that follows says nothing of it.
@@ -233,6 +250,67 @@ enum UIScript {
                 try? await Task.sleep(for: .milliseconds(500))
             }
             log("[script] drag ended; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "drag-begin":
+            guard let browser = current else { return true }
+            scriptSessionNumber += 1
+            if argument == "bare" {
+                tabs.draggedTab = nil
+            } else {
+                _ = tabs.dragItem(for: browser)
+            }
+            tabs.dragSession(AnyHashable("script \(scriptSessionNumber)"), of: browser, phase: "active", event: .underWay)
+            check("drag-begin-registers-tab", tabs.draggedTab === browser, detail: tabs.draggedTab.map { "tab \($0.engine.identifier)" } ?? "none")
+        case "drag-over", "drag-leave", "drag-drop":
+            guard let number, tabs.windows.indices.contains(number) else {
+                check("\(name) \(argument)", false, detail: "\(tabs.windows.count) windows open")
+                return true
+            }
+            let window = tabs.windows[number]
+            let target = "window page"
+            switch name {
+            case "drag-over":
+                tabs.drag(isOver: target, of: window)
+                WindowDropDelegate.light(window)
+            case "drag-leave":
+                tabs.drag(left: target, of: window)
+                window.isTabDropTargeted = false
+            default:
+                window.isTabDropTargeted = false
+                if words.count > 2, words[2] == "by-item", let browser = current {
+                    let provider = tabs.dragItem(for: browser)
+                    tabs.draggedTab = nil
+                    let isTaken = Tabs.resolveDroppedTab([provider], at: target) { found in
+                        WindowDropDelegate.take(found, on: window, by: target)
+                    }
+                    for _ in 0..<30 where browser.window !== window {
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                    check("drop-by-item", isTaken && browser.window === window, detail: "the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+                    return true
+                }
+                guard let browser = tabs.draggedTab else {
+                    check("drag-drop-has-tab", false, detail: "no tab registered")
+                    return true
+                }
+                WindowDropDelegate.take(browser, on: window, by: target)
+            }
+        case "drag-end":
+            guard let browser = current else { return true }
+            tabs.dragSession(AnyHashable("script \(scriptSessionNumber)"), of: browser, phase: "ended with operation \(argument)",
+                             event: .ended(isMove: argument == "move"))
+            try? await Task.sleep(for: .milliseconds(300))
+            log("[script] drag session ended; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "check-highlight":
+            let wantsOn = words.count > 2 && words[2] == "on"
+            if argument == "all" {
+                let lit = tabs.windows.indices.filter { tabs.windows[$0].isTabDropTargeted }
+                check("highlights-all-off", lit.isEmpty, detail: lit.isEmpty ? "none lit" : "lit: \(lit)")
+            } else if let number, tabs.windows.indices.contains(number) {
+                let isOn = tabs.windows[number].isTabDropTargeted
+                check("highlight-\(number)-\(wantsOn ? "on" : "off")", isOn == wantsOn, detail: isOn ? "lit" : "not lit")
+            } else {
+                check("check-highlight \(argument)", false, detail: "\(tabs.windows.count) windows open")
+            }
         case "check-drag-preview":
             // The preview of a tab whose title is far longer than a tab, as the drag would show it.
             let renderer = ImageRenderer(content: TabDragPreview(label: String(repeating: "A very long page title ", count: 12)))

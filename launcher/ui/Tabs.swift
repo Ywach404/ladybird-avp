@@ -8,6 +8,7 @@
 import CoreTransferable
 import Foundation
 import Observation
+import SwiftUI
 import UniformTypeIdentifiers
 
 extension UTType {
@@ -98,7 +99,7 @@ final class TabWindowModel {
         }
         save()
         if tabs.isEmpty {
-            dismiss()
+            Tabs.shared.closeWhenDragAllows(self)
         }
     }
 
@@ -202,42 +203,272 @@ final class Tabs {
     }
 
     // MARK: Dragging a tab
+    //
+    // The app keeps the drag in its own state: which tab, which session, which windows it is over. The tab is in this
+    // process, so a drop never waits on the drag's item; the item only says that a drag is one of this app's tabs, and
+    // which, for a drop that finds no tab registered (resolveDroppedTab). On the headset a drag of a window's only tab
+    // onto another window lit that window and then ended as a cancel, with no drop reaching its target, and later drags
+    // of the tab came with no drag item made for them (no "drag started"), so the tab, cleared by the drag before, was
+    // nil and every target turned them down while still lighting up. Hence: a session under way names its tab itself
+    // (dragSession), every target logs what it hears, a drag that ends as a cancel over another window that heard it a
+    // moment before moves there (dragDidEnd), and the end of any drag puts out every highlight.
 
-    /// The tab of the drag in progress, or of the last one if it ended without a drop. Weak, and only ever compared
-    /// with a tab that is still open, so a drag that was let go of keeps nothing alive.
+    /// The tab of the drag in progress. Weak, and only ever compared with a tab that is still open, so a drag that was
+    /// let go of keeps nothing alive.
     @ObservationIgnored weak var draggedTab: Browser?
+
+    /// What a session update says, as far as the tabs care.
+    enum DragSessionEvent {
+        case underWay
+        case ended(isMove: Bool)
+        case other
+    }
+
+    /// The session under way (onDragSessionUpdated's identity, visionOS 27), and a short number for each, for the log.
+    @ObservationIgnored private var liveSession: AnyHashable?
+    @ObservationIgnored private var sessionNumbers: [AnyHashable: Int] = [:]
+    @ObservationIgnored private var loggedPhases: [AnyHashable: String] = [:]
+    /// Sessions a drop took, whose later updates change nothing.
+    @ObservationIgnored private var takenSessions: Set<AnyHashable> = []
+
+    /// The drop targets the drag is over, by name, with the window each is on and when it last heard the drag.
+    private struct Hover {
+        weak var window: TabWindowModel?
+        var heardAt: Date
+    }
+    @ObservationIgnored private var hovers: [String: Hover] = [:]
+
+    /// How recently a window's target must have heard a drag that then ended as a cancel for the tab to go there.
+    static let hoverFreshness: TimeInterval = 0.75
+
+    /// Windows left with no tab by a drop during a drag, which close once the drag is over, so that the drag's source
+    /// does not go away under a drop still being made.
+    @ObservationIgnored private var windowsToClose: [TabWindowModel] = []
 
     /// What a tab dragged out of the tab bar hands the system: the tab's identity under the tab type, visible to this
     /// process only, for a tab bar or a window of this app to drop it on (TabBar, WindowDropDelegate), and nothing else.
     /// It carried an NSUserActivity as well, so that visionOS would open a window for it let go of in space; on the
     /// headset that turned the whole drag into the system's window sized preview, and no other window took the drop.
-    /// A drag let go of over nothing now ends without a drop, and the tab bar moves the tab to a new window itself
-    /// (dragDidEnd).
     func dragItem(for browser: Browser) -> NSItemProvider {
         draggedTab = browser
         UIScript.log("[ui] drag started: tab \(browser.engine.identifier)")
         let provider = NSItemProvider()
         let data = (try? JSONEncoder().encode(WindowID(movingTab: browser.id))) ?? Data()
-        provider.registerDataRepresentation(forTypeIdentifier: UTType.ladybirdTab.identifier, visibility: .ownProcess) { completion in
+        let identifier = browser.engine.identifier
+        // The system may ask for the data on any queue: the handler touches nothing of the main actor's but the log,
+        // which it reaches through a task.
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.ladybirdTab.identifier, visibility: .ownProcess) { @Sendable completion in
+            Task { @MainActor in
+                UIScript.log("[ui] drag item of tab \(identifier): its data asked for")
+            }
             completion(data, nil)
             return nil
         }
         return provider
     }
 
-    /// A drag of the tab ended. Taken by a tab bar or a window, it has moved already; let go of anywhere that took
-    /// nothing (in space, most of all), the tab goes to a window of its own, as Move to New Window takes it. The last
-    /// tab of a window is a window of its own already, and stays.
-    /// A drop takes the tab first and forgets the drag (TabBar, WindowDropDelegate), so a tab that is no longer the
-    /// dragged one has gone where it was dropped, whatever the session ends with.
+    private func number(of session: AnyHashable) -> Int {
+        if let number = sessionNumbers[session] {
+            return number
+        }
+        let number = sessionNumbers.count + 1
+        sessionNumbers[session] = number
+        return number
+    }
+
+    /// A phase of a drag session of the tab's view (TabDragEnd). Under way, the session is the drag in progress and its
+    /// tab the dragged one, whether or not a drag item was made for it; ended, it ends the drag (dragDidEnd), unless a
+    /// drop took it already or it is not the session under way.
+    func dragSession(_ session: AnyHashable, of browser: Browser, phase: String, event: DragSessionEvent) {
+        let number = number(of: session)
+        if loggedPhases[session] != phase {
+            loggedPhases[session] = phase
+            UIScript.log("[ui] drag session \(number) of tab \(browser.engine.identifier): \(phase)")
+        }
+        switch event {
+        case .underWay:
+            guard liveSession != session, !takenSessions.contains(session) else { return }
+            liveSession = session
+            // Targets heard before this drag got under way were another drag's.
+            hovers.removeAll()
+            loggedValidations.removeAll()
+            if draggedTab !== browser {
+                UIScript.log("[ui] drag session \(number): tab \(browser.engine.identifier) is the dragged tab now (it was \(draggedTab.map { "tab \($0.engine.identifier)" } ?? "none"), no drag item made for this drag)")
+                draggedTab = browser
+            }
+        case .ended(let isMove):
+            guard liveSession == session else {
+                UIScript.log("[ui] drag session \(number) ended, not the drag under way (a drop took it, or it never got under way)")
+                clearDropHighlights()
+                closeWindowsLeftEmpty()
+                return
+            }
+            liveSession = nil
+            dragDidEnd(browser, wasDropped: isMove)
+        case .other:
+            break
+        }
+    }
+
+    /// The key of a window's target: every window has targets of the same names.
+    private func hoverKey(_ target: String, of window: TabWindowModel) -> String {
+        "\(ObjectIdentifier(window).hashValue) \(target)"
+    }
+
+    /// A drop target of the window heard the drag over it (dropEntered, dropUpdated).
+    func drag(isOver target: String, of window: TabWindowModel) {
+        let key = hoverKey(target, of: window)
+        if hovers[key] == nil {
+            UIScript.log("[ui] drag over \(target) of window \(index(of: window)): tab \(draggedTab.map { "\($0.engine.identifier) of window \($0.window.map { index(of: $0) } ?? -1)" } ?? "none registered")")
+        }
+        hovers[key] = Hover(window: window, heardAt: Date())
+    }
+
+    @ObservationIgnored private var loggedValidations: Set<String> = []
+
+    /// A drop target of the window was asked whether it takes the drag (validateDrop); logged once per drag and answer.
+    func noteValidation(of target: String, on window: TabWindowModel, isValid: Bool) {
+        let key = "\(index(of: window)) \(target) \(isValid)"
+        guard loggedValidations.insert(key).inserted else { return }
+        UIScript.log("[ui] validate drop on \(target) of window \(index(of: window)): \(isValid ? "taken" : "turned down"), tab \(draggedTab.map { "\($0.engine.identifier)" } ?? "none registered")")
+    }
+
+    /// A drop target of the window heard the drag leave (dropExited).
+    func drag(left target: String, of window: TabWindowModel) {
+        if hovers.removeValue(forKey: hoverKey(target, of: window)) != nil {
+            UIScript.log("[ui] drag left \(target) of window \(index(of: window))")
+        }
+    }
+
+    /// The window other than the tab's own whose target heard the drag last, if that was a moment ago, and how long ago.
+    private func freshlyHoveredWindow(besides own: TabWindowModel?) -> (window: TabWindowModel, age: TimeInterval)? {
+        let now = Date()
+        let candidates = hovers.compactMap { _, hover -> (TabWindowModel, TimeInterval)? in
+            guard let window = hover.window, window !== own, windows.contains(where: { $0 === window }) else { return nil }
+            return (window, now.timeIntervalSince(hover.heardAt))
+        }
+        guard let newest = candidates.min(by: { $0.1 < $1.1 }) else { return nil }
+        return newest
+    }
+
+    /// A drop took the dragged tab (TabBar, WindowDropDelegate). The session's end may never come, as the tab's view in
+    /// the window it left goes with it, so the drag is over now; a window it left empty closes a moment later.
+    func dragWasTaken(by target: String) {
+        UIScript.log("[ui] drag taken by \(target)\(liveSession.map { " (session \(number(of: $0)))" } ?? "")")
+        if let liveSession {
+            takenSessions.insert(liveSession)
+        }
+        draggedTab = nil
+        liveSession = nil
+        hovers.removeAll()
+        loggedValidations.removeAll()
+        clearDropHighlights()
+        closeWindowsLeftEmptySoon()
+    }
+
+    /// A drag of the tab ended. Taken by a tab bar or a window, it has moved already. Ended as a cancel while over
+    /// another window that heard it a moment before, it goes in there: the headset ended such a drag as a cancel with no
+    /// drop reaching the window. Let go of anywhere else (in space, most of all), the tab goes to a window of its own, as
+    /// Move to New Window takes it; the last tab of a window is a window of its own already, and stays.
+    /// A drop takes the tab first and forgets the drag, so a tab that is no longer the dragged one has gone where it was
+    /// dropped, whatever the session ends with.
     func dragDidEnd(_ browser: Browser, wasDropped: Bool) {
         let wasStillDragged = draggedTab === browser
         if wasStillDragged {
             draggedTab = nil
         }
-        UIScript.log("[ui] drag ended: tab \(browser.engine.identifier), \(wasDropped || !wasStillDragged ? "dropped" : "let go of over nothing")")
-        guard !wasDropped, wasStillDragged, let window = browser.window, window.tabs.count > 1 else { return }
+        let hovered = freshlyHoveredWindow(besides: browser.window)
+        hovers.removeAll()
+        loggedValidations.removeAll()
+        clearDropHighlights()
+        defer { closeWindowsLeftEmptySoon() }
+        if wasDropped || !wasStillDragged {
+            UIScript.log("[ui] drag ended: tab \(browser.engine.identifier), dropped")
+            return
+        }
+        if let hovered, hovered.age <= Self.hoverFreshness, browser.window != nil {
+            UIScript.log(String(format: "[ui] drag ended: tab %ld, let go of over window %ld (heard %.0f ms before) with no drop reaching it; moving it there",
+                                browser.engine.identifier, index(of: hovered.window), hovered.age * 1000))
+            // The window the tab leaves is the drag's source, and this is its session's end: it closes a moment later.
+            isEndingDrag = true
+            WindowDropDelegate.drop(browser, on: hovered.window)
+            isEndingDrag = false
+            return
+        }
+        UIScript.log("[ui] drag ended: tab \(browser.engine.identifier), let go of over nothing\(hovered.map { String(format: " (window %ld heard it %.0f ms before)", index(of: $0.window), $0.age * 1000) } ?? "")")
+        guard let window = browser.window, window.tabs.count > 1 else { return }
         window.moveToNewWindow(browser)
+    }
+
+    /// Puts out every window's drop highlight: a drag that ends may not tell the window it was over that it left.
+    func clearDropHighlights() {
+        for window in windows where window.isTabDropTargeted {
+            window.isTabDropTargeted = false
+        }
+    }
+
+    /// The window has no tab left: it closes now, or, during a drag, once the drag is over (with a moment's grace in
+    /// case its end is never heard).
+    func closeWhenDragAllows(_ window: TabWindowModel) {
+        guard liveSession != nil || isEndingDrag else {
+            window.dismiss()
+            return
+        }
+        UIScript.log("[ui] window \(index(of: window)) has no tab left; it closes when the drag is over")
+        windowsToClose.append(window)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.closeWindowsLeftEmpty()
+        }
+    }
+
+    /// Whether the end of a drag is moving its tab, so that a window it leaves empty waits to close.
+    @ObservationIgnored private var isEndingDrag = false
+
+    /// Closes the windows left empty a moment from now, once the drop or the drag's end is done with them.
+    private func closeWindowsLeftEmptySoon() {
+        guard !windowsToClose.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            self?.closeWindowsLeftEmpty()
+        }
+    }
+
+    private func closeWindowsLeftEmpty() {
+        let closing = windowsToClose
+        windowsToClose.removeAll()
+        for window in closing where window.tabs.isEmpty && windows.contains(where: { $0 === window }) {
+            UIScript.log("[ui] window \(index(of: window)) closes, its last tab gone")
+            window.dismiss()
+        }
+    }
+
+    /// The tab a drop on a target carries: the dragged one, as the app knows it, or else the one the drag's item names,
+    /// read without waiting (the drop is taken, and the tab moves once the item answers). False if the drag carries no
+    /// tab of this app.
+    static func resolveDroppedTab(_ providers: [NSItemProvider], at target: String, then place: @escaping @MainActor (Browser) -> Void) -> Bool {
+        if let browser = shared.draggedTab, browser.window != nil {
+            place(browser)
+            return true
+        }
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.ladybirdTab.identifier) }) else {
+            UIScript.log("[ui] drop on \(target): no tab registered and no tab item in the drag; turned down")
+            return false
+        }
+        UIScript.log("[ui] drop on \(target): no tab registered; reading the tab from the drag's item")
+        _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.ladybirdTab.identifier) { @Sendable data, error in
+            let tabID = data.flatMap { try? JSONDecoder().decode(WindowID.self, from: $0) }?.movingTab
+            let failure = error.map { "\($0)" }
+            Task { @MainActor in
+                guard let tabID, let browser = shared.browsers.first(where: { $0.id == tabID }) else {
+                    UIScript.log("[ui] drop on \(target): the item named no open tab (\(failure ?? "no error"))")
+                    return
+                }
+                UIScript.log("[ui] drop on \(target): the item named tab \(browser.engine.identifier)")
+                place(browser)
+            }
+        }
+        return true
     }
 
     /// The window for a window value as it appears: a tab that moves in, the tabs it had when the app last ran, or one
