@@ -49,7 +49,7 @@ struct PageView: UIViewRepresentable {
 // recognizer also sees the touches that land on its view's subviews: a tap on a link is the same tap as anywhere on
 // the page, and a drag that starts on one still scrolls.
 final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
-    private let engine: LBEngineView
+    let engine: LBEngineView
     // The page the view opens with once it knows its size: its window's own.
     private let startURL: String
     private var hasStarted = false
@@ -107,6 +107,14 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if TabDragProbe.isEnabled {
             addInteraction(UIDropInteraction(delegate: TabDragProbe.shared))
         }
+        // The keyboard switching to dictation and back, for the headset's log: with the field's text not arriving, it
+        // tells whether dictation ran at all while the page had the keyboard.
+        NotificationCenter.default.addObserver(self, selector: #selector(inputModeDidChange), name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
+    }
+
+    @objc private func inputModeDidChange() {
+        guard isFirstResponder else { return }
+        UIScript.log("[ui] text input: the keyboard's input mode is now \(textInputMode?.primaryLanguage ?? "unknown"), page view \(engine.identifier) first responder")
     }
 
     @available(*, unavailable)
@@ -661,6 +669,7 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         } else if isFirstResponder {
             resignFirstResponder()
             UIScript.log("[ui] keyboard: page view resigned first responder")
+            textInput.logQueries(reason: "the keyboard left the page")
         }
     }
 
@@ -674,21 +683,29 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     var spellCheckingType: UITextSpellCheckingType = .no
     var smartQuotesType: UITextSmartQuotesType = .no
     var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
 
-    func insertText(_ text: String) {
-        // Return and tab act as keys, so that a form submits and focus moves; everything else is typed text.
-        if text == "\n" {
-            engine.press(.return)
-        } else if text == "\t" {
-            engine.press(.tab)
-        } else {
-            engine.insertText(text)
+    // The page view is a UITextInput (PageTextInput.swift), which dictation needs; typing goes the way it went when the
+    // view was UIKeyInput alone (insertText and deleteBackward there).
+
+    /// The focused field's mirror, kept from the engine's reports.
+    private(set) lazy var textInput: PageTextInputModel = {
+        let model = PageTextInputModel()
+        model.willChange = { [weak self] in
+            guard let self else { return }
+            self.inputDelegate?.selectionWillChange(self)
+            self.inputDelegate?.textWillChange(self)
         }
-    }
+        model.didChange = { [weak self] in
+            guard let self else { return }
+            self.inputDelegate?.textDidChange(self)
+            self.inputDelegate?.selectionDidChange(self)
+        }
+        return model
+    }()
 
-    func deleteBackward() {
-        engine.press(.backspace)
-    }
+    weak var inputDelegate: UITextInputDelegate?
+    var markedTextStyle: [NSAttributedString.Key: Any]?
 }
 
 /// Logs what UIKit knows of a drag over a page, which SwiftUI's DropInfo does not tell: whether the session allows a

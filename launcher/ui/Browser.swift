@@ -189,6 +189,10 @@ final class Browser: NSObject, LBEngineDelegate {
         pageView?.pageDidChangeZoom(to: zoomLevel)
     }
 
+    func engineDidChangeTextInputState(_ state: LBTextInputState) {
+        pageView?.textInput.engineDidReport(state)
+    }
+
     func engineDidChangeTextInputActive(_ isActive: Bool) {
         isTextInputActive = isActive
         // A page that focuses one of its fields by script (input.focus(), autofocus) does not take the keyboard from

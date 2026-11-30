@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dictation</title>
+<!--
+  The page view as a text input (tests/ui-smoke/dictation.uiscript): dictation's results, its live marked text and its
+  corrections reach a page's fields as the engine's own input method edits, and the page sees input events for them.
+
+    a plain field                           x 20..420, y 20..60
+    a search form built as DuckDuckGo's is  x 20..420, y 100..140: a field whose value is watched the way React
+                                            watches a controlled input (a tracker of the value script last set, and a
+                                            change only when an input event finds the value different), suggestions
+                                            drawn from it, and a submit that reads it
+-->
+<style>
+  body { margin: 0; font: 18px Helvetica, sans-serif; background: #fdfbf5; }
+  input { position: absolute; left: 20px; width: 400px; height: 40px; box-sizing: border-box; font: inherit; }
+  #field { top: 20px; }
+  #q { top: 100px; }
+  #suggest { position: absolute; left: 20px; top: 150px; }
+</style>
+</head>
+<body>
+<input id="field" placeholder="dictate here">
+<form id="search"><input id="q" name="q" placeholder="search"></form>
+<div id="suggest">suggest:</div>
+<script>
+  // Every editing event either field sees, in order: type, inputType or data, isComposing.
+  window.events = [];
+  for (const id of ['field', 'q']) {
+    const field = document.getElementById(id);
+    for (const type of ['beforeinput', 'input'])
+      field.addEventListener(type, e => events.push(`${id} ${type} ${e.inputType} ${JSON.stringify(e.data)} ${e.isComposing}`));
+    for (const type of ['compositionstart', 'compositionupdate', 'compositionend'])
+      field.addEventListener(type, e => events.push(`${id} ${type} ${JSON.stringify(e.data)}`));
+  }
+
+  // React's controlled input, reduced: the value script last set is tracked through the element's own value setter,
+  // and an input event is a change only if the field's value differs from it.
+  const q = document.getElementById('q');
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  let tracked = q.value;
+  Object.defineProperty(q, 'value', {
+    configurable: true,
+    get() { return descriptor.get.call(this); },
+    set(value) { tracked = String(value); descriptor.set.call(this, value); },
+  });
+  window.changes = 0;
+  q.addEventListener('input', () => {
+    if (q.value === tracked) return;
+    tracked = q.value;
+    changes++;
+    document.getElementById('suggest').textContent = 'suggest: ' + q.value;
+  });
+  document.getElementById('search').addEventListener('submit', e => {
+    e.preventDefault();
+    document.title = 'searched: ' + q.value;
+  });
+</script>
+</body>
+</html>

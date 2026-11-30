@@ -100,8 +100,9 @@ struct PanoramaLayout: Equatable {
     /// Room before the first column and after the last, inside the row's scroll view, which cuts off what is drawn
     /// past its bounds: a title's gaze highlight at either end needs it (docs/decisions.md, highlights never cut).
     var margin: CGFloat = 40
-    /// Room above the titles, for the same reason.
-    var verticalRoom: CGFloat = 12
+    /// Room above the titles, for the same reason: 20 points, as round the ornament's tabs, where 12 left the top of a
+    /// highlight close to the window's edge.
+    var verticalRoom: CGFloat = 20
     /// Room below the pages, for the row's scroll indicator.
     var bottomRoom: CGFloat = 28
     /// A title's height, and the gap between it and its page.
@@ -131,6 +132,11 @@ struct PanoramaLayout: Equatable {
             layout.maximumVisibleColumns = 4
         }
         layout.curveRadius = isCurved ? curveRadius : nil
+        // A screenshot that needs the window's bottom in the simulator's view keeps the window's height
+        // (LADYBIRD_AVP_WINDOW_HEIGHT, App.swift).
+        if !(ProcessInfo.processInfo.environment["LADYBIRD_AVP_WINDOW_HEIGHT"] ?? "").isEmpty {
+            layout.preferredHeight = nil
+        }
         return layout
     }
 
@@ -155,8 +161,19 @@ struct PanoramaLayout: Equatable {
 
     /// The window size panorama asks for, from the size the window has.
     func windowSize(columns: Int, from size: CGSize) -> CGSize {
-        CGSize(width: windowWidth(columns: columns), height: max(size.height, preferredHeight ?? 0))
+        CGSize(width: min(windowWidth(columns: columns), Self.screenshotWidthLimit), height: max(size.height, preferredHeight ?? 0))
     }
+
+    /// A launch may ask for a narrower panorama window (LADYBIRD_AVP_PANORAMA_WIDTH, in points), so that both of its
+    /// sides are in the simulator's screenshot, where a title cut by the window's edge would show.
+    static let screenshotWidthLimit: CGFloat = ProcessInfo.processInfo.environment["LADYBIRD_AVP_PANORAMA_WIDTH"]
+        .flatMap(Double.init).map { CGFloat(min(max($0, 800), 4000)) } ?? .greatestFiniteMagnitude
+
+    /// A title's capsule: narrower than its column, so that it can move along the column to stay inside the window
+    /// when the window's edge cuts the column (titlePlacement).
+    var titleWidth: CGFloat { min((columnWidth * 0.6).rounded(), 480) }
+    /// The least room between a title's capsule and the window's sides: its gaze highlight is never cut.
+    var titleMargin: CGFloat = 24
 
     /// A page's height in a window of the given content height.
     func pageHeight(inHeight height: CGFloat) -> CGFloat {
@@ -193,6 +210,78 @@ struct PanoramaLayout: Equatable {
         guard let radius = curveRadius, radius > 0 else { return 0 }
         let half = columnWidth / 2
         return (radius * radius + half * half).squareRoot() - radius + 4
+    }
+
+    /// Where a column's title goes along its column, for the column's middle that far along the flat row from the
+    /// viewport's left edge: `offset` from the column's middle in the column's own plane, and `opacity`. A title near
+    /// the window's side is cut there: the simulator, with the window narrow enough to show both sides, drew a title's
+    /// glass, and so its highlight, only as far as the window's edge as the eye sees it, a forward column's title
+    /// reaching past that edge in perspective although it is inside the window's width. So a title stays inside the
+    /// window by titleMargin both as the window lays it out and as seen from an eye titleEyeDistance in front of the
+    /// window's middle (nearer than any the headset showed, so further out), moving along its column towards the
+    /// window's middle as far as the column goes, and fades out before any part of it would cross that line: a title
+    /// is either whole or not there to be looked at.
+    func titlePlacement(columnMidX: CGFloat, viewportWidth: CGFloat) -> (offset: CGFloat, opacity: Double) {
+        let pose = pose(atDistance: columnMidX - viewportWidth / 2)
+        let cosine = Double(cos(pose.angle)), sine = Double(sin(pose.angle))
+        guard cosine > 0.05 else { return (0, 0) }
+        let middle = Double(viewportWidth) / 2
+        // The column's middle as drawn, from the window's middle, and how far it stands forward.
+        let drawn = Double(columnMidX + pose.dx) - middle, forward = Double(pose.dz)
+        let half = Double(columnWidth) / 2
+        let left = Double(titleMargin) - middle, right = middle - Double(titleMargin)
+        var low = max((left - drawn) / cosine, -half)
+        var high = min((right - drawn) / cosine, half)
+        // Seen from the eye, a point u along the column is at (drawn + u cos a) D / (D - forward - u sin a) from the
+        // window's middle; each side's limit is where that reaches the side.
+        let eye = Double(Self.titleEyeDistance)
+        let rightScale = eye * cosine + right * sine, leftScale = eye * cosine + left * sine
+        if rightScale > 0 {
+            high = min(high, (right * (eye - forward) - drawn * eye) / rightScale)
+        }
+        if leftScale > 0 {
+            low = max(low, (left * (eye - forward) - drawn * eye) / leftScale)
+        }
+        let width = Double(titleWidth)
+        let room = high - low
+        guard room >= width else { return (0, 0) }
+        let offset = min(max(0, low + width / 2), high - width / 2)
+        // A fade over the last 40 points of room, not a blink.
+        return (CGFloat(offset), min((room - width) / 40, 1))
+    }
+
+    /// The eye's distance titlePlacement keeps titles inside the window for. visionOS 27's simulator hit tests as from
+    /// about 1550 points in front; a nearer eye sees a forward title further out, so a title kept in for it is kept in
+    /// for any eye further back, straight in front.
+    static let titleEyeDistance: CGFloat = 1000
+
+    /// The scroll indicator: a thin bar under the pages, cut into short slices, each turned and moved onto the curve as
+    /// a column is, a little in front of it. A column is a flat panel touching the circle at its middle, so every
+    /// point of every column is on the circle or behind it, and nothing on the circle can be covered by a column from
+    /// an eye inside it; a bar flat at the window's plane was covered where the columns either side of the middle
+    /// stood forward of it (check-occlusion holds both to rays from a spread of eyes).
+    static let indicatorTrackWidth: CGFloat = 1000
+    static let indicatorSliceWidth: CGFloat = 20
+    static let indicatorFrontGap: CGFloat = 4
+
+    /// The pose of an indicator slice whose middle is at that x in the viewport.
+    func indicatorPose(atViewportX x: CGFloat, viewportWidth: CGFloat) -> PanoramaColumnPose {
+        var pose = pose(atDistance: x - viewportWidth / 2)
+        pose.dz += Self.indicatorFrontGap
+        return pose
+    }
+
+    /// The indicator's track in the viewport: under the middle, no wider than the window less the row's margins.
+    func indicatorTrack(viewportWidth: CGFloat) -> (minX: CGFloat, width: CGFloat) {
+        let width = min(Self.indicatorTrackWidth, max(viewportWidth - 2 * margin, 0))
+        // Whole slices, so that the bar's ends are slices' ends.
+        let sliced = (width / Self.indicatorSliceWidth).rounded(.down) * Self.indicatorSliceWidth
+        return ((viewportWidth - sliced) / 2, sliced)
+    }
+
+    /// The middle of the indicator's 6 point bar, from the window's top, in a window that high.
+    func indicatorMidY(inHeight height: CGFloat) -> CGFloat {
+        height - bottomRoom / 2
     }
 
     /// How far either side of the viewport's middle the row shows, measured along the row. A curved row draws its
@@ -284,7 +373,8 @@ struct PanoramaView: View {
                 HStack(alignment: .top, spacing: layout.spacing) {
                     ForEach(window.tabs, id: \.id) { browser in
                         PanoramaColumn(browser: browser, window: window, isLive: window.isShowing(browser),
-                                       width: layout.columnWidth, pageHeight: pageHeight, layout: layout)
+                                       width: layout.columnWidth, pageHeight: pageHeight, layout: layout,
+                                       viewportWidth: viewportWidth)
                             // The curve: each column turned to face the viewer and moved onto the circle, for where
                             // it is in the viewport now. A visual effect, so a scroll moves the columns along the arc
                             // without laying the row out again, and the row's layout, its scrolling and the live
@@ -341,7 +431,10 @@ struct PanoramaView: View {
 
     private func scroll(to request: PanoramaScrollRequest?, viewportWidth: CGFloat, isAnimated: Bool) {
         guard let request else { return }
-        let x = layout.offset(centering: request.index, viewportWidth: viewportWidth, count: window.tabs.count)
+        var x = layout.offset(centering: request.index, viewportWidth: viewportWidth, count: window.tabs.count)
+        if let offset = request.offset {
+            x = min(max(offset, 0), max(layout.contentWidth(columns: window.tabs.count) - viewportWidth, 0))
+        }
         if isAnimated {
             withAnimation { position.scrollTo(x: x) }
         } else {
@@ -364,35 +457,47 @@ final class PanoramaIndicatorModel {
 }
 
 /// The row's scroll indicator: a slim bar under the pages, shown while the row moves and for a moment after, as the
-/// system's own indicators come and go. It sits inside the window's room below the pages, so nothing cuts it.
+/// system's own indicators come and go. It sits inside the window's room below the pages, bent onto the curve in
+/// slices (PanoramaLayout.indicatorPose), so that no column stands in front of it.
 private struct PanoramaIndicator: View {
     let model: PanoramaIndicatorModel
     let isShown: Bool
     let layout: PanoramaLayout
 
-    /// About a narrow column and a third: under the middle of the row, where the curve is nearest the window's plane.
-    static let trackWidth: CGFloat = 1000
-
     var body: some View {
         let scroll = model.scroll
         GeometryReader { proxy in
-            let track = max(proxy.size.width, 1)
+            let viewportWidth = proxy.size.width
+            let track = layout.indicatorTrack(viewportWidth: viewportWidth)
             let ratio = scroll.contentWidth > 0 ? min(scroll.viewportWidth / scroll.contentWidth, 1) : 1
-            let thumb = max(track * ratio, 40)
+            let thumb = max(track.width * ratio, 40)
             let travel = max(scroll.contentWidth - scroll.viewportWidth, 1)
             let progress = min(max(scroll.offset / travel, 0), 1)
-            Capsule()
-                .fill(.secondary)
-                .frame(width: thumb, height: 6)
-                .offset(x: (track - thumb) * progress)
+            let thumbX = (track.width - thumb) * progress
+            let slice = PanoramaLayout.indicatorSliceWidth
+            let count = Int(track.width / slice)
+            HStack(spacing: 0) {
+                ForEach(0..<count, id: \.self) { index in
+                    let sliceMinX = CGFloat(index) * slice
+                    let pose = layout.indicatorPose(atViewportX: track.minX + sliceMinX + slice / 2, viewportWidth: viewportWidth)
+                    // The part of the thumb in this slice: the whole capsule, moved and cut to the slice.
+                    Capsule()
+                        .fill(.secondary)
+                        .frame(width: thumb, height: 6)
+                        .offset(x: thumbX - sliceMinX)
+                        .frame(width: slice, height: 6, alignment: .leading)
+                        .clipped()
+                        .rotation3DEffect(.radians(PanoramaColumnPose.rotationSign * pose.angle), axis: (x: 0, y: 1, z: 0))
+                        .offset(x: pose.dx)
+                        .offset(z: pose.dz)
+                }
+            }
+            .frame(width: track.width, height: 6)
+            .offset(x: track.minX)
+            .frame(width: viewportWidth, height: 6, alignment: .leading)
         }
         .frame(height: 6)
-        // A short track under the middle of the row, raised to the curve's front: a track the window's width, at
-        // the window's plane, ran behind the columns at either end, which stand forward of it and cover it.
-        .frame(maxWidth: Self.trackWidth)
-        .padding(.horizontal, layout.margin)
         .padding(.bottom, (layout.bottomRoom - 6) / 2)
-        .offset(z: layout.curveLift)
         // Only a row that scrolls has one.
         .opacity(isShown && scroll.contentWidth > scroll.viewportWidth + 1 ? 1 : 0)
         .animation(.easeInOut(duration: 0.3), value: isShown)
@@ -416,9 +521,10 @@ private struct PanoramaColumn: View {
     let width: CGFloat
     let pageHeight: CGFloat
     let layout: PanoramaLayout
+    let viewportWidth: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: layout.titleGap) {
+        VStack(alignment: .center, spacing: layout.titleGap) {
             Button {
                 UIScript.log("[ui] panorama: title of tab \(browser.engine.identifier) tapped")
                 window.leavePanorama(showing: browser)
@@ -449,7 +555,7 @@ private struct PanoramaColumn: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 18)
-                .frame(width: width, height: layout.titleHeight)
+                .frame(width: layout.titleWidth, height: layout.titleHeight)
                 .background(browser === window.selected ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.regularMaterial), in: .capsule)
                 .contentShape(.capsule)
             }
@@ -460,6 +566,18 @@ private struct PanoramaColumn: View {
             .hoverOutline(.capsule)
             .accessibilityLabel(browser.title.isEmpty ? "Tab" : browser.title)
             .accessibilityHint("Shows this tab and leaves panorama")
+            // Kept inside the window, whole or faded out (PanoramaLayout.titlePlacement). A title faded out is also
+            // shrunk to nothing where it stands, so that no gaze can light it there, cut at the window's edge:
+            // hit testing follows a visual effect's transform (check-curve), where whether it skips a view of no
+            // opacity is not something the simulator can show.
+            .visualEffect { content, geometry in
+                let frame = geometry.frame(in: .scrollView(axis: .horizontal))
+                let placement = layout.titlePlacement(columnMidX: frame.midX, viewportWidth: viewportWidth)
+                return content
+                    .offset(x: placement.offset)
+                    .opacity(placement.opacity)
+                    .scaleEffect(placement.opacity > 0 ? 1 : 0.001)
+            }
             // The page itself: the tab's own view, hidden while its column is not live. Behind it, the column's glass,
             // which is what a column that is not live shows.
             PageView(browser: browser, isShown: isLive, isInPanorama: true)
@@ -469,5 +587,126 @@ private struct PanoramaColumn: View {
                 .background(.regularMaterial, in: .rect(cornerRadius: PageView.panoramaCornerRadius))
                 .transition(.identity)
         }
+    }
+}
+
+/// Whether anything in a panorama can cover the scroll indicator or a column's title, by rays: UIKit's conversions drop
+/// depth, so a check in the window's plane cannot see what stands in front of what, which is how a bar that every
+/// such check passed was covered on the headset. Points are the window's, x to the right and y down from its top left,
+/// z towards the viewer from its plane; each column is the flat panel the curve makes of it, its title and page.
+enum PanoramaOcclusion {
+    struct Point {
+        var x: Double
+        var y: Double
+        var z: Double
+    }
+
+    struct Panel {
+        var index: Int
+        var centerX: Double
+        var centerZ: Double
+        var angle: Double
+        var halfWidth: Double
+        var top: Double
+        var bottom: Double
+
+        /// A point of the panel, u along it from its middle (towards the viewer for a column right of the middle).
+        func point(u: Double, y: Double) -> Point {
+            Point(x: centerX + u * cos(angle), y: y, z: centerZ + u * sin(angle))
+        }
+    }
+
+    /// Every column of a row of `count` scrolled to the offset, as the curve (or the flat row) places it.
+    static func panels(layout: PanoramaLayout, offset: CGFloat, viewportWidth: CGFloat, height: CGFloat, count: Int) -> [Panel] {
+        let top = Double(layout.verticalRoom)
+        let bottom = top + Double(layout.titleHeight + layout.titleGap + layout.pageHeight(inHeight: height))
+        return (0..<count).map { index in
+            let midX = layout.columnMinX(index) + layout.columnWidth / 2 - offset
+            let pose = layout.pose(atDistance: midX - viewportWidth / 2)
+            return Panel(index: index, centerX: Double(midX + pose.dx), centerZ: Double(pose.dz), angle: pose.angle,
+                         halfWidth: Double(layout.columnWidth / 2), top: top, bottom: bottom)
+        }
+    }
+
+    /// The first panel, other than the one excluded, that the segment from the point to the eye passes through.
+    static func blocker(of point: Point, eye: Point, panels: [Panel], excluding: Int? = nil) -> Int? {
+        let dx = eye.x - point.x, dy = eye.y - point.y, dz = eye.z - point.z
+        for panel in panels where panel.index != excluding {
+            // The panel's plane: normal (-sin a, 0, cos a) through its middle.
+            let nx = -sin(panel.angle), nz = cos(panel.angle)
+            let denominator = nx * dx + nz * dz
+            guard abs(denominator) > 1e-9 else { continue }
+            let t = (nx * (panel.centerX - point.x) + nz * (panel.centerZ - point.z)) / denominator
+            guard t > 1e-6, t < 1 else { continue }
+            let x = point.x + t * dx, y = point.y + t * dy, z = point.z + t * dz
+            let u = (x - panel.centerX) * cos(panel.angle) + (z - panel.centerZ) * sin(panel.angle)
+            if abs(u) <= panel.halfWidth && y >= panel.top && y <= panel.bottom {
+                return panel.index
+            }
+        }
+        return nil
+    }
+
+    /// Eyes spread over where a viewer stands: level with the window's top, middle and bottom, a step to either side,
+    /// and at three distances, all nearer than the curve's centre (2400 points and the lift in front of the window).
+    static func eyes(viewportWidth: CGFloat, height: CGFloat) -> [Point] {
+        var eyes: [Point] = []
+        for x in [-600.0, 0, 600] {
+            for y in [0.0, Double(height) / 2, Double(height)] {
+                for z in [1000.0, 1550, 2200] {
+                    eyes.append(Point(x: Double(viewportWidth) / 2 + x, y: y, z: z))
+                }
+            }
+        }
+        return eyes
+    }
+
+    /// Points of the indicator's bar: each slice's middle and ends, at the bar's top and bottom.
+    static func indicatorPoints(layout: PanoramaLayout, viewportWidth: CGFloat, height: CGFloat) -> [Point] {
+        let track = layout.indicatorTrack(viewportWidth: viewportWidth)
+        let slice = PanoramaLayout.indicatorSliceWidth
+        let midY = Double(layout.indicatorMidY(inHeight: height))
+        var points: [Point] = []
+        for index in 0..<Int(track.width / slice) {
+            let x = track.minX + (CGFloat(index) + 0.5) * slice
+            let pose = layout.indicatorPose(atViewportX: x, viewportWidth: viewportWidth)
+            let panel = Panel(index: -1, centerX: Double(x + pose.dx), centerZ: Double(pose.dz), angle: pose.angle,
+                              halfWidth: Double(slice / 2), top: 0, bottom: 0)
+            for u in [-Double(slice) / 2, 0, Double(slice) / 2] {
+                for y in [midY - 3, midY + 3] {
+                    points.append(panel.point(u: u, y: y))
+                }
+            }
+        }
+        return points
+    }
+
+    /// The indicator as 8f66e03 placed it: flat, 1000 points under the middle, at the curve's lift. For the check's
+    /// own check: rays must find it covered, or they could not see what the headset showed.
+    static func formerIndicatorPoints(layout: PanoramaLayout, viewportWidth: CGFloat, height: CGFloat) -> [Point] {
+        let midY = Double(layout.indicatorMidY(inHeight: height))
+        let width = min(1000, Double(viewportWidth - 2 * layout.margin))
+        let start = Double(viewportWidth) / 2 - width / 2
+        return stride(from: start, through: start + width, by: 20).flatMap { x in
+            [Point(x: x, y: midY - 3, z: Double(layout.curveLift)), Point(x: x, y: midY + 3, z: Double(layout.curveLift))]
+        }
+    }
+
+    /// Points of each title shown, with its column's index: along its capsule at its top, middle and bottom.
+    static func titlePoints(layout: PanoramaLayout, panels: [Panel], offset: CGFloat, viewportWidth: CGFloat) -> [(index: Int, point: Point)] {
+        var points: [(Int, Point)] = []
+        let top = Double(layout.verticalRoom)
+        for panel in panels {
+            let midX = layout.columnMinX(panel.index) + layout.columnWidth / 2 - offset
+            let placement = layout.titlePlacement(columnMidX: midX, viewportWidth: viewportWidth)
+            guard placement.opacity > 0 else { continue }
+            let half = Double(layout.titleWidth) / 2
+            for u in stride(from: Double(placement.offset) - half, through: Double(placement.offset) + half, by: 20) {
+                for y in [top + 2, top + Double(layout.titleHeight) / 2, top + Double(layout.titleHeight) - 2] {
+                    points.append((panel.index, panel.point(u: u, y: y)))
+                }
+            }
+        }
+        return points
     }
 }

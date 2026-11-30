@@ -25,6 +25,8 @@
 #                                  script, until it logs done or this runs out).
 #   SKIP_BUILD=1                   use the app already built.
 #   LADYBIRD_AVP_SCALE=n           pixels per point instead of the window's.
+#   PANORAMA_WIDTH=n               the widest window panorama asks for, in points, so that
+#                                  both sides of the row are in the screenshot.
 #   WINDOW_HEIGHT=n                the window's height in points (default 860), lower to
 #                                  get the ornament into the simulator's screenshot.
 set -eu
@@ -66,6 +68,7 @@ SIMCTL_CHILD_LADYBIRD_AVP_SCALE=${LADYBIRD_AVP_SCALE:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SHOW_TARGETS=${SHOW_TARGETS:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_SHOW_HOVER=${SHOW_HOVER:-} \
 SIMCTL_CHILD_LADYBIRD_AVP_WINDOW_HEIGHT=${WINDOW_HEIGHT:-} \
+SIMCTL_CHILD_LADYBIRD_AVP_PANORAMA_WIDTH=${PANORAMA_WIDTH:-} \
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" > /dev/null
 # A crash marker counts only at the start of a line, where AK's verification
 # and assertion failures, unexpected errors and Rust panics print it. A page's
