@@ -1,0 +1,35 @@
+LibMedia: decode AAC with AudioToolbox on visionOS too.
+
+AudioToolboxAudioDecoder is already built on every Apple OS, but only
+macOS registered it, and the bundled FFmpeg has no AAC decoder. visionOS
+has the same AudioConverter, so it registers the decoder as macOS does.
+
+--- a/Libraries/LibMedia/DecoderRegistrations.cpp
++++ b/Libraries/LibMedia/DecoderRegistrations.cpp
+@@ -9,7 +9,7 @@
+ #include <LibMedia/FFmpeg/FFmpegAudioDecoder.h>
+ #include <LibMedia/RemoteVideoDecoder.h>
+ #include <LibMediaCodecs/FFmpeg/FFmpegVideoDecoder.h>
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ #    include <LibMedia/AudioToolbox/AudioToolboxAudioDecoder.h>
+ #endif
+ #ifdef AK_OS_LINUX
+@@ -55,7 +55,7 @@ static DecoderErrorOr<NonnullOwnPtr<AudioDecoder>> create_ffmpeg_audio_decoder(C
+     return NonnullOwnPtr<AudioDecoder> { TRY(FFmpeg::FFmpegAudioDecoder::try_create(codec_id, sample_specification, codec_initialization_data)) };
+ }
+ 
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+ static DecoderErrorOr<NonnullOwnPtr<AudioDecoder>> create_audiotoolbox_audio_decoder(CodecID codec_id, Audio::SampleSpecification const& sample_specification, ReadonlyBytes codec_initialization_data)
+ {
+     return NonnullOwnPtr<AudioDecoder> { TRY(AudioToolbox::AudioToolboxAudioDecoder::try_create(codec_id, sample_specification, codec_initialization_data)) };
+@@ -72,7 +72,7 @@ static DecoderErrorOr<NonnullOwnPtr<AudioDecoder>> create_windows_media_foundati
+ ReadonlySpan<AudioDecoderRegistration> audio_decoders()
+ {
+     static constexpr Array decoders {
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_MACOS) || defined(AK_OS_VISIONOS)
+         AudioDecoderRegistration { AudioToolbox::AudioToolboxAudioDecoder::capabilities, create_audiotoolbox_audio_decoder },
+ #endif
+ #ifdef AK_OS_WINDOWS
