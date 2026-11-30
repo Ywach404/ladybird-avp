@@ -51,6 +51,7 @@ check-web-content 3
 check-window-tabs 1
 check-selected
 check dragged-out-without-reload window.marker === 7 && document.title === 'tabs #first'
+check-page-shown shown-after-drag-out
 check-drag-sources
 window 0
 check-window-tabs 2
@@ -66,3 +67,4 @@ check-window-tabs 3
 check-tab-index 1
 check-selected
 check dropped-in-without-reload window.marker === 7
+check-page-shown shown-after-drop-in-tab-bar

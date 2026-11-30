@@ -71,6 +71,7 @@ check-web-content 3
 check-window-tabs 1
 check-selected
 check moved-without-reload window.marker === 42 && document.title === 'tabs #blank'
+check-page-shown shown-after-move-to-new-window
 snapshot tab-moved
 window 0
 check-window-tabs 2

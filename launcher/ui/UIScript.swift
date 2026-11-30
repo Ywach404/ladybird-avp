@@ -80,6 +80,9 @@
 //   use                    what using the current tab's window does (a tap, or the window coming to the front)
 //   memory-guard <mb>      sets the memory guard's limit and runs it once now; logs the tab it unloaded, if any
 //   check-unloaded <bool>  checks whether the current tab is unloaded
+//   check-page-shown <name>  checks that the current tab's page view is on screen in its own window, with nothing over
+//                          it hidden, that it is handed a new frame when the page changes, and that the window, drawn,
+//                          shows that frame where the view is
 
 import Foundation
 import ImageIO
@@ -202,7 +205,8 @@ enum UIScript {
                 check("drop-in-window \(argument)", false, detail: "\(tabs.windows.count) windows open")
                 return true
             }
-            tabs.windows[parts[0]].place(browser, at: parts[1])
+            // Through what the tab bar's drop does, animation included.
+            TabDropDelegate.take(browser, into: tabs.windows[parts[0]], at: parts[1], by: "tab bar")
             // A window left with no tab closes on the next turns of the run loop.
             try? await Task.sleep(for: .milliseconds(500))
             log("[script] dropped; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
@@ -211,7 +215,8 @@ enum UIScript {
                 check("drop-on-window \(argument)", false, detail: "\(tabs.windows.count) windows open")
                 return true
             }
-            WindowDropDelegate.drop(browser, on: tabs.windows[number])
+            // Through what the window's drop does, animation included.
+            WindowDropDelegate.take(browser, on: tabs.windows[number], by: "window page")
             // A window left with no tab closes on the next turns of the run loop.
             try? await Task.sleep(for: .milliseconds(500))
             log("[script] dropped on a window; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
@@ -334,6 +339,9 @@ enum UIScript {
             let victim = tabs.checkMemory()
             log(String(format: "[script] memory guard at %.0f MB, footprint %.0f MB: %@", tabs.limitMegabytes, LBEngine.footprintMegabytes,
                        victim.map { "unloaded view \($0.engine.identifier)" } ?? "nothing unloaded"))
+        case "check-page-shown":
+            guard let browser = current else { return true }
+            await checkPageShown(browser, name: argument.isEmpty ? "page-shown" : argument)
         case "check-unloaded":
             let expected = argument == "true"
             let actual = current?.isUnloaded ?? false
@@ -551,6 +559,104 @@ enum UIScript {
         default:
             log("[script] unknown command \(name)")
         }
+    }
+
+    /// Whether the tab's page is on screen in its window and painting there: on the headset a tab moved into another
+    /// window showed only the window's glass, with its frames still arriving, until a tab switch.
+    private static func checkPageShown(_ browser: Browser, name: String) async {
+        // A move settles over a few turns of the run loop: SwiftUI places the views, and a window left empty closes.
+        try? await Task.sleep(for: .milliseconds(600))
+        guard let view = browser.pageView, let model = browser.window else {
+            return check(name, false, detail: "the tab has no page view or no window")
+        }
+        // A fade under way ends; one that never ends is what the headset showed, the page left as the window's glass.
+        func fadedBy() -> [String] {
+            var found: [String] = []
+            var ancestor: UIView? = view
+            while let current = ancestor {
+                if current.isHidden || current.alpha < 0.99 {
+                    found.append("\(type(of: current)) hidden \(current.isHidden) alpha \(String(format: "%.3f", current.alpha))")
+                }
+                ancestor = current.superview
+            }
+            return found
+        }
+        let start = Date()
+        var hiddenBy = fadedBy()
+        for _ in 0..<50 where !hiddenBy.isEmpty {
+            try? await Task.sleep(for: .milliseconds(100))
+            hiddenBy = fadedBy()
+        }
+        let settled = Int(Date().timeIntervalSince(start) * 1000)
+        // The view's window must be its tab window's: the one its sibling tabs' views are in, and no other window's.
+        let siblings = model.tabs.filter { $0 !== browser }.compactMap { $0.pageView?.window }
+        let others = Tabs.shared.windows.filter { $0 !== model }.flatMap(\.tabs).compactMap { $0.pageView?.window }
+        let window = view.window
+        let inOwnWindow = window != nil && siblings.allSatisfy { $0 === window } && !others.contains { $0 === window }
+        let scene = window?.windowScene.map { "\($0.activationState.rawValue)" } ?? "none"
+        // A change to the page, which WebContent paints and hands the view.
+        let before = view.presentedFrameCount
+        _ = await evaluate("document.documentElement.style.outline = (document.documentElement.style.outline ? '' : '1px solid rgba(0,0,0,0.01)'); return '';", browser: browser)
+        for _ in 0..<30 where view.presentedFrameCount == before {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let newFrames = view.presentedFrameCount - before
+        // The window drawn, at points across the view, against the frame's own pixels there: a view out of the window,
+        // faded out or under something does not show them. Most must match: a control drawn over the page may differ.
+        var sample = "no sample"
+        var samplesFrame = false
+        if let window, let frame = view.shownFrame, view.bounds.width > 1 {
+            let scale = Double(frame.width) / view.bounds.width
+            var matches = 0
+            var described: [String] = []
+            let points = [(0.25, 0.25), (0.75, 0.25), (0.5, 0.5), (0.25, 0.75), (0.75, 0.75)].map {
+                CGPoint(x: view.bounds.width * $0.0, y: min(view.bounds.height, Double(frame.height) / scale) * $0.1)
+            }
+            for point in points {
+                let drawn = pixel(of: window.layer, at: view.convert(point, to: window), scale: scale)
+                let own = pixel(of: frame, at: CGPoint(x: point.x * scale, y: point.y * scale))
+                if drawn[3] > 200 && zip(drawn.prefix(3), own.prefix(3)).allSatisfy({ abs(Int($0) - Int($1)) <= 8 }) {
+                    matches += 1
+                }
+                described.append("\(drawn.prefix(3).map(String.init).joined(separator: ","))/\(own.prefix(3).map(String.init).joined(separator: ","))")
+            }
+            samplesFrame = matches >= 4
+            sample = "\(matches) of \(points.count) points show the frame (window/frame: \(described.joined(separator: " ")))"
+        }
+        var chain: [String] = []
+        var ancestor = view.superview
+        while let current = ancestor, chain.count < 4 {
+            chain.append("\(type(of: current))")
+            ancestor = current.superview
+        }
+        let passed = window != nil && hiddenBy.isEmpty && inOwnWindow && newFrames > 0 && samplesFrame
+        check(name, passed, detail: "window \(window != nil ? "set" : "none"), own window \(inOwnWindow), scene state \(scene), hidden by \(hiddenBy.isEmpty ? "nothing (settled in \(settled) ms)" : hiddenBy.joined(separator: ", ") + " after 5 s"), \(newFrames) new frames, \(sample), superviews \(chain.isEmpty ? "none" : chain.joined(separator: " < "))")
+    }
+
+    /// One pixel of a layer as drawn at a scale, RGBA: at the frame's own scale, so that text in it is drawn as sharp as in
+    /// the frame and its edges compare.
+    private static func pixel(of layer: CALayer, at point: CGPoint, scale: Double) -> [UInt8] {
+        var data = [UInt8](repeating: 0, count: 4)
+        data.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            // UIKit's coordinates, flipped, with the point at the context's one pixel.
+            context.translateBy(x: -point.x * scale, y: point.y * scale + 1)
+            context.scaleBy(x: scale, y: -scale)
+            layer.render(in: context)
+        }
+        return data
+    }
+
+    private static func pixel(of image: CGImage, at point: CGPoint) -> [UInt8] {
+        var data = [UInt8](repeating: 0, count: 4)
+        data.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            // The image's top left is its first row; CGContext's origin is the bottom left.
+            context.draw(image, in: CGRect(x: -point.x, y: point.y + 1 - Double(image.height), width: Double(image.width), height: Double(image.height)))
+        }
+        return data
     }
 
     private static func logKeyboard(browser: Browser) {

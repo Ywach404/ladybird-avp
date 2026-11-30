@@ -10,7 +10,7 @@
 # which lights no window; and a drop that finds no tab registered and reads the drag's item.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/window-drop.uiscript WINDOW_HEIGHT=520 \
-#       WAIT_S=200 scripts/browser-xrsimulator.sh window-drop
+#       WAIT_S=280 scripts/browser-xrsimulator.sh window-drop
 wait 2500
 wait-load
 check-windows 1
@@ -39,6 +39,7 @@ check-window-tabs 2
 check-tab-index 1
 check-selected
 check dropped-anywhere-without-reload window.marker === 9 && document.title === 'tabs #first'
+check-page-shown shown-after-dropped-anywhere-without-reload
 window 0
 check-window-tabs 1
 window 1
@@ -48,6 +49,7 @@ check-window-tabs 2
 check-tab-index 1
 check-selected
 check dropped-back-without-reload window.marker === 9
+check-page-shown shown-after-dropped-back-without-reload
 window 1
 check-window-tabs 1
 drop-on-window 0
@@ -58,6 +60,7 @@ check-window-tabs 3
 check-tab-index 2
 check-selected
 check last-tab-start-page location.pathname.endsWith('/start/start.html')
+check-page-shown shown-after-last-tab-dropped
 select-tab 1
 check still-marked window.marker === 9
 check-highlight all off
@@ -83,6 +86,7 @@ check-window-tabs 4
 check-tab-index 3
 check-selected
 check only-tab-dropped-without-reload window.marker === 11
+check-page-shown shown-after-only-tab-dropped-without-reload
 drag-end move
 check-windows 1
 check-window-tabs 4
@@ -95,6 +99,7 @@ check-window-tabs 1
 check-selected
 check-highlight all off
 check passed-over-nothing-to-own-window window.marker === 11
+check-page-shown shown-after-passed-over-nothing-to-own-window
 drag-begin
 drag-over 0
 check-highlight 0 on
@@ -105,6 +110,7 @@ check-window-tabs 4
 check-tab-index 3
 check-selected
 check cancel-over-window-moved-there window.marker === 11
+check-page-shown shown-after-cancel-over-window-moved-there
 drag-begin
 drag-over 0
 drag-leave 0
@@ -135,11 +141,24 @@ check-highlight all off
 check-windows 2
 check-window-tabs 2
 check left-one-window-for-another window.marker === 9
+check-page-shown shown-after-left-one-window-for-another
 drag-drop 0 by-item
 check-windows 2
 check-window-tabs 3
 check-tab-index 2
 check-selected
 check dropped-by-item window.marker === 9
+check-page-shown shown-after-dropped-by-item
+press New Window
+check-windows 3
+window 2
+js window.marker = 13; return 'marked'
+drag-begin
+drag-over 0
+drag-drop 0
+drag-end move
+check-windows 2
+check-page-shown shown-after-only-tab-dropped-drag-over
+check only-tab-dropped-drag-over window.marker === 13
 drop-highlight 0 on
 wait 800

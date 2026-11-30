@@ -17,8 +17,14 @@ struct BrowserWindow: View {
                     .opacity(isShown ? 1 : 0)
                     .allowsHitTesting(isShown)
                     .accessibilityHidden(!isShown)
+                    // A page comes and goes at once, never in a fade: a tab dropped in from another window arrived under
+                    // the drop's animation, and on the headset its page stayed the window's bare glass, its frames
+                    // still arriving, until a tab switch set its opacity again (that the fade stuck is inferred).
+                    .transition(.identity)
             }
         }
+        // Nothing in the page area animates, whatever change brought it: the drops animate the tab bar.
+        .transaction { $0.animation = nil }
         // A tab of another window let go of anywhere on this one comes in, in front (WindowDropDelegate). The tab bar's
         // own drops sit inside this one and win over it, for placing a tab at a gap.
         .overlay {

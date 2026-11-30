@@ -236,7 +236,7 @@ private struct TabDragEnd: ViewModifier {
 /// move, which is only for a drag whose session allows it: the headset ended every drag onto another window as a
 /// cancel, with no drop, and a move the session did not allow would end so (inferred). Every call is logged once per
 /// change, with the target's name, for the headset.
-private struct TabDropDelegate: DropDelegate {
+struct TabDropDelegate: DropDelegate {
     let window: TabWindowModel
     /// The gap before which the tab goes in, for where the drag is over the target.
     let position: (CGPoint) -> Int
@@ -276,11 +276,16 @@ private struct TabDropDelegate: DropDelegate {
         let target = target
         UIScript.log("[ui] perform drop on \(target) of window \(Tabs.shared.index(of: window))")
         return Tabs.resolveDroppedTab(info.itemProviders(for: [.ladybirdTab]), at: target) { browser in
-            UIScript.log("[ui] drop: tab \(browser.engine.identifier) at \(position) of window \(Tabs.shared.index(of: window))")
-            withAnimation {
-                window.place(browser, at: position)
-            }
-            Tabs.shared.dragWasTaken(by: target)
+            Self.take(browser, into: window, at: position, by: target)
         }
+    }
+
+    /// The drop of the dragged tab at a gap of the bar, and the end of the drag it was; a scripted session calls it too.
+    static func take(_ browser: Browser, into window: TabWindowModel, at position: Int, by target: String) {
+        UIScript.log("[ui] drop: tab \(browser.engine.identifier) at \(position) of window \(Tabs.shared.index(of: window))")
+        withAnimation {
+            window.place(browser, at: position)
+        }
+        Tabs.shared.dragWasTaken(by: target)
     }
 }

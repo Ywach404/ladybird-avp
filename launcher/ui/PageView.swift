@@ -34,6 +34,8 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private var lastPanTranslation = CGPoint.zero
     private var momentum: Momentum?
     private(set) var shownFrame: CGImage?
+    /// How many frames the view has been handed, for a scripted check that the page goes on painting.
+    private(set) var presentedFrameCount = 0
 
     // The frame sits in a layer of its own, under the target views, so that a pinch can scale it alone.
     private let frameLayer = CALayer()
@@ -123,8 +125,31 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
     }
 
+    // A tab moves between windows with this view. Logged a second after it lands, for the headset: whether anything
+    // above it is hidden or faded, and whether frames went on reaching it. A page left as the window's glass after a
+    // drop once came back only with a tab switch.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        let framesBefore = presentedFrameCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let window = self.window else { return }
+            var faded: [String] = []
+            var ancestor: UIView? = self
+            while let current = ancestor {
+                if current.isHidden || current.alpha < 0.99 {
+                    faded.append("\(type(of: current)) hidden \(current.isHidden) alpha \(String(format: "%.3f", current.alpha))")
+                }
+                ancestor = current.superview
+            }
+            let scene = window.windowScene?.session.persistentIdentifier.suffix(8) ?? "none"
+            UIScript.log("[ui] page view \(self.engine.identifier) in window of scene \(scene) for 1 s: \(self.presentedFrameCount - framesBefore) frames, hidden by \(faded.isEmpty ? "nothing" : faded.joined(separator: ", "))")
+        }
+    }
+
     func show(_ frame: CGImage, scale: Double) {
         shownFrame = frame
+        presentedFrameCount += 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         frameLayer.contentsScale = scale
