@@ -85,3 +85,16 @@ Paint thread's poster per host thread, and thread exits in place of
 process exits. Rust 0041 gives LibGC's freed pages back with the Apple
 page protocol on every Apple OS, not macOS only. The audit behind them is
 in `docs/decisions.md`.
+
+0060 to 0062 bring media to visionOS. 0060 runs the MediaServer,
+AudioServer and VideoDecoderServer as threads, one of each per tab that
+plays media as the Hub starts them: each quits its loop where it ended the
+process, runs that loop on the stack and lets go of its connections,
+mixers and broker before it goes; the state each instance keeps is per
+service thread (`AK_PER_SERVICE_THREAD`), the process features included;
+the decoder registries keep the first install; `RemoteVideoDecoder`'s
+broker is a list that hands over when its thread ends. 0061 adds a
+RemoteIO playback backend with the app's audio session (`REMOTE_IO` in
+`audio.cmake`), in place of the macOS HAL backend visionOS lacks. 0062
+registers the AudioToolbox AAC decoder on visionOS as on macOS. Reasoning,
+and the table of what collided, in `docs/decisions.md` (media).
