@@ -3,7 +3,9 @@
 # The gestures need a hand; this drives what they call (TabBar's drop targets, Tabs.dragItem, Tabs.dragDidEnd), checks
 # that the drag's item carries the tab type alone and that its preview stays small, that nothing else in the app's
 # windows and ornaments can be dragged out as text (the address field under the tabs could), before and after the
-# field is edited, and that the tab keeps its page (a marker set in it survives) with no WebContent added or lost.
+# field is edited, and that the tab keeps its page (a marker set in it survives) with no WebContent added or lost. A tab
+# let go of in space asks for its window beside the old one, on the side the drag was last heard: past the left edge
+# leading, above the ornament above, past the right edge, with no place heard, or last heard on the tab itself (where it was picked up) trailing.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/tab-drag.uiscript WAIT_S=200 \
 #       scripts/browser-xrsimulator.sh tab-drag
@@ -46,6 +48,7 @@ check-window-tabs 3
 check-tab-index 0
 drag-out
 check-windows 2
+check-window-side trailing
 check-tabs 3
 check-web-content 3
 check-window-tabs 1
@@ -68,3 +71,30 @@ check-tab-index 1
 check-selected
 check dropped-in-without-reload window.marker === 7
 check-page-shown shown-after-drop-in-tab-bar
+drag-at -3000 20
+drag-out
+check-windows 2
+check-window-side leading
+check-page-shown shown-after-drag-out-leading
+drop-in-window 0 1
+check-windows 1
+drag-at 20 -2000
+drag-out
+check-windows 2
+check-window-side above
+drop-in-window 0 1
+check-windows 1
+drag-at 3000 20
+drag-out
+check-windows 2
+check-window-side trailing
+drop-in-window 0 1
+check-windows 1
+drag-at 20 20
+drag-out
+check-windows 2
+check-window-side trailing
+drop-in-window 0 1
+check-windows 1
+check-tabs 3
+check-web-content 3

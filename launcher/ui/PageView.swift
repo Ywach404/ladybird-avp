@@ -6,16 +6,23 @@ import UniformTypeIdentifiers
 
 struct PageView: UIViewRepresentable {
     let browser: Browser
+    /// Whether the page is the one its window shows; the others are hidden, in the view itself (BrowserWindow).
+    let isShown: Bool
 
     // The tab's own view, made once by the tab: a tab that moves to another window brings it, so its page goes on
     // showing without a reload (Browser.pageView).
     func makeUIView(context: Context) -> PageUIView {
         let view = browser.pageView!
         view.removeFromSuperview()
+        view.isHidden = !isShown
         return view
     }
 
-    func updateUIView(_ view: PageUIView, context: Context) {}
+    func updateUIView(_ view: PageUIView, context: Context) {
+        if view.isHidden == isShown {
+            view.isHidden = !isShown
+        }
+    }
 }
 
 // UIKit rather than SwiftUI gestures: a recognizer reports where a pinch landed in the view's own points, and a pan its
@@ -134,17 +141,61 @@ final class PageUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let framesBefore = presentedFrameCount
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, let window = self.window else { return }
-            var faded: [String] = []
-            var ancestor: UIView? = self
-            while let current = ancestor {
-                if current.isHidden || current.alpha < 0.99 {
-                    faded.append("\(type(of: current)) hidden \(current.isHidden) alpha \(String(format: "%.3f", current.alpha))")
-                }
-                ancestor = current.superview
-            }
+            let faded = self.fadedAncestors()
             let scene = window.windowScene?.session.persistentIdentifier.suffix(8) ?? "none"
             UIScript.log("[ui] page view \(self.engine.identifier) in window of scene \(scene) for 1 s: \(self.presentedFrameCount - framesBefore) frames, hidden by \(faded.isEmpty ? "nothing" : faded.joined(separator: ", "))")
+            if !faded.isEmpty {
+                UIScript.log("[ui] page view \(self.engine.identifier) above it: \(self.ancestry())")
+            }
         }
+    }
+
+    /// Logs, 150 ms and 1 s after a drop moved the tab, whether it is in front and every view above the page, for the
+    /// headset: there (e507f53) a tab dropped on another window's page came in under SwiftUI's opacity wrapper left at
+    /// alpha 0, and the page view now hides itself instead (PageView.isShown).
+    func watchAfterMove(by target: String, isSelected: @escaping @MainActor () -> Bool) {
+        for delay in [0.15, 1.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.window != nil else { return }
+                UIScript.log("[ui] page view \(self.engine.identifier) \(Int(delay * 1000)) ms after the drop on \(target): in front \(isSelected()), hidden \(self.isHidden), faded above it: \(self.fadedAncestors().dropFirst(self.isHidden ? 1 : 0).joined(separator: ", ").nonEmpty ?? "nothing"), above it: \(self.ancestry())")
+            }
+        }
+    }
+
+    /// The view and its superviews that are hidden or faded, by type.
+    func fadedAncestors() -> [String] {
+        var faded: [String] = []
+        var ancestor: UIView? = self
+        while let current = ancestor {
+            if current.isHidden || current.alpha < 0.99 {
+                faded.append("\(type(of: current)) hidden \(current.isHidden) alpha \(String(format: "%.3f", current.alpha))")
+            }
+            ancestor = current.superview
+        }
+        return faded
+    }
+
+    /// Every superview up to the window, with its alpha, whether it is hidden, the interactions on it and its
+    /// layer's animations: for the headset log, which views a drop left faded and what is on them.
+    func ancestry() -> String {
+        var parts: [String] = []
+        var ancestor = superview
+        while let current = ancestor {
+            var part = "\(type(of: current)) alpha \(String(format: "%.2f", current.alpha))"
+            if current.isHidden {
+                part += " hidden"
+            }
+            let interactions = current.interactions.map { "\(type(of: $0))" }
+            if !interactions.isEmpty {
+                part += " [\(interactions.joined(separator: " "))]"
+            }
+            if let keys = current.layer.animationKeys(), !keys.isEmpty {
+                part += " {\(keys.joined(separator: " "))}"
+            }
+            parts.append(part)
+            ancestor = current.superview
+        }
+        return parts.joined(separator: " < ")
     }
 
     func show(_ frame: CGImage, scale: Double) {
@@ -616,4 +667,8 @@ final class TabDragProbe: NSObject, UIDropInteractionDelegate {
         }
         return false
     }
+}
+
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }

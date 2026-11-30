@@ -37,6 +37,10 @@ final class TabWindowModel {
     private(set) var selected: Browser?
     /// Whether a tab of another window is held over this one, which lights it (WindowDropDelegate).
     var isTabDropTargeted = false
+    /// The ornament's size, and each tab's frame in it, for the side a tab let go of in space opens on (WindowPlacements).
+    static let ornamentSpace = "ornament"
+    @ObservationIgnored var ornamentSize: CGSize = .zero
+    @ObservationIgnored var tabFrames: [UUID: CGRect] = [:]
 
     // What the window's environment does, set by the window.
     @ObservationIgnored var openWindow: (WindowID) -> Void = { _ in }
@@ -213,6 +217,28 @@ final class Tabs {
     // (dragSession), every target logs what it hears, a drag that ends as a cancel over another window that heard it a
     // moment before moves there (dragDidEnd), and the end of any drag puts out every highlight.
 
+    /// Where the drag under way last was, in the dragged tab's own space (onDragSessionUpdated, visionOS 27).
+    @ObservationIgnored var dragLocation: CGPoint?
+    /// The first place a session was heard at, how many places it reported, and which session they are of: if the
+    /// session reports its place only once, the last place is where the tab was picked up, which says nothing of where
+    /// it was let go.
+    @ObservationIgnored private var firstDragLocation: CGPoint?
+    @ObservationIgnored private(set) var dragLocationCount = 0
+    @ObservationIgnored private var locationSession: AnyHashable?
+
+    func noteDragLocation(_ location: CGPoint, session: AnyHashable) {
+        if locationSession != session {
+            locationSession = session
+            firstDragLocation = location
+            dragLocationCount = 0
+            UIScript.log(String(format: "[ui] drag session \(number(of: session)) first heard at %.0f,%.0f of the tab", location.x, location.y))
+        }
+        dragLocationCount += 1
+        dragLocation = location
+    }
+    /// The side the last window opened for a tab let go of in space was asked for, for a scripted check.
+    @ObservationIgnored private(set) var lastRequestedSide: WindowSide?
+
     /// The tab of the drag in progress. Weak, and only ever compared with a tab that is still open, so a drag that was
     /// let go of keeps nothing alive.
     @ObservationIgnored weak var draggedTab: Browser?
@@ -297,6 +323,11 @@ final class Tabs {
                 draggedTab = browser
             }
         case .ended(let isMove):
+            if pendingDrop != nil {
+                UIScript.log("[ui] drag session \(number) ended under a drop; placing the tab now")
+                runPendingDrop()
+                return
+            }
             guard liveSession == session else {
                 UIScript.log("[ui] drag session \(number) ended, not the drag under way (a drop took it, or it never got under way)")
                 clearDropHighlights()
@@ -397,7 +428,68 @@ final class Tabs {
         }
         UIScript.log("[ui] drag ended: tab \(browser.engine.identifier), let go of over nothing\(hovered.map { String(format: " (window %ld heard it %.0f ms before)", index(of: $0.window), $0.age * 1000) } ?? "")")
         guard let window = browser.window, window.tabs.count > 1 else { return }
+        requestPlacement(for: browser, in: window)
         window.moveToNewWindow(browser)
+    }
+
+    /// Asks for the tab's new window on the side of its old one the drag was let go of on (WindowPlacements): where the
+    /// pinch let go is not a place visionOS can open a window at. Trailing when the drag's last place is unknown.
+    private func requestPlacement(for browser: Browser, in window: TabWindowModel) {
+        let windowSize = window.selected?.pageView?.bounds.size ?? .zero
+        var side = WindowSide.trailing
+        var how = "no drag location heard"
+        let frame = window.tabFrames[browser.id]
+        if let location = dragLocation, let frame, window.ornamentSize.width > 0, windowSize.width > 0 {
+            let places = String(format: "last at %.0f,%.0f of the tab (first %@, %ld places heard), the tab at %.0f,%.0f %.0fx%.0f in an ornament %.0fx%.0f over a window %.0fx%.0f",
+                                location.x, location.y, firstDragLocation.map { String(format: "%.0f,%.0f", $0.x, $0.y) } ?? "none", dragLocationCount,
+                                frame.minX, frame.minY, frame.width, frame.height,
+                                window.ornamentSize.width, window.ornamentSize.height, windowSize.width, windowSize.height)
+            // A last place still on the tab is where it was picked up, not where it was let go.
+            if CGRect(origin: .zero, size: frame.size).contains(location) {
+                how = "the last place is on the tab itself, so unknown; " + places
+            } else {
+                side = WindowPlacements.side(releasedAt: location, tabFrame: frame, ornamentSize: window.ornamentSize, windowSize: windowSize)
+                how = places
+            }
+        }
+        dragLocation = nil
+        firstDragLocation = nil
+        locationSession = nil
+        lastRequestedSide = side
+        UIScript.log("[ui] tab \(browser.engine.identifier) opens a window \(side.rawValue) of its old one (\(how))")
+        WindowPlacements.shared.request(side, sourceIndex: index(of: window), windowCount: windows.count)
+    }
+
+    /// A drop taken on a window's page, whose tab is placed once the drop is over (WindowDropDelegate.takeAfterDrop).
+    @ObservationIgnored private var pendingDrop: (() -> Void)?
+    /// How long a drop waits for its drag's session to end before placing the tab anyway (below visionOS 27 no end is
+    /// heard at all).
+    static let dropSettling: Duration = .milliseconds(450)
+
+    /// Takes a drop now and runs its placing when the drag's session ends, or after dropSettling. Until then the session
+    /// is the drop's, so its end opens no window, and a window the placing leaves empty waits for the drop to be over.
+    func deferDrop(by target: String, _ place: @escaping @MainActor () -> Void) {
+        runPendingDrop()
+        UIScript.log("[ui] drop on \(target) taken; the tab is placed once the drop is over")
+        if let liveSession {
+            takenSessions.insert(liveSession)
+        }
+        clearDropHighlights()
+        pendingDrop = place
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.dropSettling)
+            guard let self, self.pendingDrop != nil else { return }
+            UIScript.log("[ui] no session end heard \(Self.dropSettling) after the drop; placing the tab now")
+            self.runPendingDrop()
+        }
+    }
+
+    private func runPendingDrop() {
+        guard let place = pendingDrop else { return }
+        pendingDrop = nil
+        isEndingDrag = true
+        place()
+        isEndingDrag = false
     }
 
     /// Puts out every window's drop highlight: a drag that ends may not tell the window it was over that it left.

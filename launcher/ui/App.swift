@@ -22,6 +22,10 @@ struct BrowserApp: App {
             WindowID()
         }
         .defaultSize(width: 1280, height: Self.defaultHeight)
+        // A tab let go of in space gets a window beside its old one, on the side it was let go (WindowPlacements).
+        .defaultWindowPlacement { _, context in
+            WindowPlacements.shared.placement(in: context)
+        }
     }
 
     // A launch may ask for a lower window, so that the simulator's fixed view shows the ornament above it in a

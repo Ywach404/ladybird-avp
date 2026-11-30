@@ -69,9 +69,13 @@
 //                          drag item for it and leaves no tab registered, as the headset showed for some drags
 //   drag-over <w>          the drag is over window w's page, as its drop target hears it (and lights the window)
 //   drag-leave <w>         the drag leaves window w's page, as its drop target hears it
-//   drag-drop <w> [by-item]  the drag is let go of on window w's page and its drop target takes it; "by-item" makes a
+//   drag-drop <w> [by-item]  the drag is let go of on window w's page and its drop target takes it, placing the tab when
+//                          the session ends (drag-end) or a moment later, as a real drop there does; "by-item" makes a
 //                          drag item for the current tab and leaves no tab registered, so the drop reads the item
 //   drag-end <move|cancel> the drag session ends with that operation
+//   drag-at <x> <y>        the drag under way is at that point of the dragged tab's own space, as its session reports
+//   check-window-side <side>  checks the side of its old window the last tab let go of in space asked its window to open
+//                          on: leading, trailing, above or below
 //   check-highlight <w> <on|off>  checks whether window w is lit for a dragged tab; "all off" checks every window
 //   check-drag-preview     checks that a dragged tab's preview stays as small as a tab with a very long title
 //   check-drag-sources     checks that no text field in the app's windows or ornaments lets its text be dragged (the
@@ -285,7 +289,7 @@ enum UIScript {
                     let provider = tabs.dragItem(for: browser)
                     tabs.draggedTab = nil
                     let isTaken = Tabs.resolveDroppedTab([provider], at: target) { found in
-                        WindowDropDelegate.take(found, on: window, by: target)
+                        WindowDropDelegate.takeAfterDrop(found, on: window, by: target)
                     }
                     for _ in 0..<30 where browser.window !== window {
                         try? await Task.sleep(for: .milliseconds(100))
@@ -297,7 +301,8 @@ enum UIScript {
                     check("drag-drop-has-tab", false, detail: "no tab registered")
                     return true
                 }
-                WindowDropDelegate.take(browser, on: window, by: target)
+                // As the page's performDrop takes it: placed once the session ends (drag-end) or a moment has passed.
+                WindowDropDelegate.takeAfterDrop(browser, on: window, by: target)
             }
         case "drag-end":
             guard let browser = current else { return true }
@@ -305,6 +310,13 @@ enum UIScript {
                              event: .ended(isMove: argument == "move"))
             try? await Task.sleep(for: .milliseconds(300))
             log("[script] drag session ended; the tab is in window \(browser.window.map { tabs.index(of: $0) } ?? -1)")
+        case "drag-at":
+            let point = words.dropFirst().compactMap { Double($0) }.filter(\.isFinite)
+            guard point.count == 2 else { return true }
+            tabs.noteDragLocation(CGPoint(x: point[0], y: point[1]), session: AnyHashable("script at \(scriptSessionNumber)"))
+        case "check-window-side":
+            let side = tabs.lastRequestedSide?.rawValue ?? "none"
+            check("window-side-\(argument)", side == argument, detail: "asked for \(side)")
         case "check-highlight":
             let wantsOn = words.count > 2 && words[2] == "on"
             if argument == "all" {
@@ -339,6 +351,8 @@ enum UIScript {
             let victim = tabs.checkMemory()
             log(String(format: "[script] memory guard at %.0f MB, footprint %.0f MB: %@", tabs.limitMegabytes, LBEngine.footprintMegabytes,
                        victim.map { "unloaded view \($0.engine.identifier)" } ?? "nothing unloaded"))
+        case "page-chain":
+            log("[script] page view \(current?.engine.identifier ?? -1) above it: \(current?.pageView?.ancestry() ?? "no view")")
         case "check-page-shown":
             guard let browser = current else { return true }
             await checkPageShown(browser, name: argument.isEmpty ? "page-shown" : argument)
@@ -570,17 +584,7 @@ enum UIScript {
             return check(name, false, detail: "the tab has no page view or no window")
         }
         // A fade under way ends; one that never ends is what the headset showed, the page left as the window's glass.
-        func fadedBy() -> [String] {
-            var found: [String] = []
-            var ancestor: UIView? = view
-            while let current = ancestor {
-                if current.isHidden || current.alpha < 0.99 {
-                    found.append("\(type(of: current)) hidden \(current.isHidden) alpha \(String(format: "%.3f", current.alpha))")
-                }
-                ancestor = current.superview
-            }
-            return found
-        }
+        func fadedBy() -> [String] { view.fadedAncestors() }
         let start = Date()
         var hiddenBy = fadedBy()
         for _ in 0..<50 where !hiddenBy.isEmpty {
@@ -774,3 +778,4 @@ enum UIScript {
         }
     }
 }
+

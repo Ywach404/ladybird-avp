@@ -130,6 +130,9 @@ private struct TabButton: View {
             TabDragPreview(label: label)
         }
         .modifier(TabDragEnd(browser: browser))
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TabWindowModel.ornamentSpace)) } action: { frame in
+            window.tabFrames[browser.id] = frame
+        }
         .accessibilityLabel(label)
         .accessibilityValue(browser.isUnloaded ? "Unloaded" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -215,6 +218,13 @@ private struct TabDragEnd: ViewModifier {
             content.onDragSessionUpdated { update in
                 let event: Tabs.DragSessionEvent
                 switch update.phase {
+                case .active, .ending, .ended:
+                    // Where the drag is, kept before the end is handled: the end picks the new window's side from it.
+                    Tabs.shared.noteDragLocation(update.location, session: AnyHashable(update.id))
+                default:
+                    break
+                }
+                switch update.phase {
                 case .active:
                     event = .underWay
                 case .ended(let operation):
@@ -287,5 +297,6 @@ struct TabDropDelegate: DropDelegate {
             window.place(browser, at: position)
         }
         Tabs.shared.dragWasTaken(by: target)
+        browser.pageView?.watchAfterMove(by: target, isSelected: { browser.isSelected })
     }
 }

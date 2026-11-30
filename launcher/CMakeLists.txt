@@ -77,6 +77,7 @@ set(ui_swift_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageTargets.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/PageView.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/TabBar.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/WindowPlacements.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/Tabs.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/UIScript.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/ZoomPicker.swift"

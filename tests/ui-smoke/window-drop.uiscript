@@ -7,7 +7,9 @@
 # only once the drag is over; a drag that ends as a cancel while over another window, which moves the tab there; one
 # that passed over a window and left it, or heard it too long ago, which puts the highlight out and goes to a window
 # of its own; a drag over two windows that leaves the first, which goes to the second; a drag with no tab registered,
-# which lights no window; and a drop that finds no tab registered and reads the drag's item.
+# which lights no window; and a drop that finds no tab registered and reads the drag's item. A drop on a window's page
+# places its tab once the drag's session ends (or a moment later), and a session that ends as a cancel under such a
+# drop opens no window.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/window-drop.uiscript WINDOW_HEIGHT=520 \
 #       WAIT_S=280 scripts/browser-xrsimulator.sh window-drop
@@ -160,5 +162,18 @@ drag-end move
 check-windows 2
 check-page-shown shown-after-only-tab-dropped-drag-over
 check only-tab-dropped-drag-over window.marker === 13
+press New Window
+check-windows 3
+window 2
+js window.marker = 17; return 'marked'
+drag-begin
+drag-over 0
+drag-drop 0
+drag-end cancel
+check-windows 2
+check-window-tabs 5
+check-selected
+check dropped-on-page-then-cancelled window.marker === 17
+check-page-shown shown-after-dropped-on-page-then-cancelled
 drop-highlight 0 on
 wait 800

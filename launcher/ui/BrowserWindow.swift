@@ -13,13 +13,14 @@ struct BrowserWindow: View {
         ZStack {
             ForEach(window.tabs, id: \.id) { browser in
                 let isShown = browser === window.selected
-                PageView(browser: browser)
-                    .opacity(isShown ? 1 : 0)
+                // Shown or hidden by the page view itself (isHidden), not by an opacity here: SwiftUI puts a page view
+                // with an opacity inside a _UIInheritedView of that alpha, and on the headset (e507f53) a tab dropped
+                // on another window's page came in under one left at alpha 0, its page the window's glass until a tab
+                // switch set it again. The simulator shows the same wrapper at 0 over a tab in the background.
+                PageView(browser: browser, isShown: isShown)
                     .allowsHitTesting(isShown)
                     .accessibilityHidden(!isShown)
-                    // A page comes and goes at once, never in a fade: a tab dropped in from another window arrived under
-                    // the drop's animation, and on the headset its page stayed the window's bare glass, its frames
-                    // still arriving, until a tab switch set its opacity again (that the fade stuck is inferred).
+                    // A page comes and goes at once, never in a fade, whatever animation the change that moved it had.
                     .transition(.identity)
             }
         }
@@ -45,6 +46,9 @@ struct BrowserWindow: View {
                 }
             }
             .padding(.bottom, 16)
+            // Where a tab is in the ornament, and the ornament's size, for the side a tab let go of in space opens on.
+            .coordinateSpace(.named(TabWindowModel.ornamentSpace))
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { window.ornamentSize = $0 }
             // The ornament's glass, the toolbar and the gaps between them take a dropped tab as the page does.
             .contentShape(.rect)
             .onDrop(of: [.ladybirdTab], delegate: WindowDropDelegate(window: window, place: "ornament"))
@@ -104,9 +108,22 @@ struct WindowDropDelegate: DropDelegate {
         window.isTabDropTargeted = false
         let window = window
         let target = target
-        UIScript.log("[ui] perform drop on \(target) of window \(Tabs.shared.index(of: window))")
+        UIScript.log("[ui] perform drop on \(target) of window \(Tabs.shared.index(of: window)); its page above: \(window.selected?.pageView?.ancestry() ?? "none")")
         return Tabs.resolveDroppedTab(info.itemProviders(for: [.ladybirdTab]), at: target) { browser in
-            Self.take(browser, on: window, by: target)
+            Self.takeAfterDrop(browser, on: window, by: target)
+        }
+    }
+
+    /// The drop of a real drag on the window's page: taken now, the tab placed once the drop is over. This target's
+    /// drop interaction is SwiftUI's, on the window's own hosting view, the one every page in it is drawn by; a tab
+    /// placed inside its performDrop on the headset (e507f53) came in under its opacity wrapper left at alpha 0, where a
+    /// drop on the tab bar, in the ornament's own hosting view, never did. The page view no longer has such a wrapper
+    /// (PageView.isShown); the tab is also no longer moved into this hosting view while it is still handling the drop,
+    /// but when the drag's session ends, or a moment later. Why only this path left the wrapper at 0 is inferred: the
+    /// simulator cannot make a real drop, as SwiftUI's drop bridge takes only UIKit's own sessions.
+    static func takeAfterDrop(_ browser: Browser, on window: TabWindowModel, by target: String) {
+        Tabs.shared.deferDrop(by: target) {
+            take(browser, on: window, by: target)
         }
     }
 
@@ -116,6 +133,7 @@ struct WindowDropDelegate: DropDelegate {
             drop(browser, on: window)
         }
         Tabs.shared.dragWasTaken(by: target)
+        browser.pageView?.watchAfterMove(by: target, isSelected: { browser.isSelected })
     }
 
     /// Lights the window for the dragged tab, unless that tab is its own or the app knows of no dragged tab: before, a
