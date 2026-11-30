@@ -1,0 +1,610 @@
+Services, LibMedia, LibAudio: the media services as threads on visionOS.
+
+The visionOS app runs every service on a thread of one process. The Hub
+starts a MediaServer and an AudioServer for each WebContent that plays
+media, and a VideoDecoderServer for a MediaServer that asks for one, so
+several of each run at once and each ends with its tab. On visionOS:
+
+- MediaServer, AudioServer and VideoDecoderServer quit their event loop
+  where they ended the process (a lost controller, a lost last client),
+  run that loop on the stack so its weak references are revoked with the
+  thread, and let go of what they hold before the loop goes: MediaServer
+  its connections, audio transport factory and video decoder broker,
+  AudioServer its tabs' mixers and their device streams.
+- What each instance keeps is per service thread (AK_PER_SERVICE_THREAD):
+  MediaServer's connections and client ids, AudioServer's tabs and mixer
+  client ids, the video sink registrations, and the process features,
+  which the Compositor and a VideoDecoderServer each initialize for their
+  own kind of process (is_enabled() checks the kind).
+- The decoder registries keep the first install, under a lock, since every
+  MediaServer installs the same decoders while others' decoder threads
+  read them.
+
+Everywhere, with no change to a process that has one of each:
+
+- RemoteVideoDecoder keeps a list of brokers, one per installing thread;
+  the oldest answers, and one that is removed answers the request it was
+  asked with none, so a waiting decoder asks the next instead of waiting
+  for an event loop that is gone.
+- Audio output session ids and the bundled FFmpeg's function table are
+  atomic, written and read from several threads at once.
+
+--- a/Libraries/LibAudio/OutputSession.cpp
++++ b/Libraries/LibAudio/OutputSession.cpp
+@@ -4,13 +4,15 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Atomic.h>
+ #include <LibAudio/ClientConnection.h>
+ #include <LibAudio/OutputSession.h>
+ #include <LibCore/EventLoop.h>
+ 
+ namespace Audio {
+ 
+-static u64 s_next_session_id { 1 };
++// NB: Atomic, as WebContent and MediaServer threads of one process make sessions at once on visionOS.
++static Atomic<u64> s_next_session_id { 1 };
+ 
+ NonnullRefPtr<OutputSession> OutputSession::create(PlaybackGroupId group)
+ {
+--- a/Libraries/LibMedia/PlaybackManager.cpp
++++ b/Libraries/LibMedia/PlaybackManager.cpp
+@@ -31,7 +31,9 @@ namespace {
+ 
+ HashMap<VideoSinkHandle, PlaybackManager*>& video_sink_registrations()
+ {
+-    static NeverDestroyed<HashMap<VideoSinkHandle, PlaybackManager*>> registrations;
++    // NB: Per thread on visionOS, where every MediaServer is a thread of the app; a handle names a sink of the
++    //     MediaServer whose managers reserved it.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<HashMap<VideoSinkHandle, PlaybackManager*>> registrations;
+     return *registrations;
+ }
+ 
+--- a/Libraries/LibMedia/RemoteVideoDecoder.cpp
++++ b/Libraries/LibMedia/RemoteVideoDecoder.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <AK/Atomic.h>
++#include <AK/AtomicRefCounted.h>
+ #include <AK/ConditionVariable.h>
+ #include <AK/HashMap.h>
+ #include <AK/Mutex.h>
+@@ -146,18 +147,45 @@ struct RemoteVideoDecoder::State : public AtomicRefCounted<State> {
+ 
+ namespace {
+ 
+-NeverDestroyed<RemoteVideoDecoder::TransportRequester> s_transport_requester;
+-NeverDestroyed<RemoteVideoDecoder::UnresponsiveServerReporter> s_unresponsive_server_reporter;
+ Atomic<i64> s_milliseconds_without_progress_until_server_is_stuck { 10'000 };
+-Core::EventLoop* s_transport_requester_event_loop { nullptr };
+-AK::ThreadID s_transport_requester_thread_id;
+ 
+-// A request for a transport is in flight until its answer has been turned into a connection, or found to be none.
++// The thread that installed a broker, and what it installed. A process usually has one, but where every service is a
++// thread of one process (visionOS), each MediaServer thread installs its own and later ends; the oldest one still
++// installed answers every request, and one that goes is replaced by the next.
++struct ServerBroker : public AtomicRefCounted<ServerBroker> {
++    ServerBroker(RemoteVideoDecoder::TransportRequester requester, RemoteVideoDecoder::UnresponsiveServerReporter reporter)
++        : requester(move(requester))
++        , reporter(move(reporter))
++    {
++    }
++
++    RemoteVideoDecoder::TransportRequester requester;
++    RemoteVideoDecoder::UnresponsiveServerReporter reporter;
++    Core::EventLoop* event_loop { &Core::EventLoop::current() };
++    AK::ThreadID thread_id { AK::ThreadID::current() };
++};
++
++// A request for a transport is in flight until its answer has been turned into a connection, or found to be none. The
++// brokers are kept under the same lock, so that a broker going away answers the request it was asked.
+ NeverDestroyed<Mutex> s_transport_request_mutex;
+ NeverDestroyed<ConditionVariable> s_transport_request_condition { *s_transport_request_mutex };
+-bool s_transport_request_is_in_flight { false };
++NeverDestroyed<Vector<NonnullRefPtr<ServerBroker>>> s_server_brokers;
++NeverDestroyed<RefPtr<ServerBroker>> s_broker_of_request_in_flight;
+ u64 s_transport_requests_answered { 0 };
+ 
++bool has_server_broker()
++{
++    MutexLocker locker { *s_transport_request_mutex };
++    return !s_server_brokers->is_empty();
++}
++
++void request_was_answered_while_locked()
++{
++    *s_broker_of_request_in_flight = nullptr;
++    s_transport_requests_answered++;
++    s_transport_request_condition->broadcast();
++}
++
+ NeverDestroyed<Mutex> s_capabilities_mutex;
+ NeverDestroyed<HashMap<ParsedCodec, Optional<DecoderCapabilities>>> s_capabilities_by_format;
+ 
+@@ -234,20 +262,22 @@ public:
+         if (auto connection = current(); connection.has_value())
+             return connection.release_value();
+ 
+-        if (!*s_transport_requester)
+-            return Error::from_string_literal("No video decoder server transport requester is installed");
+-        // The requester answers through its thread's event loop, which that thread could not return to while waiting.
+-        VERIFY(!s_transport_requester_thread_id.is_current_thread());
+-
+         MutexLocker locker { *s_transport_request_mutex };
+         // A request answered since the check above has already connected.
+         if (auto connection = current(); connection.has_value())
+             return connection.release_value();
++        if (s_server_brokers->is_empty())
++            return Error::from_string_literal("No video decoder server transport requester is installed");
+         auto requests_answered = s_transport_requests_answered;
+-        if (!s_transport_request_is_in_flight) {
+-            s_transport_request_is_in_flight = true;
+-            s_transport_requester_event_loop->deferred_invoke([] {
+-                (*s_transport_requester)(transport_answered);
++        if (!*s_broker_of_request_in_flight) {
++            auto broker = s_server_brokers->first();
++            // The requester answers through its thread's event loop, which that thread could not return to while waiting.
++            VERIFY(!broker->thread_id.is_current_thread());
++            *s_broker_of_request_in_flight = broker;
++            broker->event_loop->deferred_invoke([broker] {
++                broker->requester([broker](ErrorOr<NonnullOwnPtr<IPC::Transport>> transport) {
++                    transport_answered(broker, move(transport));
++                });
+             });
+         }
+         while (s_transport_requests_answered == requests_answered)
+@@ -258,9 +288,9 @@ public:
+         return Error::from_string_literal("Could not connect to a video decoder server");
+     }
+ 
+-    static void transport_answered(ErrorOr<NonnullOwnPtr<IPC::Transport>> transport)
++    static void transport_answered(NonnullRefPtr<ServerBroker> const& broker, ErrorOr<NonnullOwnPtr<IPC::Transport>> transport)
+     {
+-        VERIFY(s_transport_requester_thread_id.is_current_thread());
++        VERIFY(broker->thread_id.is_current_thread());
+         if (transport.is_error()) {
+             dbgln("Could not get a transport to a video decoder server: {}", transport.error());
+         } else {
+@@ -274,9 +304,9 @@ public:
+         }
+ 
+         MutexLocker locker { *s_transport_request_mutex };
+-        s_transport_request_is_in_flight = false;
+-        s_transport_requests_answered++;
+-        s_transport_request_condition->broadcast();
++        // A broker that went away has answered for itself already.
++        if (s_broker_of_request_in_flight->ptr() == broker.ptr())
++            request_was_answered_while_locked();
+     }
+ 
+     // Reports the server and shuts the connection down on its own thread, where its death is handled, for a caller
+@@ -290,10 +320,13 @@ public:
+             connection.with_target([&](auto& target) { strong_connection = target; });
+             if (!strong_connection || strong_connection != *s_connection)
+                 return;
+-            if (*s_unresponsive_server_reporter) {
+-                s_transport_requester_event_loop->deferred_invoke([] {
+-                    (*s_unresponsive_server_reporter)();
+-                });
++            {
++                MutexLocker locker { *s_transport_request_mutex };
++                if (!s_server_brokers->is_empty() && s_server_brokers->first()->reporter) {
++                    s_server_brokers->first()->event_loop->deferred_invoke([broker = s_server_brokers->first()] {
++                        broker->reporter();
++                    });
++                }
+             }
+             strong_connection->shutdown();
+         });
+@@ -532,15 +565,26 @@ void RemoteVideoDecoder::set_time_without_progress_until_server_is_stuck(AK::Dur
+ 
+ void RemoteVideoDecoder::set_server_broker(TransportRequester requester, UnresponsiveServerReporter reporter)
+ {
+-    *s_transport_requester = move(requester);
+-    *s_unresponsive_server_reporter = move(reporter);
+-    s_transport_requester_event_loop = &Core::EventLoop::current();
+-    s_transport_requester_thread_id = AK::ThreadID::current();
++    auto broker = adopt_ref(*new ServerBroker(move(requester), move(reporter)));
++    MutexLocker locker { *s_transport_request_mutex };
++    // NB: A thread installs one broker, replacing its own earlier one, as upstream's one installing thread does.
++    s_server_brokers->remove_all_matching([](auto const& existing) { return existing->thread_id.is_current_thread(); });
++    s_server_brokers->append(move(broker));
++}
++
++void RemoteVideoDecoder::remove_server_broker_of_this_thread()
++{
++    MutexLocker locker { *s_transport_request_mutex };
++    s_server_brokers->remove_all_matching([](auto const& existing) { return existing->thread_id.is_current_thread(); });
++    // The request this thread was asked will not be answered once its event loop is gone, so it is answered with none
++    // now; whoever waits on it finds no connection and asks again, of the next broker.
++    if (*s_broker_of_request_in_flight && (*s_broker_of_request_in_flight)->thread_id.is_current_thread())
++        request_was_answered_while_locked();
+ }
+ 
+ Optional<DecoderCapabilities> RemoteVideoDecoder::capabilities(ParsedCodec const& codec)
+ {
+-    if (track_type_from_codec_id(codec.codec_id()) != TrackType::Video || !*s_transport_requester)
++    if (track_type_from_codec_id(codec.codec_id()) != TrackType::Video || !has_server_broker())
+         return {};
+ 
+     auto support_key = normalize_parsed_codec_for_support_keying(codec);
+@@ -597,7 +641,7 @@ RemoteVideoDecoder::~RemoteVideoDecoder()
+ 
+ DecoderErrorOr<void> RemoteVideoDecoder::start_server_decoder()
+ {
+-    if (!*s_transport_requester)
++    if (!has_server_broker())
+         return DecoderError::with_description(DecoderErrorCategory::NotImplemented, "This process cannot reach a video decoder server"sv);
+     if (m_server_loss_count > MAXIMUM_SERVER_LOSSES)
+         return DecoderError::with_description(DecoderErrorCategory::NotImplemented, "The video decoder server was lost too many times"sv);
+--- a/Libraries/LibMedia/RemoteVideoDecoder.h
++++ b/Libraries/LibMedia/RemoteVideoDecoder.h
+@@ -45,6 +45,9 @@ public:
+     // Called on the same event loop as the requester, so the report comes before the request for a replacement.
+     using UnresponsiveServerReporter = Function<void()>;
+     static void set_server_broker(TransportRequester, UnresponsiveServerReporter);
++    // For a thread that installed a broker and is about to end with its event loop: a request it was asked and has not
++    // answered is answered with none, and the next thread's broker, if any, answers from then on.
++    static void remove_server_broker_of_this_thread();
+     static void set_time_without_progress_until_server_is_stuck(AK::Duration);
+ 
+     static Optional<DecoderCapabilities> capabilities(ParsedCodec const&);
+--- a/Libraries/LibMediaCodecs/AudioDecoderRegistry.cpp
++++ b/Libraries/LibMediaCodecs/AudioDecoderRegistry.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Mutex.h>
+ #include <AK/NeverDestroyed.h>
+ #include <LibMediaCodecs/AudioDecoderRegistry.h>
+ 
+@@ -18,6 +19,16 @@ static Vector<AudioDecoderRegistration>& installed_audio_decoders()
+ void install_audio_decoders(Vector<ReadonlySpan<AudioDecoderRegistration>> sets)
+ {
+     auto& registrations = installed_audio_decoders();
++#if defined(AK_OS_VISIONOS)
++    // NB: On visionOS every MediaServer is a thread of one process, and each installs the same decoders while the others'
++    //     decoder threads read them, so the first install stands. The lock orders a later install, and the threads its
++    //     caller starts after it, behind the first.
++    static NeverDestroyed<Mutex> install_mutex;
++    static bool installed = false;
++    MutexLocker locker { *install_mutex };
++    if (exchange(installed, true))
++        return;
++#endif
+     registrations.clear();
+     for (auto set : sets)
+         registrations.append(set.data(), set.size());
+--- a/Libraries/LibMediaCodecs/FFmpeg/FFmpegFunctions.cpp
++++ b/Libraries/LibMediaCodecs/FFmpeg/FFmpegFunctions.cpp
+@@ -8,6 +8,7 @@
+ #include <LibMediaCodecs/FFmpeg/FFmpegHelpers.h>
+ 
+ #ifndef LADYBIRD_SYSTEM_FFMPEG_NAMESPACE
++#    include <AK/Atomic.h>
+ #    include <AK/OwnPtr.h>
+ #    include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
+ #endif
+@@ -39,7 +40,8 @@ FFmpegFunctions const* FFmpegFunctions::resolved_from_library(void* library_hand
+ 
+ #else
+ 
+-static FFmpegFunctions const* s_bundled_functions = nullptr;
++// NB: Atomic, as every WebContent and MediaServer thread of one process loads it on visionOS while others read it.
++static Atomic<FFmpegFunctions const*> s_bundled_functions = nullptr;
+ 
+ #    ifdef LADYBIRD_BUNDLED_LIBAVCODEC
+ 
+@@ -105,8 +107,9 @@ ErrorOr<void> load_bundled_ffmpeg()
+ 
+ FFmpegFunctions const& FFmpegFunctions::bundled()
+ {
+-    VERIFY(s_bundled_functions != nullptr);
+-    return *s_bundled_functions;
++    auto const* functions = s_bundled_functions.load();
++    VERIFY(functions != nullptr);
++    return *functions;
+ }
+ 
+ #endif
+--- a/Libraries/LibMediaCodecs/VideoDecoderRegistry.cpp
++++ b/Libraries/LibMediaCodecs/VideoDecoderRegistry.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/Mutex.h>
+ #include <AK/NeverDestroyed.h>
+ #include <LibMediaCodecs/VideoDecoderRegistry.h>
+ 
+@@ -18,6 +19,16 @@ static Vector<VideoDecoderRegistration>& installed_video_decoders()
+ void install_video_decoders(Vector<ReadonlySpan<VideoDecoderRegistration>> sets)
+ {
+     auto& registrations = installed_video_decoders();
++#if defined(AK_OS_VISIONOS)
++    // NB: On visionOS every MediaServer is a thread of one process, and each installs the same decoders while the others'
++    //     decoder threads read them, so the first install stands. The lock orders a later install, and the threads its
++    //     caller starts after it, behind the first.
++    static NeverDestroyed<Mutex> install_mutex;
++    static bool installed = false;
++    MutexLocker locker { *install_mutex };
++    if (exchange(installed, true))
++        return;
++#endif
+     registrations.clear();
+     for (auto set : sets)
+         registrations.append(set.data(), set.size());
+--- a/Libraries/LibPlatformFeatures/ProcessFeatures.cpp
++++ b/Libraries/LibPlatformFeatures/ProcessFeatures.cpp
+@@ -11,7 +11,9 @@
+ 
+ namespace PlatformFeatures {
+ 
+-static NeverDestroyed<Optional<ProcessFeatures>> s_current_process_features;
++// NB: Per thread on visionOS, where the Compositor and every VideoDecoderServer are threads of one process, each with
++//     the features of its own kind of process (is_enabled() checks the kind). Only their mains ask for them there.
++static AK_PER_SERVICE_THREAD NeverDestroyed<Optional<ProcessFeatures>> s_current_process_features;
+ 
+ ErrorOr<ProcessFeatures> ProcessFeatures::from_string(FeatureProcess process, StringView string)
+ {
+--- a/Services/AudioServer/ControlConnection.cpp
++++ b/Services/AudioServer/ControlConnection.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <AudioServer/ControlConnection.h>
+ #include <AudioServer/Tabs.h>
++#include <LibCore/EventLoop.h>
+ #include <LibCore/Process.h>
+ 
+ namespace AudioServer {
+@@ -19,7 +20,12 @@ ControlConnection::~ControlConnection() = default;
+ 
+ void ControlConnection::die()
+ {
++#if defined(AK_OS_VISIONOS)
++    // NB: Ending the process would end the app. This thread's main closes what it holds once its loop ends.
++    Core::EventLoop::current().quit(0);
++#else
+     Core::Process::terminate_immediately(0);
++#endif
+ }
+ 
+ Messages::AudioServerControl::ConnectNewClientResponse ControlConnection::connect_new_client(u64 tab_id)
+--- a/Services/AudioServer/ServerConnection.cpp
++++ b/Services/AudioServer/ServerConnection.cpp
+@@ -11,7 +11,8 @@
+ 
+ namespace Audio {
+ 
+-static MixerClientId s_next_mixer_client_id { 1 };
++// NB: Per thread on visionOS, where every AudioServer is a thread of the app; the ids name clients of its own mixers.
++static AK_PER_SERVICE_THREAD MixerClientId s_next_mixer_client_id { 1 };
+ 
+ ServerConnection::ServerConnection(NonnullOwnPtr<IPC::Transport> transport, int client_id, NonnullRefPtr<PlaybackStreamMixer> mixer, NonnullRefPtr<CaptureDevices> capture_devices, CapturePermissionRequest request_capture_permission)
+     : IPC::ConnectionFromClient<AudioClientEndpoint, AudioServerEndpoint>(*this, move(transport), client_id)
+--- a/Services/AudioServer/Tabs.cpp
++++ b/Services/AudioServer/Tabs.cpp
+@@ -24,10 +24,29 @@ static constexpr u32 DEVICE_TARGET_LATENCY_MS = 40;
+ 
+ Tabs& Tabs::the()
+ {
+-    static NeverDestroyed<Tabs> instance;
++    // NB: On visionOS every AudioServer is a thread of the app, one for each WebContent that plays media, with tabs
++    //     and mixers of its own.
++    static AK_PER_SERVICE_THREAD NeverDestroyed<Tabs> instance;
+     return *instance;
+ }
+ 
++#if defined(AK_OS_VISIONOS)
++void Tabs::close_everything_for_thread_end()
++{
++    // The mixers' device streams render on the system's audio thread and post to this thread's event loop, so they are
++    // stopped and freed here, before that loop goes.
++    m_pending_capture_decisions.clear();
++    auto tabs = move(m_tabs);
++    for (auto& [tab_id, tab] : tabs) {
++        auto connections = move(tab.connections);
++        for (auto& [client_id, connection] : connections)
++            connection->shutdown();
++    }
++    tabs.clear();
++    m_capture_devices = nullptr;
++}
++#endif
++
+ Tabs::Tabs()
+     : m_capture_activity([this](u64 tab_id, Audio::PlaybackGroupId group, bool capturing) {
+         if (auto control_connection = m_control_connection.strong_ref())
+--- a/Services/AudioServer/Tabs.h
++++ b/Services/AudioServer/Tabs.h
+@@ -49,6 +49,11 @@ public:
+     void set_playback_group_authorization(u64 tab_id, Audio::PlaybackGroupId, Audio::PlaybackGroupAuthorization);
+     void set_playback_group_mute_state(u64 tab_id, Audio::PlaybackGroupId, Audio::PlaybackGroupMuteState);
+ 
++#if defined(AK_OS_VISIONOS)
++    // On visionOS the server is a thread of the app; it closes its clients and devices as it ends.
++    void close_everything_for_thread_end();
++#endif
++
+ private:
+     struct Tab {
+         NonnullRefPtr<Audio::PlaybackStreamMixer> mixer;
+--- a/Services/AudioServer/main.cpp
++++ b/Services/AudioServer/main.cpp
+@@ -59,7 +59,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInitiated); result.is_error())
+         warnln("Could not set main thread QoS: {}", result.error());
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: On the stack: on visionOS this is a thread of the app that ends when its WebContent lets it go, and the loop's
++    //     weak references have to be revoked with it (see WebContent's main.cpp).
++    Core::EventLoop event_loop;
++#else
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
++#endif
+ 
+ #if defined(AK_OS_LINUX)
+     // Without the sandbox there is no redirect to the broker, so libpulse finds the daemon the usual way.
+@@ -90,5 +96,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     if (stats_log)
+         stats_log->start_sampling();
+ 
++#if defined(AK_OS_VISIONOS)
++    auto exit_code = event_loop.exec();
++    AudioServer::Tabs::the().close_everything_for_thread_end();
++    return exit_code;
++#else
+     return event_loop.exec();
++#endif
+ }
+--- a/Services/MediaServer/ConnectionFromClient.cpp
++++ b/Services/MediaServer/ConnectionFromClient.cpp
+@@ -9,6 +9,7 @@
+ #include <AK/HashMap.h>
+ #include <AK/NeverDestroyed.h>
+ #include <AK/NumericLimits.h>
++#include <LibCore/EventLoop.h>
+ #include <LibCore/Process.h>
+ #include <LibMedia/DecodeAudioStream.h>
+ #include <LibMedia/IncrementallyPopulatedStream.h>
+@@ -26,8 +27,10 @@ namespace MediaServer {
+ 
+ namespace Commands = Media::MediaSourceExtensions::Commands;
+ 
+-static NeverDestroyed<HashMap<int, NonnullRefPtr<ConnectionFromClient>>> s_connections;
+-static int s_next_client_id { 1 };
++// NB: On visionOS every MediaServer is a thread of the app, one for each WebContent that plays media, and each serves
++//     its own connections.
++static AK_PER_SERVICE_THREAD NeverDestroyed<HashMap<int, NonnullRefPtr<ConnectionFromClient>>> s_connections;
++static AK_PER_SERVICE_THREAD int s_next_client_id { 1 };
+ 
+ static int allocate_client_id()
+ {
+@@ -55,9 +58,24 @@ void ConnectionFromClient::die()
+     auto connection = s_connections->take(client_id());
+     // A renderer can be connected while the previous one is going away, and the server must stay up for it.
+     auto a_renderer_remains = any_of(*s_connections, [](auto const& entry) { return entry.value->m_role == Role::Renderer; });
+-    if (m_role == Role::Controller || !a_renderer_remains)
++    if (m_role == Role::Controller || !a_renderer_remains) {
++#if defined(AK_OS_VISIONOS)
++        // NB: Ending the process would end the app. This thread's main lets go of what it holds once its loop ends.
++        Core::EventLoop::current().quit(0);
++#else
+         Core::Process::terminate_immediately(0);
++#endif
++    }
++}
++
++#if defined(AK_OS_VISIONOS)
++void ConnectionFromClient::close_all_connections_of_this_thread()
++{
++    auto connections = move(*s_connections);
++    for (auto& [client_id, connection] : connections)
++        connection->shutdown();
+ }
++#endif
+ 
+ ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
+ {
+--- a/Services/MediaServer/ConnectionFromClient.h
++++ b/Services/MediaServer/ConnectionFromClient.h
+@@ -37,6 +37,11 @@ public:
+ 
+     virtual void die() override;
+ 
++#if defined(AK_OS_VISIONOS)
++    // On visionOS the server is a thread of the app, which lets go of every connection it still holds as it ends.
++    static void close_all_connections_of_this_thread();
++#endif
++
+     // Controller only: asks the Browser for this server's connection to the AudioServer.
+     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();
+     // Controller only: asks the Browser for this server's connection to its VideoDecoderServer. The Browser answers
+--- a/Services/MediaServer/main.cpp
++++ b/Services/MediaServer/main.cpp
+@@ -60,7 +60,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInitiated); result.is_error())
+         warnln("Could not set main thread QoS: {}", result.error());
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: On the stack: on visionOS this is a thread of the app that ends when its WebContent lets it go, and the loop's
++    //     weak references have to be revoked with it (see WebContent's main.cpp).
++    Core::EventLoop event_loop;
++#else
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
++#endif
+ 
+     // FFmpeg's libraries load before the sandbox would keep them from reading their files, and the system library's
+     // dependencies make syscalls the sandbox will not allow.
+@@ -89,5 +95,15 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     if (stats_log)
+         stats_log->start_sampling();
+ 
++#if defined(AK_OS_VISIONOS)
++    auto exit_code = event_loop.exec();
++    // NB: The factory and the broker hold the controller, and the connections hold the sessions with their decoder and
++    //     audio threads. The thread lets go of all of them before its loop, which their threads post to, goes.
++    Media::RemoteVideoDecoder::remove_server_broker_of_this_thread();
++    Audio::ClientConnection::set_transport_factory(nullptr);
++    MediaServer::ConnectionFromClient::close_all_connections_of_this_thread();
++    return exit_code;
++#else
+     return event_loop.exec();
++#endif
+ }
+--- a/Services/VideoDecoderServer/ControlConnection.cpp
++++ b/Services/VideoDecoderServer/ControlConnection.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <LibCore/EventLoop.h>
+ #include <LibCore/Process.h>
+ #include <LibMediaCodecs/VideoDecoderServerConnection.h>
+ #include <VideoDecoderServer/ControlConnection.h>
+@@ -20,7 +21,14 @@ ControlConnection::~ControlConnection() = default;
+ 
+ void ControlConnection::die()
+ {
++#if defined(AK_OS_VISIONOS)
++    // NB: Ending the process would end the app; on visionOS the server is a thread whose main returns once its loop ends.
++    if (m_client)
++        m_client->shutdown();
++    Core::EventLoop::current().quit(0);
++#else
+     Core::Process::terminate_immediately(0);
++#endif
+ }
+ 
+ Messages::VideoDecoderServerControl::ConnectNewClientResponse ControlConnection::connect_new_client()
+@@ -39,7 +47,11 @@ Messages::VideoDecoderServerControl::ConnectNewClientResponse ControlConnection:
+     // Once its client is gone, the server has nothing left to do.
+     m_client = Media::VideoDecoderServerConnection::construct(move(paired_transports.value().local), m_hosted_decoders);
+     m_client->on_death = [] {
++#if defined(AK_OS_VISIONOS)
++        Core::EventLoop::current().quit(0);
++#else
+         Core::Process::terminate_immediately(0);
++#endif
+     };
+     return move(paired_transports.value().remote_handle);
+ }
+--- a/Services/VideoDecoderServer/main.cpp
++++ b/Services/VideoDecoderServer/main.cpp
+@@ -86,7 +86,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInitiated); result.is_error())
+         warnln("Could not set main thread QoS: {}", result.error());
+ 
++#if defined(AK_OS_VISIONOS)
++    // NB: On the stack: on visionOS this is a thread of the app that ends with its client, and the loop's weak
++    //     references have to be revoked with it (see WebContent's main.cpp).
++    Core::EventLoop event_loop;
++#else
+     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
++#endif
+     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-video"sv));
+ 
+     Optional<Gfx::GpuDeviceIdentity> gpu_device_identity;

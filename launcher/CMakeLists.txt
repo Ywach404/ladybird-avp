@@ -7,18 +7,24 @@
 
 set(services_dir "${LADYBIRD_SOURCE_DIR}/Services")
 
-# Each service's own main.cpp, compiled unchanged apart from the name of its entry point, so that four of them can
+# Each service's own main.cpp, compiled unchanged apart from the name of its entry point, so that several of them can
 # live in one executable. The launcher calls them on their threads.
 set(service_mains
     "${services_dir}/WebContent/main.cpp"
     "${services_dir}/Compositor/main.cpp"
     "${services_dir}/RequestServer/main.cpp"
     "${services_dir}/ImageDecoder/main.cpp"
+    "${services_dir}/MediaServer/main.cpp"
+    "${services_dir}/AudioServer/main.cpp"
+    "${services_dir}/VideoDecoderServer/main.cpp"
 )
 set_source_files_properties("${services_dir}/WebContent/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=webcontent_service_main")
 set_source_files_properties("${services_dir}/Compositor/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=compositor_service_main")
 set_source_files_properties("${services_dir}/RequestServer/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=requestserver_service_main")
 set_source_files_properties("${services_dir}/ImageDecoder/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=imagedecoder_service_main")
+set_source_files_properties("${services_dir}/MediaServer/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=mediaserver_service_main")
+set_source_files_properties("${services_dir}/AudioServer/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=audioserver_service_main")
+set_source_files_properties("${services_dir}/VideoDecoderServer/main.cpp" PROPERTIES COMPILE_DEFINITIONS "ladybird_main=videodecoderserver_service_main")
 
 # The sandbox entry points the mains call. Their executables pick these by platform beside main.cpp; on visionOS no
 # sandbox is applied (the launcher passes --disable-sandbox, and one would confine the whole app), so the
@@ -27,12 +33,15 @@ set(service_sandboxes
     "${services_dir}/RendererSandboxUnimplemented.cpp"
     "${services_dir}/Compositor/SandboxUnimplemented.cpp"
     "${services_dir}/ImageDecoder/SandboxUnimplemented.cpp"
+    "${services_dir}/MediaServer/SandboxUnimplemented.cpp"
+    "${services_dir}/AudioServer/SandboxUnimplemented.cpp"
+    "${services_dir}/VideoDecoderServer/SandboxUnimplemented.cpp"
 )
 
 add_executable(ladybird-avp-render main.cpp probe.cpp ServiceThreads.cpp ${service_mains} ${service_sandboxes})
 
 # The Hub is not one of the threads: the launcher's own main thread is the Hub, as it is in upstream's headless mode.
-set(template_executables WebContent Compositor RequestServer ImageDecoder Hub)
+set(template_executables WebContent Compositor RequestServer ImageDecoder MediaServer AudioServer VideoDecoderServer Hub)
 foreach (executable IN LISTS template_executables)
     foreach (property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS)
         get_target_property(values ${executable} ${property})

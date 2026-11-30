@@ -21,6 +21,11 @@ Core::ElapsedTimer& launch_clock();
 // its end to the event loop of the Hub, which makes every launch, as a helper process's exit would be reported.
 void install_in_process_service_launcher();
 
+// The Hub runs headless in both modes, since the app is its UI, and a headless Hub starts its AudioServer with a null
+// output. The browser plays its pages' sound: with this set, an AudioServer is started without --headless, so it opens
+// the platform's output. The render smoke test leaves it unset and stays silent.
+void set_audio_output_to_the_platform(bool);
+
 // How many threads of the named service (WebContent, ImageDecoder, ...) run now, from start to end. Any thread.
 size_t running_service_count(StringView name);
 

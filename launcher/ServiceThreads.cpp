@@ -23,6 +23,9 @@ ErrorOr<int> webcontent_service_main(Main::Arguments);
 ErrorOr<int> compositor_service_main(Main::Arguments);
 ErrorOr<int> requestserver_service_main(Main::Arguments);
 ErrorOr<int> imagedecoder_service_main(Main::Arguments);
+ErrorOr<int> mediaserver_service_main(Main::Arguments);
+ErrorOr<int> audioserver_service_main(Main::Arguments);
+ErrorOr<int> videodecoderserver_service_main(Main::Arguments);
 
 namespace LadybirdAVP {
 
@@ -39,7 +42,9 @@ struct ServiceEntry {
     // RequestServer keeps its control connection and the Compositor its process features in process globals, so a
     // second one cannot share the process; it is refused with an error the Hub reports, rather than left to abort the
     // whole app on a VERIFY. WebContent (one per tab) and ImageDecoder (one per WebContent that decodes) keep theirs
-    // per thread on visionOS (patch 0040), so any number of them run.
+    // per thread on visionOS (patch 0040), and so do the media services (patch 0060): the Hub starts a MediaServer
+    // and an AudioServer for each WebContent that plays media, and a VideoDecoderServer for a MediaServer that asks
+    // for one, so any number of them run.
     bool only_one;
 };
 
@@ -47,6 +52,11 @@ Atomic<size_t> s_web_content_running { 0 };
 Atomic<size_t> s_compositor_running { 0 };
 Atomic<size_t> s_request_server_running { 0 };
 Atomic<size_t> s_image_decoder_running { 0 };
+Atomic<size_t> s_media_server_running { 0 };
+Atomic<size_t> s_audio_server_running { 0 };
+Atomic<size_t> s_video_decoder_server_running { 0 };
+
+Atomic<bool> s_audio_output_to_the_platform { false };
 
 // The Hub's event loop, which hears of each service thread's end.
 RefPtr<Core::WeakEventLoopReference> s_hub_event_loop;
@@ -77,9 +87,9 @@ struct ServiceThreadEnd {
     }
 };
 
-// Only what showing pages needs. MediaServer, AudioServer, VideoDecoderServer and WebRTCClient are asked for only
-// by pages that play media or open peer connections, and a launch that fails is reported to the page as a missing
-// service, not a crash.
+// What showing pages and playing their media needs. WebRTCClient is asked for only by pages that open peer
+// connections (its Rust crate does not build for visionOS), and a launch that fails is reported to the page as a
+// missing service, not a crash.
 Optional<ServiceEntry> service_for(WebView::ProcessType type)
 {
     switch (type) {
@@ -92,6 +102,12 @@ Optional<ServiceEntry> service_for(WebView::ProcessType type)
         return ServiceEntry { "RequestServer"sv, requestserver_service_main, 8 * MiB, &s_request_server_running, true };
     case WebView::ProcessType::ImageDecoder:
         return ServiceEntry { "ImageDecoder"sv, imagedecoder_service_main, 8 * MiB, &s_image_decoder_running, false };
+    case WebView::ProcessType::MediaServer:
+        return ServiceEntry { "MediaServer"sv, mediaserver_service_main, 8 * MiB, &s_media_server_running, false };
+    case WebView::ProcessType::AudioServer:
+        return ServiceEntry { "AudioServer"sv, audioserver_service_main, 8 * MiB, &s_audio_server_running, false };
+    case WebView::ProcessType::VideoDecoderServer:
+        return ServiceEntry { "VideoDecoderServer"sv, videodecoderserver_service_main, 8 * MiB, &s_video_decoder_server_running, false };
     default:
         return {};
     }
@@ -122,8 +138,11 @@ ErrorOr<pid_t> start_service_thread(WebView::ProcessType type, ReadonlySpan<Byte
 
     Vector<ByteString> argv_strings;
     argv_strings.append(ByteString::formatted("ladybird-avp-{}", entry->name));
-    for (auto const& argument : arguments)
+    for (auto const& argument : arguments) {
+        if (type == WebView::ProcessType::AudioServer && argument == "--headless"sv && s_audio_output_to_the_platform.load())
+            continue;
         argv_strings.append(argument);
+    }
 
     // NB: Every launch comes from the Hub's thread, whose event loop runs by the time the first service starts.
     if (!s_hub_event_loop)
@@ -181,9 +200,15 @@ void install_in_process_service_launcher()
     WebView::Process::set_in_process_service_launcher(start_service_thread);
 }
 
+void set_audio_output_to_the_platform(bool enabled)
+{
+    s_audio_output_to_the_platform.store(enabled);
+}
+
 size_t running_service_count(StringView name)
 {
-    for (auto type : { WebView::ProcessType::WebContent, WebView::ProcessType::Compositor, WebView::ProcessType::RequestServer, WebView::ProcessType::ImageDecoder }) {
+    for (auto type : { WebView::ProcessType::WebContent, WebView::ProcessType::Compositor, WebView::ProcessType::RequestServer, WebView::ProcessType::ImageDecoder,
+             WebView::ProcessType::MediaServer, WebView::ProcessType::AudioServer, WebView::ProcessType::VideoDecoderServer }) {
         auto entry = service_for(type);
         if (entry.has_value() && entry->name == name)
             return entry->running->load();
