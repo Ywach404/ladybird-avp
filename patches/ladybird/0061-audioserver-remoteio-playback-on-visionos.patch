@@ -1,0 +1,585 @@
+AudioServer: play through RemoteIO and the audio session on visionOS.
+
+The AUDIO_UNIT backend drives the macOS HAL (AudioObject, the HALOutput
+unit, its volume parameter), which visionOS does not have. visionOS gets
+a playback backend of its own, REMOTE_IO: the RemoteIO unit, with the
+app's audio session set to the playback category and activated as each
+stream opens. Its shape follows PlaybackStreamAudioUnit.cpp: the unit
+runs from the stream's creation to its end, silent while paused, and
+commands reach the system's render thread through a queue it drains at
+each render. A stream keeps the format it opens with (the session's rate,
+stereo, interleaved float), which the mixer relies on, and the unit
+converts it to a route of another rate. Volume scales the samples, as
+RemoteIO has no volume parameter. An interruption's end reactivates the
+session and restarts the units, a route change restarts a unit it
+stopped, and a reset of the media services reopens every unit; the
+session is called without the backend's lock held. A stream logs as it
+opens and, as it closes, how long it rendered, how long with sound and
+its peak level, so that a test can tell sound went out without anyone
+listening. Capture and the device list keep the stand-ins.
+
+--- a/Meta/CMake/audio.cmake
++++ b/Meta/CMake/audio.cmake
+@@ -5,8 +5,9 @@ if (APPLE AND NOT IOS AND NOT VISIONOS)
+     set(LADYBIRD_AUDIO_BACKEND "AUDIO_UNIT")
+     return()
+ elseif (VISIONOS)
+-    # The AUDIO_UNIT backend drives the macOS HAL (AudioObject, HALOutput), which visionOS does not have.
+-    message(STATUS "No audio backend for visionOS yet")
++    # The AUDIO_UNIT backend drives the macOS HAL (AudioObject, HALOutput), which visionOS does not have; an app there
++    # plays through the RemoteIO unit and its audio session.
++    set(LADYBIRD_AUDIO_BACKEND "REMOTE_IO")
+     return()
+ elseif (NOT WIN32)
+     pkg_check_modules(PULSEAUDIO IMPORTED_TARGET libpulse)
+--- a/Services/AudioServer/CMakeLists.txt
++++ b/Services/AudioServer/CMakeLists.txt
+@@ -54,6 +54,15 @@ elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
+     find_library(CORE_AUDIO CoreAudio REQUIRED)
+     find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
+     target_link_libraries(audioserverservice PRIVATE ${AUDIO_TOOLBOX} ${CORE_AUDIO} ${CORE_FOUNDATION})
++elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "REMOTE_IO")
++    # Playback only: capture and the device list keep the stand-ins in PlatformAudio.cpp.
++    target_sources(audioserverservice PRIVATE PlaybackStreamRemoteIO.mm)
++    set_source_files_properties(PlaybackStreamRemoteIO.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
++    target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1)
++    find_library(AUDIO_TOOLBOX AudioToolbox REQUIRED)
++    find_library(AVF_AUDIO AVFAudio REQUIRED)
++    find_library(FOUNDATION Foundation REQUIRED)
++    target_link_libraries(audioserverservice PRIVATE ${AUDIO_TOOLBOX} ${AVF_AUDIO} ${FOUNDATION})
+ elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "WASAPI")
+     target_sources(audioserverservice PRIVATE PlaybackStreamWasapi.cpp)
+     target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1)
+--- /dev/null
++++ b/Services/AudioServer/PlaybackStreamRemoteIO.mm
+@@ -0,0 +1,530 @@
++/*
++ * Copyright (c) 2023, Andrew Kaster <akaster@serenityos.org>
++ * Copyright (c) 2023-2025, Tim Flynn <trflynn89@ladybird.org>
++ * Copyright (c) 2025, Gregory Bertilson <gregory@ladybird.org>
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++// The playback backend for visionOS, where an app reaches the speakers through the RemoteIO unit and the app's audio
++// session rather than the macOS HAL (AudioObject, HALOutput). Its shape follows PlaybackStreamAudioUnit.cpp: the unit
++// runs from the stream's creation to its end, silent while paused, and the commands reach the system's render thread
++// through a queue it drains at each render, which resolves their promises there.
++
++#include <AK/Atomic.h>
++#include <AK/Format.h>
++#include <AK/HashTable.h>
++#include <AK/Math.h>
++#include <AK/Mutex.h>
++#include <AK/NeverDestroyed.h>
++#include <AK/StringBuilder.h>
++#include <AK/Vector.h>
++#include <AudioServer/PlatformAudio.h>
++#include <LibCore/ThreadedPromise.h>
++
++#include <AVFAudio/AVFAudio.h>
++#include <AudioToolbox/AudioToolbox.h>
++#include <Foundation/Foundation.h>
++#include <mach/mach_time.h>
++
++namespace Audio {
++
++static constexpr AudioUnitElement AUDIO_UNIT_OUTPUT_BUS = 0;
++
++#define AU_TRY(expression)                                                                      \
++    ({                                                                                          \
++        AK_IGNORE_DIAGNOSTIC("-Wshadow", OSStatus _status = (expression));                      \
++        if (_status != noErr) [[unlikely]] {                                                    \
++            warnln("[audio] RemoteIO: {} failed with {}", #expression, static_cast<i32>(_status)); \
++            return Error::from_errno(_status);                                                  \
++        }                                                                                       \
++    })
++
++namespace {
++
++struct AudioTask {
++    enum class Type {
++        Play,
++        Pause,
++        PauseAndDiscard,
++    };
++
++    Type type;
++    NonnullRefPtr<Core::ThreadedPromise<void>> promise;
++};
++
++class RemoteIOState;
++
++// The app's audio session and the streams that play through it. Every AudioServer thread of the app opens its streams
++// here, and the session's notifications, which come on a thread of the system's choosing, reach every stream.
++class Session {
++public:
++    static Session& the()
++    {
++        static NeverDestroyed<Session> session;
++        return *session;
++    }
++
++    ErrorOr<void> activate_for_new_stream();
++    void add(RemoteIOState&);
++    void remove(RemoteIOState&);
++
++private:
++    friend class AK::NeverDestroyed<Session>;
++    Session() = default;
++
++    void observe_notifications_while_locked();
++    void interruption_changed(bool began);
++    void route_changed(AVAudioSessionRouteChangeReason);
++    void media_services_were_reset();
++
++    Mutex m_mutex;
++    HashTable<RemoteIOState*> m_streams;
++    bool m_observing { false };
++    bool m_interrupted { false };
++};
++
++static i64 host_ticks_to_nanoseconds(u64 ticks)
++{
++    static mach_timebase_info_data_t const timebase = [] {
++        mach_timebase_info_data_t info;
++        VERIFY(mach_timebase_info(&info) == KERN_SUCCESS);
++        return info;
++    }();
++    return static_cast<i64>(ticks * timebase.numer / timebase.denom);
++}
++
++class RemoteIOState : public AtomicRefCounted<RemoteIOState> {
++public:
++    static ErrorOr<NonnullRefPtr<RemoteIOState>> create(PlaybackStream::AudioDataRequestCallback data_request_callback, OutputState initial_output_state)
++    {
++        TRY(Session::the().activate_for_new_stream());
++
++        auto state = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) RemoteIOState(move(data_request_callback), initial_output_state)));
++
++        // The stream keeps the format it opens with for its whole life, as the mixer expects: the session's rate, and
++        // stereo (mono on a mono route). When the route or its rate changes, the unit converts from this format.
++        AVAudioSession* session = [AVAudioSession sharedInstance];
++        auto sample_rate = static_cast<u32>(session.sampleRate);
++        if (sample_rate == 0)
++            sample_rate = 48000;
++        auto channel_map = session.outputNumberOfChannels == 1 ? ChannelMap::mono() : ChannelMap::stereo();
++        state->m_sample_specification = SampleSpecification(sample_rate, channel_map);
++
++        TRY(state->open_unit());
++        Session::the().add(*state);
++
++        warnln("[audio] RemoteIO stream opened: {} Hz, {} channels, IO buffer {:.1} ms, route {}",
++            sample_rate, channel_map.channel_count(), session.IOBufferDuration * 1000.0, current_route_description());
++        return state;
++    }
++
++    ~RemoteIOState()
++    {
++        Session::the().remove(*this);
++        close_unit();
++        // What was played, so that a test can tell sound went out without anyone listening for it.
++        auto rate = static_cast<double>(m_sample_specification.sample_rate());
++        auto peak = m_peak.load();
++        warnln("[audio] RemoteIO stream closed: {:.1} s rendered, {:.1} s with sound, peak {:.1} dBFS",
++            static_cast<double>(m_frames_rendered.load()) / rate, static_cast<double>(m_frames_with_sound.load()) / rate,
++            peak > 0.0f ? 20.0 * AK::log10(static_cast<double>(peak)) : -999.0);
++    }
++
++    void queue_task(AudioTask task)
++    {
++        MutexLocker lock(m_task_queue_mutex);
++        m_task_queue.append(move(task));
++        m_task_queue_is_empty = false;
++    }
++
++    void notify_data_available() { m_data_notified = true; }
++    void set_volume(double volume) { m_volume.store(static_cast<float>(volume)); }
++
++    SampleSpecification const& sample_specification() const { return m_sample_specification; }
++
++    // Called by the session, on the thread its notification came on, with the session's lock held.
++    void restart_after_interruption()
++    {
++        if (m_audio_unit == nullptr)
++            return;
++        if (auto status = AudioOutputUnitStart(m_audio_unit); status != noErr)
++            warnln("[audio] RemoteIO: could not restart after an interruption: {}", static_cast<i32>(status));
++    }
++
++    void ensure_running_after_route_change()
++    {
++        if (m_audio_unit == nullptr)
++            return;
++        UInt32 is_running = 0;
++        UInt32 size = sizeof(is_running);
++        if (AudioUnitGetProperty(m_audio_unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &is_running, &size) == noErr && is_running == 0) {
++            if (auto status = AudioOutputUnitStart(m_audio_unit); status != noErr)
++                warnln("[audio] RemoteIO: could not restart after a route change: {}", static_cast<i32>(status));
++        }
++    }
++
++    void reopen_after_media_services_reset()
++    {
++        // The units made before a reset no longer reach the hardware; a new one takes over with the same format.
++        close_unit();
++        if (auto result = open_unit(); result.is_error())
++            warnln("[audio] RemoteIO: could not reopen after the media services were reset: {}", result.error());
++    }
++
++    static ByteString current_route_description()
++    {
++        AVAudioSessionRouteDescription* route = [AVAudioSession sharedInstance].currentRoute;
++        StringBuilder builder;
++        for (AVAudioSessionPortDescription* output in route.outputs) {
++            if (!builder.is_empty())
++                builder.append(", "sv);
++            builder.append(StringView { [output.portType UTF8String], strlen([output.portType UTF8String]) });
++        }
++        if (builder.is_empty())
++            return "none";
++        return builder.to_byte_string();
++    }
++
++private:
++    RemoteIOState(PlaybackStream::AudioDataRequestCallback data_request_callback, OutputState initial_output_state)
++        : m_paused(initial_output_state == OutputState::Playing ? Paused::No : Paused::Explicit)
++        , m_data_request_callback(move(data_request_callback))
++    {
++    }
++
++    ErrorOr<void> open_unit()
++    {
++        AudioComponentDescription component_description {};
++        component_description.componentType = kAudioUnitType_Output;
++        component_description.componentSubType = kAudioUnitSubType_RemoteIO;
++        component_description.componentManufacturer = kAudioUnitManufacturer_Apple;
++
++        auto* component = AudioComponentFindNext(nullptr, &component_description);
++        if (component == nullptr)
++            return Error::from_string_literal("No RemoteIO audio unit");
++        AudioComponentInstance audio_unit = nullptr;
++        AU_TRY(AudioComponentInstanceNew(component, &audio_unit));
++        m_audio_unit = audio_unit;
++
++        // Interleaved 32-bit float: one buffer per render, which the render callback relies on.
++        AudioStreamBasicDescription description {};
++        description.mSampleRate = m_sample_specification.sample_rate();
++        description.mFormatID = kAudioFormatLinearPCM;
++        description.mFormatFlags = kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked;
++        description.mChannelsPerFrame = m_sample_specification.channel_count();
++        description.mBitsPerChannel = sizeof(float) * 8;
++        description.mFramesPerPacket = 1;
++        description.mBytesPerFrame = m_sample_specification.channel_count() * sizeof(float);
++        description.mBytesPerPacket = description.mBytesPerFrame;
++        AU_TRY(AudioUnitSetProperty(audio_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, AUDIO_UNIT_OUTPUT_BUS, &description, sizeof(description)));
++
++        // The system may ask for up to this many frames at once, as it does with the screen off; the default of 1156 is
++        // below what a route at a low rate asks for.
++        UInt32 maximum_frames = 4096;
++        AU_TRY(AudioUnitSetProperty(audio_unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maximum_frames, sizeof(maximum_frames)));
++
++        AURenderCallbackStruct callback {};
++        callback.inputProc = &RemoteIOState::on_render;
++        callback.inputProcRefCon = this;
++        AU_TRY(AudioUnitSetProperty(audio_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, AUDIO_UNIT_OUTPUT_BUS, &callback, sizeof(callback)));
++
++        AU_TRY(AudioUnitInitialize(audio_unit));
++        AU_TRY(AudioOutputUnitStart(audio_unit));
++        return {};
++    }
++
++    void close_unit()
++    {
++        if (m_audio_unit == nullptr)
++            return;
++        // Stopping waits for a render in progress, so nothing calls back into this state after it.
++        AudioOutputUnitStop(m_audio_unit);
++        AudioUnitUninitialize(m_audio_unit);
++        AudioComponentInstanceDispose(m_audio_unit);
++        m_audio_unit = nullptr;
++    }
++
++    Optional<AudioTask> dequeue_task()
++    {
++        // OPTIMIZATION: No lock on the render thread when nothing is queued, which is almost always.
++        if (m_task_queue_is_empty.load())
++            return {};
++        MutexLocker lock(m_task_queue_mutex);
++        if (m_task_queue.is_empty())
++            return {};
++        m_task_queue_is_empty = m_task_queue.size() == 1;
++        return m_task_queue.take_first();
++    }
++
++    static OSStatus on_render(void* user_data, AudioUnitRenderActionFlags*, AudioTimeStamp const* time_stamp, UInt32 element, UInt32 frames_to_render, AudioBufferList* output_buffer_list)
++    {
++        VERIFY(element == AUDIO_UNIT_OUTPUT_BUS);
++        VERIFY(output_buffer_list->mNumberBuffers == 1);
++
++        auto& state = *static_cast<RemoteIOState*>(user_data);
++
++        if (state.m_paused == Paused::Underrun && state.m_data_notified.exchange(false))
++            state.m_paused = Paused::No;
++
++        if (auto task = state.dequeue_task(); task.has_value()) {
++            OSStatus error = noErr;
++            switch (task->type) {
++            case AudioTask::Type::Play:
++                state.m_paused = Paused::No;
++                break;
++            case AudioTask::Type::Pause:
++                state.m_paused = Paused::Explicit;
++                break;
++            case AudioTask::Type::PauseAndDiscard:
++                error = AudioUnitReset(state.m_audio_unit, kAudioUnitScope_Global, AUDIO_UNIT_OUTPUT_BUS);
++                state.m_paused = Paused::Explicit;
++                break;
++            }
++            if (error == noErr)
++                task->promise->resolve();
++            else
++                task->promise->reject(Error::from_errno(error));
++        }
++
++        auto& raw_buffer = output_buffer_list->mBuffers[0];
++        auto output_buffer = Bytes(reinterpret_cast<u8*>(raw_buffer.mData), raw_buffer.mDataByteSize).reinterpret<float>();
++        output_buffer = output_buffer.trim(static_cast<size_t>(frames_to_render) * state.m_sample_specification.channel_count());
++
++        if (state.m_paused == Paused::No) {
++            auto buffer_starts_playing_at = MonotonicTime::now();
++            if (time_stamp->mFlags & kAudioTimeStampHostTimeValid) {
++                // The buffer rendered here is played at the host time stamp.
++                auto host_now = mach_absolute_time();
++                if (time_stamp->mHostTime > host_now)
++                    buffer_starts_playing_at += AK::Duration::from_nanoseconds(host_ticks_to_nanoseconds(time_stamp->mHostTime - host_now));
++            }
++            auto written_buffer = state.m_data_request_callback(output_buffer, buffer_starts_playing_at);
++            output_buffer.slice(written_buffer.size()).fill(0);
++
++            // RemoteIO has no volume parameter of its own (the HAL's is macOS only), so the samples are scaled here,
++            // and their level noted on the way.
++            auto volume = state.m_volume.load();
++            float peak = 0.0f;
++            for (auto& sample : output_buffer.trim(written_buffer.size())) {
++                sample *= volume;
++                peak = max(peak, AK::fabs(sample));
++            }
++            auto channels = state.m_sample_specification.channel_count();
++            auto frames = written_buffer.size() / channels;
++            state.m_frames_rendered.fetch_add(frames, AK::MemoryOrder::memory_order_relaxed);
++            if (peak > 0.0f) {
++                state.m_frames_with_sound.fetch_add(frames, AK::MemoryOrder::memory_order_relaxed);
++                if (peak > state.m_peak.load(AK::MemoryOrder::memory_order_relaxed))
++                    state.m_peak.store(peak, AK::MemoryOrder::memory_order_relaxed);
++            }
++
++            if (written_buffer.is_empty())
++                state.m_paused = Paused::Underrun;
++        }
++
++        if (state.m_paused != Paused::No)
++            output_buffer.fill(0);
++
++        return noErr;
++    }
++
++    AudioComponentInstance m_audio_unit { nullptr };
++    SampleSpecification m_sample_specification;
++
++    Mutex m_task_queue_mutex;
++    Vector<AudioTask, 4> m_task_queue;
++    Atomic<bool> m_task_queue_is_empty { true };
++
++    enum class Paused : u8 {
++        No,
++        Explicit,
++        Underrun,
++    };
++    Paused m_paused { Paused::Explicit };
++
++    PlaybackStream::AudioDataRequestCallback m_data_request_callback;
++    Atomic<bool> m_data_notified { false };
++    Atomic<float> m_volume { 1.0f };
++
++    // Written by the render thread only, read as the stream closes.
++    Atomic<u64> m_frames_rendered { 0 };
++    Atomic<u64> m_frames_with_sound { 0 };
++    Atomic<float> m_peak { 0.0f };
++};
++
++ErrorOr<void> Session::activate_for_new_stream()
++{
++    {
++        MutexLocker locker(m_mutex);
++        observe_notifications_while_locked();
++    }
++
++    // NB: The session is called without the lock held: activating it can post a route change on this thread, whose
++    //     observer takes the lock.
++    AVAudioSession* session = [AVAudioSession sharedInstance];
++    NSError* error = nil;
++    // Playback: a page's sound plays with the silent switch on, as a video app's does, and stops others' audio.
++    if (![session.category isEqualToString:AVAudioSessionCategoryPlayback]) {
++        if (![session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:&error]) {
++            warnln("[audio] could not set the session's category: {}", error.localizedDescription.UTF8String);
++            return Error::from_string_literal("Could not set the audio session's category");
++        }
++    }
++    // Activated for every new stream rather than once: after an interruption the session may be inactive.
++    if (![session setActive:YES error:&error]) {
++        warnln("[audio] could not activate the session: {}", error.localizedDescription.UTF8String);
++        return Error::from_string_literal("Could not activate the audio session");
++    }
++    // Active again: if an interruption stopped the streams that are open and its end has not come, they are started
++    // now, since that end will find nothing left to do.
++    MutexLocker locker(m_mutex);
++    if (exchange(m_interrupted, false)) {
++        for (auto* state : m_streams)
++            state->restart_after_interruption();
++    }
++    return {};
++}
++
++void Session::add(RemoteIOState& state)
++{
++    MutexLocker locker(m_mutex);
++    m_streams.set(&state);
++}
++
++void Session::remove(RemoteIOState& state)
++{
++    MutexLocker locker(m_mutex);
++    m_streams.remove(&state);
++}
++
++void Session::observe_notifications_while_locked()
++{
++    if (m_observing)
++        return;
++    m_observing = true;
++
++    NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
++    AVAudioSession* session = [AVAudioSession sharedInstance];
++    // NB: The observers live as long as the app, as this session does; their tokens are never removed.
++    [center addObserverForName:AVAudioSessionInterruptionNotification
++                        object:session
++                         queue:nil
++                    usingBlock:^(NSNotification* notification) {
++                        auto type = static_cast<AVAudioSessionInterruptionType>([notification.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue]);
++                        Session::the().interruption_changed(type == AVAudioSessionInterruptionTypeBegan);
++                    }];
++    [center addObserverForName:AVAudioSessionRouteChangeNotification
++                        object:session
++                         queue:nil
++                    usingBlock:^(NSNotification* notification) {
++                        auto reason = static_cast<AVAudioSessionRouteChangeReason>([notification.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue]);
++                        Session::the().route_changed(reason);
++                    }];
++    [center addObserverForName:AVAudioSessionMediaServicesWereResetNotification
++                        object:session
++                         queue:nil
++                    usingBlock:^(NSNotification*) {
++                        Session::the().media_services_were_reset();
++                    }];
++}
++
++void Session::interruption_changed(bool began)
++{
++    warnln("[audio] session interruption {}", began ? "began" : "ended");
++    if (began) {
++        // The system has stopped the units; they are started again when the interruption ends.
++        MutexLocker locker(m_mutex);
++        m_interrupted = true;
++        return;
++    }
++    {
++        MutexLocker locker(m_mutex);
++        if (!m_interrupted)
++            return;
++    }
++    NSError* error = nil;
++    if (![[AVAudioSession sharedInstance] setActive:YES error:&error]) {
++        warnln("[audio] could not reactivate the session: {}", error.localizedDescription.UTF8String);
++        return;
++    }
++    MutexLocker locker(m_mutex);
++    if (!exchange(m_interrupted, false))
++        return;
++    for (auto* state : m_streams)
++        state->restart_after_interruption();
++}
++
++void Session::route_changed(AVAudioSessionRouteChangeReason reason)
++{
++    // The RemoteIO unit follows the route by itself and converts the streams' formats to the new route's rate, so a
++    // stream keeps its format; a unit the change stopped is started again.
++    warnln("[audio] route changed (reason {}): {} at {} Hz", static_cast<int>(reason), RemoteIOState::current_route_description(), [AVAudioSession sharedInstance].sampleRate);
++    MutexLocker locker(m_mutex);
++    for (auto* state : m_streams)
++        state->ensure_running_after_route_change();
++}
++
++void Session::media_services_were_reset()
++{
++    warnln("[audio] media services were reset; reopening the streams");
++    NSError* error = nil;
++    AVAudioSession* session = [AVAudioSession sharedInstance];
++    if (![session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:&error] || ![session setActive:YES error:&error]) {
++        warnln("[audio] could not set the session up again: {}", error.localizedDescription.UTF8String);
++        return;
++    }
++    MutexLocker locker(m_mutex);
++    for (auto* state : m_streams)
++        state->reopen_after_media_services_reset();
++}
++
++class PlaybackStreamRemoteIO final : public PlaybackStream {
++public:
++    explicit PlaybackStreamRemoteIO(NonnullRefPtr<RemoteIOState> state)
++        : m_state(move(state))
++    {
++    }
++
++    virtual SampleSpecification sample_specification() const override { return m_state->sample_specification(); }
++
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> resume() override { return queue(AudioTask::Type::Play); }
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> drain_buffer_and_suspend() override { return queue(AudioTask::Type::Pause); }
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> discard_buffer_and_suspend() override { return queue(AudioTask::Type::PauseAndDiscard); }
++
++    virtual void notify_data_available() override { m_state->notify_data_available(); }
++
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> set_volume(double volume) override
++    {
++        m_state->set_volume(volume);
++        auto promise = Core::ThreadedPromise<void>::create();
++        promise->resolve();
++        return promise;
++    }
++
++private:
++    NonnullRefPtr<Core::ThreadedPromise<void>> queue(AudioTask::Type type)
++    {
++        auto promise = Core::ThreadedPromise<void>::create();
++        m_state->queue_task({ type, promise });
++        return promise;
++    }
++
++    NonnullRefPtr<RemoteIOState> m_state;
++};
++
++}
++
++NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(OutputState initial_output_state, u32, PlaybackStream::AudioDataRequestCallback data_request_callback)
++{
++    auto promise = PlaybackStream::CreatePromise::construct();
++    auto state = RemoteIOState::create(move(data_request_callback), initial_output_state);
++    if (state.is_error()) {
++        promise->reject(state.release_error());
++        return promise;
++    }
++    promise->resolve(adopt_ref(*new PlaybackStreamRemoteIO(state.release_value())));
++    return promise;
++}
++
++}
