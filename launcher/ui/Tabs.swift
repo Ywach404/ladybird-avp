@@ -267,9 +267,33 @@ final class Tabs {
     /// How recently a window's target must have heard a drag that then ended as a cancel for the tab to go there.
     static let hoverFreshness: TimeInterval = 0.75
 
-    /// Windows left with no tab by a drop during a drag, which close once the drag is over, so that the drag's source
-    /// does not go away under a drop still being made.
-    @ObservationIgnored private var windowsToClose: [TabWindowModel] = []
+    /// A window left with no tab by a drop during a drag, which closes when the drag's session ends, so that the drag's
+    /// source does not go away under a drop still being made; the session's end is the earliest moment that is so, and
+    /// nothing is left for the window to do after it. Each carries a number, so that the grace timer of one drop closes
+    /// only the windows that drop left empty.
+    private struct EmptiedWindow {
+        weak var window: TabWindowModel?
+        let emptiedAt: ContinuousClock.Instant
+        let number: Int
+    }
+    @ObservationIgnored private var windowsToClose: [EmptiedWindow] = []
+    @ObservationIgnored private var emptiedCount = 0
+
+    /// How long a window left empty under a drag waits for the session's end before it closes anyway: the end of a drag
+    /// whose tab a drop placed only after the drop's settling (deferDrop) may not be heard at all.
+    static let closeGrace: Duration = .milliseconds(800)
+
+    /// When the last drop was taken, for the timings in the log (session's end, tab placed, window dismissed and gone).
+    @ObservationIgnored private var dropAt: ContinuousClock.Instant?
+    /// From left empty to asked to close, for the last window that closed under a drag (a scripted check); nil while
+    /// one waits.
+    @ObservationIgnored private(set) var lastCloseWait: Duration?
+
+    /// " (N ms after the drop)", or nothing when no drop is known.
+    func afterDrop() -> String {
+        guard let dropAt else { return "" }
+        return String(format: " (%.0f ms after the drop)", (ContinuousClock.now - dropAt) / .milliseconds(1))
+    }
 
     /// What a tab dragged out of the tab bar hands the system: the tab's identity under the tab type, visible to this
     /// process only, for a tab bar or a window of this app to drop it on (TabBar, WindowDropDelegate), and nothing else.
@@ -309,12 +333,15 @@ final class Tabs {
         let number = number(of: session)
         if loggedPhases[session] != phase {
             loggedPhases[session] = phase
-            UIScript.log("[ui] drag session \(number) of tab \(browser.engine.identifier): \(phase)")
+            let timing: String
+            if case .ended = event { timing = afterDrop() } else { timing = "" }
+            UIScript.log("[ui] drag session \(number) of tab \(browser.engine.identifier): \(phase)\(timing)")
         }
         switch event {
         case .underWay:
             guard liveSession != session, !takenSessions.contains(session) else { return }
             liveSession = session
+            dropAt = nil
             // Targets heard before this drag got under way were another drag's.
             hovers.removeAll()
             loggedValidations.removeAll()
@@ -326,12 +353,15 @@ final class Tabs {
             if pendingDrop != nil {
                 UIScript.log("[ui] drag session \(number) ended under a drop; placing the tab now")
                 runPendingDrop()
+                // The drop is over and the session with it: the window the tab left closes now, not after a grace that
+                // showed on the headset as an empty glass window lingering after the drop.
+                closeWindowsLeftEmpty(because: "the session ended")
                 return
             }
             guard liveSession == session else {
                 UIScript.log("[ui] drag session \(number) ended, not the drag under way (a drop took it, or it never got under way)")
                 clearDropHighlights()
-                closeWindowsLeftEmpty()
+                closeWindowsLeftEmpty(because: "the session ended")
                 return
             }
             liveSession = nil
@@ -383,9 +413,13 @@ final class Tabs {
     }
 
     /// A drop took the dragged tab (TabBar, WindowDropDelegate). The session's end may never come, as the tab's view in
-    /// the window it left goes with it, so the drag is over now; a window it left empty closes a moment later.
+    /// the window it left goes with it, so the drag is over now; a window it left empty closes when the session's end is
+    /// heard, or after closeGrace.
     func dragWasTaken(by target: String) {
-        UIScript.log("[ui] drag taken by \(target)\(liveSession.map { " (session \(number(of: $0)))" } ?? "")")
+        if !isPlacingPendingDrop {
+            dropAt = .now
+        }
+        UIScript.log("[ui] drag taken by \(target)\(liveSession.map { " (session \(number(of: $0)))" } ?? "")\(afterDrop())")
         if let liveSession {
             takenSessions.insert(liveSession)
         }
@@ -394,7 +428,6 @@ final class Tabs {
         hovers.removeAll()
         loggedValidations.removeAll()
         clearDropHighlights()
-        closeWindowsLeftEmptySoon()
     }
 
     /// A drag of the tab ended. Taken by a tab bar or a window, it has moved already. Ended as a cancel while over
@@ -412,7 +445,8 @@ final class Tabs {
         hovers.removeAll()
         loggedValidations.removeAll()
         clearDropHighlights()
-        defer { closeWindowsLeftEmptySoon() }
+        // This is the session's end: a window the tab leaves (moved by the cancel fallback below) closes at once.
+        defer { closeWindowsLeftEmpty(because: "the drag ended") }
         if wasDropped || !wasStillDragged {
             UIScript.log("[ui] drag ended: tab \(browser.engine.identifier), dropped")
             return
@@ -420,7 +454,7 @@ final class Tabs {
         if let hovered, hovered.age <= Self.hoverFreshness, browser.window != nil {
             UIScript.log(String(format: "[ui] drag ended: tab %ld, let go of over window %ld (heard %.0f ms before) with no drop reaching it; moving it there",
                                 browser.engine.identifier, index(of: hovered.window), hovered.age * 1000))
-            // The window the tab leaves is the drag's source, and this is its session's end: it closes a moment later.
+            // The window the tab leaves is the drag's source, and this is its session's end: it closes when this is done.
             isEndingDrag = true
             WindowDropDelegate.drop(browser, on: hovered.window)
             isEndingDrag = false
@@ -470,6 +504,7 @@ final class Tabs {
     /// is the drop's, so its end opens no window, and a window the placing leaves empty waits for the drop to be over.
     func deferDrop(by target: String, _ place: @escaping @MainActor () -> Void) {
         runPendingDrop()
+        dropAt = .now
         UIScript.log("[ui] drop on \(target) taken; the tab is placed once the drop is over")
         if let liveSession {
             takenSessions.insert(liveSession)
@@ -479,7 +514,7 @@ final class Tabs {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.dropSettling)
             guard let self, self.pendingDrop != nil else { return }
-            UIScript.log("[ui] no session end heard \(Self.dropSettling) after the drop; placing the tab now")
+            UIScript.log("[ui] no session end heard \(Self.dropSettling) after the drop; placing the tab now, its old window closing \(Self.closeGrace) later if still no end is heard")
             self.runPendingDrop()
         }
     }
@@ -488,9 +523,14 @@ final class Tabs {
         guard let place = pendingDrop else { return }
         pendingDrop = nil
         isEndingDrag = true
+        isPlacingPendingDrop = true
         place()
+        isPlacingPendingDrop = false
         isEndingDrag = false
+        UIScript.log("[ui] the dropped tab is placed\(afterDrop())")
     }
+
+    @ObservationIgnored private var isPlacingPendingDrop = false
 
     /// Puts out every window's drop highlight: a drag that ends may not tell the window it was over that it left.
     func clearDropHighlights() {
@@ -499,38 +539,40 @@ final class Tabs {
         }
     }
 
-    /// The window has no tab left: it closes now, or, during a drag, once the drag is over (with a moment's grace in
-    /// case its end is never heard).
+    /// The window has no tab left: it closes now, or, during a drag, when the drag's session ends (dragSession), or
+    /// closeGrace later if no end is heard. Not under the drop itself: the window is the drag's source, and a source
+    /// gone before its session ended could take the session's end, or the drop, with it. On the headset a drop on a tab
+    /// bar closed its window inside the session's end with the drop kept, the page shown and the app still running.
     func closeWhenDragAllows(_ window: TabWindowModel) {
         guard liveSession != nil || isEndingDrag else {
             window.dismiss()
             return
         }
-        UIScript.log("[ui] window \(index(of: window)) has no tab left; it closes when the drag is over")
-        windowsToClose.append(window)
+        emptiedCount += 1
+        let number = emptiedCount
+        UIScript.log("[ui] window \(index(of: window)) has no tab left; it closes when the drag's session ends\(afterDrop())")
+        windowsToClose.append(EmptiedWindow(window: window, emptiedAt: .now, number: number))
+        lastCloseWait = nil
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            self?.closeWindowsLeftEmpty()
+            try? await Task.sleep(for: Self.closeGrace, tolerance: .milliseconds(20))
+            self?.closeWindowsLeftEmpty(upTo: number, because: "no session end heard \(Self.closeGrace) after it was left empty")
         }
     }
 
     /// Whether the end of a drag is moving its tab, so that a window it leaves empty waits to close.
     @ObservationIgnored private var isEndingDrag = false
 
-    /// Closes the windows left empty a moment from now, once the drop or the drag's end is done with them.
-    private func closeWindowsLeftEmptySoon() {
-        guard !windowsToClose.isEmpty else { return }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(800))
-            self?.closeWindowsLeftEmpty()
-        }
-    }
-
-    private func closeWindowsLeftEmpty() {
-        let closing = windowsToClose
-        windowsToClose.removeAll()
-        for window in closing where window.tabs.isEmpty && windows.contains(where: { $0 === window }) {
-            UIScript.log("[ui] window \(index(of: window)) closes, its last tab gone")
+    /// Closes the windows left empty under a drag, all of them or those up to a number (a grace timer's own), if they
+    /// are still open and still empty.
+    private func closeWindowsLeftEmpty(upTo number: Int = .max, because reason: String) {
+        let closing = windowsToClose.filter { $0.number <= number }
+        windowsToClose.removeAll { $0.number <= number || $0.window == nil }
+        for emptied in closing {
+            guard let window = emptied.window, window.tabs.isEmpty, windows.contains(where: { $0 === window }) else { continue }
+            let waited = ContinuousClock.now - emptied.emptiedAt
+            lastCloseWait = waited
+            UIScript.log(String(format: "[ui] window %ld closes, its last tab gone, %.0f ms after it was left empty, as %@%@",
+                                index(of: window), waited / .milliseconds(1), reason, afterDrop()))
             window.dismiss()
         }
     }
@@ -603,7 +645,7 @@ final class Tabs {
         guard let index = windows.firstIndex(where: { $0 === window }) else { return }
         windows.remove(at: index)
         window.closeAll()
-        UIScript.log("[ui] window closed (\(windows.count) open, \(browsers.count) tabs)")
+        UIScript.log("[ui] window closed (\(windows.count) open, \(browsers.count) tabs)\(afterDrop())")
     }
 
     // MARK: Across launches

@@ -47,6 +47,8 @@
 //   check-tabs <n>         waits up to 10 s for n tabs to be open in all windows, then checks it
 //   window <n>             makes the tab the n-th window (in the order they opened) shows the current one
 //   check-windows <n>      waits up to 10 s for n windows to be open, then checks it
+//   check-close-wait <ms>  checks, without waiting, that the last window left empty under a drag was asked to close,
+//                          no more than ms after it was left empty
 //   check-window-tabs <n>  checks that the current tab's window holds n tabs
 //   select-tab <n>         brings the n-th tab of the current tab's window to the front, and makes it the current one
 //   check-selected         checks that the current tab is the one its window shows
@@ -314,6 +316,11 @@ enum UIScript {
             let point = words.dropFirst().compactMap { Double($0) }.filter(\.isFinite)
             guard point.count == 2 else { return true }
             tabs.noteDragLocation(CGPoint(x: point[0], y: point[1]), session: AnyHashable("script at \(scriptSessionNumber)"))
+        case "check-close-wait":
+            let limit = Double(number ?? 0)
+            let waited = tabs.lastCloseWait.map { $0 / .milliseconds(1) }
+            check("close-wait-\(argument)", waited.map { $0 <= limit } ?? false,
+                  detail: waited.map { String(format: "closed %.0f ms after it was left empty", $0) } ?? "not asked to close")
         case "check-window-side":
             let side = tabs.lastRequestedSide?.rawValue ?? "none"
             check("window-side-\(argument)", side == argument, detail: "asked for \(side)")

@@ -4,12 +4,13 @@
 # the window's drop target calls (WindowDropDelegate.drop), and ends with the drop highlight lit for the screenshot.
 # The second half drives a drag session as visionOS 27 reports it (Tabs.dragSession): a window's only tab, with no
 # drag item made for it, dropped on another window, whose highlight goes out and which closes the tab's old window
-# only once the drag is over; a drag that ends as a cancel while over another window, which moves the tab there; one
-# that passed over a window and left it, or heard it too long ago, which puts the highlight out and goes to a window
-# of its own; a drag over two windows that leaves the first, which goes to the second; a drag with no tab registered,
-# which lights no window; and a drop that finds no tab registered and reads the drag's item. A drop on a window's page
-# places its tab once the drag's session ends (or a moment later), and a session that ends as a cancel under such a
-# drop opens no window.
+# when the drag's session ends (check-close-wait: at once, not after a grace), or a grace later if no end is heard; a
+# drag that ends as a cancel while over another window, which moves the tab there; one that passed over a window and
+# left it, or heard it too long ago, which puts the highlight out and goes to a window of its own; a drag over two
+# windows that leaves the first, which goes to the second; a drag with no tab registered, which lights no window; and
+# a drop that finds no tab registered and reads the drag's item. A drop on a window's page places its tab once the
+# drag's session ends (or a moment later), and a session that ends as a cancel under such a drop opens no window. A
+# window's only tab dropped in another window's tab bar leaves its window open until the session ends, then closes it.
 #
 #   START_URL=bundle:ui-smoke/tabs.html UI_SCRIPT_FILE=tests/ui-smoke/window-drop.uiscript WINDOW_HEIGHT=520 \
 #       WAIT_S=280 scripts/browser-xrsimulator.sh window-drop
@@ -82,6 +83,7 @@ drag-drop 0
 check-highlight all off
 check-windows 2
 check-windows 1
+check-close-wait 1200
 check-tabs 4
 check-web-content 4
 check-window-tabs 4
@@ -106,6 +108,7 @@ drag-begin
 drag-over 0
 check-highlight 0 on
 drag-end cancel
+check-close-wait 50
 check-highlight all off
 check-windows 1
 check-window-tabs 4
@@ -159,6 +162,7 @@ drag-begin
 drag-over 0
 drag-drop 0
 drag-end move
+check-close-wait 50
 check-windows 2
 check-page-shown shown-after-only-tab-dropped-drag-over
 check only-tab-dropped-drag-over window.marker === 13
@@ -170,10 +174,25 @@ drag-begin
 drag-over 0
 drag-drop 0
 drag-end cancel
+check-close-wait 50
 check-windows 2
 check-window-tabs 5
 check-selected
 check dropped-on-page-then-cancelled window.marker === 17
 check-page-shown shown-after-dropped-on-page-then-cancelled
+press New Window
+check-windows 3
+window 2
+js window.marker = 19; return 'marked'
+drag-begin
+drop-in-window 0 0
+check-windows 3
+drag-end copy
+check-close-wait 800
+check-windows 2
+check-window-tabs 6
+check-tab-index 0
+check only-tab-dropped-in-bar window.marker === 19
+check-page-shown shown-after-only-tab-dropped-in-bar
 drop-highlight 0 on
 wait 800
