@@ -207,7 +207,7 @@ fi
 # wildcard profile cannot carry it; a profile for BUNDLE_ID itself can.
 if ! /usr/libexec/PlistBuddy -c "Print :com.apple.developer.kernel.extended-virtual-addressing" "$ENT" >/dev/null 2>&1; then
     echo "warning: $(basename "$PROFILE") does not grant com.apple.developer.kernel.extended-virtual-addressing;"
-    echo "         WebContent will abort when LibGC reserves its heap region. See DEVLOG (L1)."
+    echo "         WebContent will abort when LibGC reserves its heap region."
 fi
 cp "$PROFILE" "$APP/embedded.mobileprovision"
 codesign --force --timestamp=none --entitlements "$ENT" --sign "$IDENTITY" "$APP"

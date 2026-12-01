@@ -98,7 +98,7 @@ struct PanoramaLayout: Equatable {
     /// The gap between columns, along the row: close, as Safari's are, with room for a title's gaze highlight.
     var spacing: CGFloat = 20
     /// Room before the first column and after the last, inside the row's scroll view, which cuts off what is drawn
-    /// past its bounds: a title's gaze highlight at either end needs it (docs/decisions.md, highlights never cut).
+    /// past its bounds: a title's gaze highlight at either end needs it.
     var margin: CGFloat = 40
     /// Room above the titles, for the same reason: 20 points, as round the ornament's tabs, where 12 left the top of a
     /// highlight close to the window's edge.

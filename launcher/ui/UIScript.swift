@@ -795,7 +795,7 @@ enum UIScript {
             let reachesPage = hit.map { $0 === view || $0.isDescendant(of: view) } ?? false
             // The hit test must reach the page at its middle. A column the window's edge cuts is hit at the point of
             // it nearest its middle inside the window, which is logged and not held to: there visionOS 27 hit tests in
-            // perspective, from an eye in front of the window, and 26 as UIKit's conversion does (docs/decisions.md).
+            // perspective, from an eye in front of the window, and 26 as UIKit's conversion does.
             let isOnScreen = window.visiblePanoramaColumns.contains(index)
             let isMiddleInside = inside.contains(middle)
             check(name, isPlaced && (reachesPage || !isMiddleInside),

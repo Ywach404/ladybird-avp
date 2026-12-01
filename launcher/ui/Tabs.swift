@@ -895,7 +895,7 @@ final class Tabs {
 
     /// The footprint past which a background tab is unloaded, in MB. 1.5 GB, well under what an app may use without
     /// the increased memory limit entitlement (com.apple.developer.kernel.increased-memory-limit), which the team's
-    /// wildcard profile cannot carry: a heavy page costs 130 to 310 MB (DEVLOG), so this leaves room for five to ten
+    /// wildcard profile cannot carry: a heavy page costs 130 to 310 MB, so this leaves room for five to ten
     /// tabs before the first is unloaded, while the headroom the system reports is checked as well, for a device whose
     /// limit is lower than assumed. A launch may set another (LADYBIRD_AVP_MEMORY_LIMIT_MB), as the tests do.
     var limitMegabytes: Double = {

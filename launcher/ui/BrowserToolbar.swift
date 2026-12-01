@@ -157,7 +157,7 @@ struct TextDragGuard: UIViewRepresentable {
 /// The address field. A search bar's rather than a SwiftUI text field, for the one thing a text field lacks: the
 /// system's look to dictate microphone in the field, as Safari's address field has on visionOS. A look at it and a
 /// pinch dictate into the field with the system's own dictation, which needs no permission of the app's and works
-/// without the keyboard up (docs/decisions.md, dictation). The keyboard's own microphone stays as well: nothing here
+/// without the keyboard up. The keyboard's own microphone stays as well: nothing here
 /// turns dictation off.
 struct AddressBar: UIViewRepresentable {
     let browser: Browser
